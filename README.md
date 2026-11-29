@@ -1,6 +1,6 @@
-# KubeMeter
+# Metering
 
-KubeMeter 是一个通用的 Kubernetes 资源计量系统，用于计量用户申请的计算资源（CPU、内存、GPU）和存储资源（PVC），支持多级父资源信息，便于业务端按照父资源维度进行计费。
+Metering 是一个通用的 Kubernetes 资源计量系统，用于计量用户申请的计算资源（CPU、内存、GPU）和存储资源（PVC），支持多级父资源信息，便于业务端按照父资源维度进行计费。
 
 ## 特性
 
@@ -139,7 +139,7 @@ kubectl describe resourceusage pod-meter-<pod-name>
 
 ## 多级父资源信息
 
-KubeMeter 自动从资源标签中提取父资源信息，支持常见的标签模式：
+Metering 自动从资源标签中提取父资源信息，支持常见的标签模式：
 
 - `app.kubernetes.io/name` + `app.kubernetes.io/component`
 - `app` + `component`
@@ -175,12 +175,12 @@ spec:
 
 ## 与 Prometheus 的关系
 
-KubeMeter 专注于**计费**，基于资源申请量（requests）计算费用。
+Metering 专注于**计费**，基于资源申请量（requests）计算费用。
 
 Prometheus 专注于**监控**，提供实际使用率分析。
 
 两者互补：
-- KubeMeter 提供准确、公平的计费数据
+- Metering 提供准确、公平的计费数据
 - Prometheus 帮助用户发现资源浪费，优化申请量
 
 ## 开发
