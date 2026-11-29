@@ -41,6 +41,14 @@ type ResourceUsageSpec struct {
 	// TimeRange specifies the time period for this usage record
 	// +required
 	TimeRange TimeRange `json:"timeRange"`
+
+	// WindowStart is the UTC start boundary when windowed metering is enabled
+	// +optional
+	WindowStart *metav1.Time `json:"windowStart,omitempty"`
+
+	// WindowEnd is the UTC end boundary when windowed metering is enabled
+	// +optional
+	WindowEnd *metav1.Time `json:"windowEnd,omitempty"`
 }
 
 // ResourceReference identifies a Kubernetes resource
@@ -87,6 +95,42 @@ type ResourceUsageStatus struct {
 	// +optional
 	RunningHours string `json:"runningHours,omitempty"`
 
+	// CPUCoreSeconds records requested core-seconds accumulated during this window/range
+	// +optional
+	CPUCoreSeconds int64 `json:"cpuCoreSeconds,omitempty"`
+
+	// GPUSeconds records requested GPU-seconds accumulated during this window/range
+	// +optional
+	GPUSeconds int64 `json:"gpuSeconds,omitempty"`
+
+	// MemoryByteSeconds records requested memory byte-seconds accumulated during this window/range
+	// +optional
+	MemoryByteSeconds int64 `json:"memoryByteSeconds,omitempty"`
+
+	// StorageByteSeconds records requested storage byte-seconds accumulated during this window/range
+	// +optional
+	StorageByteSeconds int64 `json:"storageByteSeconds,omitempty"`
+
+	// Workspace identifies the resolved tenant workspace for billing attribution
+	// +optional
+	Workspace string `json:"workspace,omitempty"`
+
+	// InstanceType identifies the compute instance type label when present
+	// +optional
+	InstanceType string `json:"instanceType,omitempty"`
+
+	// ProvisioningTier identifies the capacity provisioning tier (e.g. OnDemand, Tidal, Spot)
+	// +optional
+	ProvisioningTier string `json:"provisioningTier,omitempty"`
+
+	// Dimensions captures custom external label dimensions configured on the ResourceMeter
+	// +optional
+	Dimensions map[string]string `json:"dimensions,omitempty"`
+
+	// WindowClosed marks completed UTC windows so future reconciles skip rewriting them
+	// +optional
+	WindowClosed bool `json:"windowClosed,omitempty"`
+
 	// Cost is the calculated billing amount (if pricing is configured)
 	// +optional
 	Cost string `json:"cost,omitempty"`
@@ -112,9 +156,21 @@ type ResourceAllocations struct {
 	// +optional
 	Memory string `json:"memory,omitempty"`
 
-	// GPU count requested
+	// GPU count requested (legacy int32 field)
 	// +optional
 	GPU int32 `json:"gpu,omitempty"`
+
+	// GPUs is the total accelerator count requested across all vendor device plugins
+	// +optional
+	GPUs int64 `json:"gpus,omitempty"`
+
+	// GPUModel is the accelerator model identifier extracted from labels
+	// +optional
+	GPUModel string `json:"gpuModel,omitempty"`
+
+	// RDMA is the count of RDMA HCA devices requested
+	// +optional
+	RDMA int64 `json:"rdma,omitempty"`
 
 	// Storage bytes requested (from PVC)
 	// +optional

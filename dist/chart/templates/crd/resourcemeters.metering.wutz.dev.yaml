@@ -47,6 +47,13 @@ spec:
                 description: CollectionInterval defines how often to collect usage
                   data
                 type: string
+              externalLabelKeys:
+                description: |-
+                  ExternalLabelKeys lists extra label keys propagated from metered resources
+                  (or their Namespaces) into ResourceUsage.status.dimensions.
+                items:
+                  type: string
+                type: array
               resources:
                 description: Resources defines which resource types to meter (cpu,
                   memory, gpu, storage)
@@ -136,6 +143,11 @@ spec:
                       type: string
                     type: array
                 type: object
+              windowDuration:
+                description: |-
+                  WindowDuration aligns metering records into deterministic UTC time windows
+                  (for example "1h"). When unset, one cumulative record is kept per resource.
+                type: string
             required:
             - resources
             - selector

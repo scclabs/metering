@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,12 +34,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	meteringv1alpha1 "github.com/wutz/kubemeter/api/v1alpha1"
+	"github.com/wutz/kubemeter/pkg/metering"
 )
 
 // ResourceMeterReconciler reconciles a ResourceMeter object
 type ResourceMeterReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Now optionally overrides wall-clock time for deterministic unit testing.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourcemeters,verbs=get;list;watch;create;update;patch;delete
@@ -46,6 +50,7 @@ type ResourceMeterReconciler struct {
 // +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourcemeters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -114,24 +119,24 @@ func (r *ResourceMeterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *ResourceMeterReconciler) reconcilePods(ctx context.Context, meter *meteringv1alpha1.ResourceMeter) error {
 	logger := log.FromContext(ctx)
 
-	// List Pods based on selector
-	podList := &corev1.PodList{}
-	listOpts := r.buildListOptions(meter.Spec.Selector)
-
-	if err := r.List(ctx, podList, listOpts...); err != nil {
-		return err
+	var items []corev1.Pod
+	for _, listOpts := range r.buildListOptionSets(meter.Spec.Selector) {
+		podList := &corev1.PodList{}
+		if err := r.List(ctx, podList, listOpts...); err != nil {
+			return err
+		}
+		items = append(items, podList.Items...)
 	}
 
-	logger.Info("Found Pods to meter", "count", len(podList.Items))
+	logger.Info("Found Pods to meter", "count", len(items))
+	windowed := meter.Spec.WindowDuration != nil && meter.Spec.WindowDuration.Duration > 0
 
-	for i := range podList.Items {
-		pod := &podList.Items[i]
-
-		// Skip pods that are not running
-		if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
+	for i := range items {
+		pod := &items[i]
+		active := pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending
+		if !active && !windowed {
 			continue
 		}
-
 		if err := r.createOrUpdateUsage(ctx, meter, pod, nil); err != nil {
 			logger.Error(err, "Failed to create or update usage for Pod", "pod", pod.Name)
 			return err
@@ -145,18 +150,19 @@ func (r *ResourceMeterReconciler) reconcilePods(ctx context.Context, meter *mete
 func (r *ResourceMeterReconciler) reconcilePVCs(ctx context.Context, meter *meteringv1alpha1.ResourceMeter) error {
 	logger := log.FromContext(ctx)
 
-	pvcList := &corev1.PersistentVolumeClaimList{}
-	listOpts := r.buildListOptions(meter.Spec.Selector)
-
-	if err := r.List(ctx, pvcList, listOpts...); err != nil {
-		return err
+	var items []corev1.PersistentVolumeClaim
+	for _, listOpts := range r.buildListOptionSets(meter.Spec.Selector) {
+		pvcList := &corev1.PersistentVolumeClaimList{}
+		if err := r.List(ctx, pvcList, listOpts...); err != nil {
+			return err
+		}
+		items = append(items, pvcList.Items...)
 	}
 
-	logger.Info("Found PVCs to meter", "count", len(pvcList.Items))
+	logger.Info("Found PVCs to meter", "count", len(items))
 
-	for i := range pvcList.Items {
-		pvc := &pvcList.Items[i]
-
+	for i := range items {
+		pvc := &items[i]
 		if err := r.createOrUpdateUsage(ctx, meter, nil, pvc); err != nil {
 			logger.Error(err, "Failed to create or update usage for PVC", "pvc", pvc.Name)
 			return err
@@ -166,34 +172,35 @@ func (r *ResourceMeterReconciler) reconcilePVCs(ctx context.Context, meter *mete
 	return nil
 }
 
-// buildListOptions creates list options from ResourceSelector
-func (r *ResourceMeterReconciler) buildListOptions(selector meteringv1alpha1.ResourceSelector) []client.ListOption {
-	opts := []client.ListOption{}
-
-	// Filter by namespaces
-	if len(selector.Namespaces) > 0 {
-		// For multiple namespaces, we need to list each one separately
-		// For now, use the first namespace
-		if len(selector.Namespaces) > 0 {
-			opts = append(opts, client.InNamespace(selector.Namespaces[0]))
-		}
-	}
-
-	// Filter by labels
+// buildListOptionSets builds one client.ListOption slice per target namespace
+// (or a single unfiltered slice when selector.Namespaces is empty).
+func (r *ResourceMeterReconciler) buildListOptionSets(selector meteringv1alpha1.ResourceSelector) [][]client.ListOption {
+	var base []client.ListOption
 	if selector.LabelSelector != nil {
-		labelSelector, err := metav1.LabelSelectorAsSelector(selector.LabelSelector)
-		if err == nil {
-			opts = append(opts, client.MatchingLabelsSelector{Selector: labelSelector})
+		if labelSelector, err := metav1.LabelSelectorAsSelector(selector.LabelSelector); err == nil {
+			base = append(base, client.MatchingLabelsSelector{Selector: labelSelector})
 		}
 	}
-
-	return opts
+	if len(selector.Namespaces) == 0 {
+		return [][]client.ListOption{base}
+	}
+	sets := make([][]client.ListOption, 0, len(selector.Namespaces))
+	for _, ns := range selector.Namespaces {
+		opts := make([]client.ListOption, 0, len(base)+1)
+		opts = append(opts, client.InNamespace(ns))
+		opts = append(opts, base...)
+		sets = append(sets, opts)
+	}
+	return sets
 }
 
-// createOrUpdateUsage creates or updates a ResourceUsage for a Pod or PVC
-func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter *meteringv1alpha1.ResourceMeter, pod *corev1.Pod, pvc *corev1.PersistentVolumeClaim) error {
-	logger := log.FromContext(ctx)
-
+// createOrUpdateUsage creates or updates ResourceUsage records for a Pod or PVC.
+func (r *ResourceMeterReconciler) createOrUpdateUsage(
+	ctx context.Context,
+	meter *meteringv1alpha1.ResourceMeter,
+	pod *corev1.Pod,
+	pvc *corev1.PersistentVolumeClaim,
+) error {
 	var (
 		name      string
 		namespace string
@@ -201,6 +208,9 @@ func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter
 		kind      string
 		labels    map[string]string
 		startTime metav1.Time
+		endTime   *time.Time
+		res       metering.EffectiveResources
+		storage   int64
 	)
 
 	if pod != nil {
@@ -214,6 +224,8 @@ func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter
 		} else {
 			startTime = pod.CreationTimestamp
 		}
+		endTime = podEndTime(pod)
+		res = metering.EffectivePodResources(&pod.Spec)
 	} else if pvc != nil {
 		name = pvc.Name
 		namespace = pvc.Namespace
@@ -221,21 +233,125 @@ func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter
 		kind = "PersistentVolumeClaim"
 		labels = pvc.Labels
 		startTime = pvc.CreationTimestamp
+		if pvc.DeletionTimestamp != nil {
+			t := pvc.DeletionTimestamp.Time
+			endTime = &t
+		}
+		storage = metering.EffectivePVCStorage(pvc)
 	} else {
 		return fmt.Errorf("both pod and pvc are nil")
 	}
 
-	// Create ResourceUsage name
+	var nsLabels map[string]string
+	var nsObj corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &nsObj); err == nil {
+		nsLabels = nsObj.Labels
+	}
+	dims := metering.ExtractDimensions(labels, nsLabels, namespace, meter.Spec.ExternalLabelKeys)
+
+	allocations := meteringv1alpha1.ResourceAllocations{}
+	if pod != nil {
+		allocations.CPU = metering.CPUString(res.CPUMilli)
+		if res.Memory > 0 {
+			allocations.Memory = fmt.Sprintf("%d", res.Memory)
+		}
+		if res.GPUs > 0 {
+			allocations.GPUs = res.GPUs
+			if res.GPUs <= math.MaxInt32 {
+				allocations.GPU = int32(res.GPUs)
+			}
+		}
+		allocations.GPUModel = dims.GPUModel
+		allocations.RDMA = res.RDMA
+	} else if storage > 0 {
+		allocations.Storage = fmt.Sprintf("%d", storage)
+	}
+
+	now := r.now()
+	if meter.Spec.WindowDuration != nil && meter.Spec.WindowDuration.Duration > 0 {
+		windows := metering.SliceWindows(startTime.Time, endTime, now, meter.Spec.WindowDuration.Duration)
+		for _, w := range windows {
+			usageName := metering.WindowRecordName(meter.Name, kind, namespace, name, w.Start)
+			if err := r.upsertUsageRecord(
+				ctx, meter, usageName, namespace, name, kind, uid, labels,
+				w.Start, &w.End, true, w.Closed, allocations, res, storage, dims, now,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	usageName := fmt.Sprintf("%s-%s", meter.Name, name)
+	return r.upsertUsageRecord(
+		ctx, meter, usageName, namespace, name, kind, uid, labels,
+		startTime.Time, endTime, false, false, allocations, res, storage, dims, now,
+	)
+}
+
+func (r *ResourceMeterReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func podEndTime(pod *corev1.Pod) *time.Time {
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		var latest time.Time
+		for i := range pod.Status.ContainerStatuses {
+			if t := pod.Status.ContainerStatuses[i].State.Terminated; t != nil && t.FinishedAt.After(latest) {
+				latest = t.FinishedAt.Time
+			}
+		}
+		if !latest.IsZero() {
+			return &latest
+		}
+	}
+	if pod.DeletionTimestamp != nil {
+		t := pod.DeletionTimestamp.Time
+		return &t
+	}
+	return nil
+}
+
+//nolint:gocyclo
+func (r *ResourceMeterReconciler) upsertUsageRecord(
+	ctx context.Context,
+	meter *meteringv1alpha1.ResourceMeter,
+	usageName, resourceNS, resourceName, kind, uid string,
+	labels map[string]string,
+	rangeStart time.Time,
+	rangeEnd *time.Time,
+	windowed, closed bool,
+	allocations meteringv1alpha1.ResourceAllocations,
+	res metering.EffectiveResources,
+	storage int64,
+	dims metering.Dimensions,
+	now time.Time,
+) error {
+	logger := log.FromContext(ctx)
 
 	usage := &meteringv1alpha1.ResourceUsage{}
 	err := r.Get(ctx, types.NamespacedName{Name: usageName, Namespace: meter.Namespace}, usage)
-
 	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
 
 	isNew := errors.IsNotFound(err)
+	if !isNew && windowed && usage.Status.WindowClosed {
+		return nil
+	}
+
+	var endMeta *metav1.Time
+	effectiveEnd := now
+	if rangeEnd != nil {
+		t := metav1.NewTime(*rangeEnd)
+		endMeta = &t
+		effectiveEnd = *rangeEnd
+	}
+	dur := max(effectiveEnd.Sub(rangeStart), 0)
+	secs := int64(dur.Seconds())
 
 	if isNew {
 		usage = &meteringv1alpha1.ResourceUsage{
@@ -246,45 +362,51 @@ func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter
 			Spec: meteringv1alpha1.ResourceUsageSpec{
 				MeterRef: meter.Name,
 				ResourceRef: meteringv1alpha1.ResourceReference{
-					Namespace: namespace,
-					Name:      name,
+					Namespace: resourceNS,
+					Name:      resourceName,
 					Kind:      kind,
 					UID:       uid,
 					Labels:    labels,
 				},
 				ParentRefs: r.extractParentRefs(labels),
 				TimeRange: meteringv1alpha1.TimeRange{
-					StartTime: startTime,
+					StartTime: metav1.NewTime(rangeStart),
+					EndTime:   endMeta,
 				},
 			},
 		}
-
-		// Set owner reference
+		if windowed {
+			ws := metav1.NewTime(rangeStart)
+			usage.Spec.WindowStart = &ws
+			usage.Spec.WindowEnd = endMeta
+		}
 		if err := controllerutil.SetControllerReference(meter, usage, r.Scheme); err != nil {
+			return err
+		}
+	} else if windowed && endMeta != nil {
+		usage.Spec.TimeRange.EndTime = endMeta
+		usage.Spec.WindowEnd = endMeta
+		if err := r.Update(ctx, usage); err != nil {
 			return err
 		}
 	}
 
-	// Calculate allocations
-	allocations := meteringv1alpha1.ResourceAllocations{}
-
-	if pod != nil {
-		allocations = r.calculatePodAllocations(pod)
-	} else if pvc != nil {
-		allocations = r.calculatePVCAllocations(pvc)
+	desiredStatus := meteringv1alpha1.ResourceUsageStatus{
+		Allocations:        allocations,
+		RunningHours:       fmt.Sprintf("%.2f", dur.Hours()),
+		CPUCoreSeconds:     (res.CPUMilli * secs) / 1000,
+		GPUSeconds:         res.GPUs * secs,
+		MemoryByteSeconds:  res.Memory * secs,
+		StorageByteSeconds: storage * secs,
+		Workspace:          dims.Workspace,
+		InstanceType:       dims.InstanceType,
+		ProvisioningTier:   dims.ProvisioningTier,
+		Dimensions:         dims.Labels,
+		WindowClosed:       closed,
+		LastUpdateTime:     &metav1.Time{Time: now},
+		Conditions:         usage.Status.Conditions,
 	}
-
-	// Calculate running hours
-	now := time.Now()
-	duration := now.Sub(startTime.Time)
-	hours := duration.Hours()
-
-	usage.Status.Allocations = allocations
-	usage.Status.RunningHours = fmt.Sprintf("%.2f", hours)
-	usage.Status.LastUpdateTime = &metav1.Time{Time: now}
-
-	// Update conditions
-	meta.SetStatusCondition(&usage.Status.Conditions, metav1.Condition{
+	meta.SetStatusCondition(&desiredStatus.Conditions, metav1.Condition{
 		Type:    "Ready",
 		Status:  metav1.ConditionTrue,
 		Reason:  "Metering",
@@ -296,57 +418,16 @@ func (r *ResourceMeterReconciler) createOrUpdateUsage(ctx context.Context, meter
 		if err := r.Create(ctx, usage); err != nil {
 			return err
 		}
-	} else {
-		logger.Info("Updating ResourceUsage", "name", usageName)
+		usage.Status = desiredStatus
 		if err := r.Status().Update(ctx, usage); err != nil {
 			return err
 		}
+		return nil
 	}
 
-	return nil
-}
-
-// calculatePodAllocations extracts resource requests from a Pod
-func (r *ResourceMeterReconciler) calculatePodAllocations(pod *corev1.Pod) meteringv1alpha1.ResourceAllocations {
-	allocations := meteringv1alpha1.ResourceAllocations{}
-
-	var totalCPU, totalMemory int64
-	var totalGPU int32
-
-	for _, container := range pod.Spec.Containers {
-		if cpu, ok := container.Resources.Requests[corev1.ResourceCPU]; ok {
-			totalCPU += cpu.MilliValue()
-		}
-		if mem, ok := container.Resources.Requests[corev1.ResourceMemory]; ok {
-			totalMemory += mem.Value()
-		}
-		if gpu, ok := container.Resources.Requests["nvidia.com/gpu"]; ok {
-			totalGPU += int32(gpu.Value())
-		}
-	}
-
-	if totalCPU > 0 {
-		allocations.CPU = fmt.Sprintf("%dm", totalCPU)
-	}
-	if totalMemory > 0 {
-		allocations.Memory = fmt.Sprintf("%d", totalMemory)
-	}
-	if totalGPU > 0 {
-		allocations.GPU = totalGPU
-	}
-
-	return allocations
-}
-
-// calculatePVCAllocations extracts storage request from a PVC
-func (r *ResourceMeterReconciler) calculatePVCAllocations(pvc *corev1.PersistentVolumeClaim) meteringv1alpha1.ResourceAllocations {
-	allocations := meteringv1alpha1.ResourceAllocations{}
-
-	if storage, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
-		allocations.Storage = storage.String()
-	}
-
-	return allocations
+	usage.Status = desiredStatus
+	logger.Info("Updating ResourceUsage", "name", usageName)
+	return r.Status().Update(ctx, usage)
 }
 
 // extractParentRefs extracts parent resource information from labels
