@@ -1,7 +1,7 @@
-# This rule is not used by the project kubemeter itself.
+# This rule is not used by the project metering itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants permissions to create, update, and delete resources within the metering.wutz.dev.
+# Grants permissions to create, update, and delete resources within the metering.scclabs.dev.
 # This role is intended for users who need to manage these resources
 # but should not control RBAC or manage permissions for others.
 
@@ -9,12 +9,12 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    app.kubernetes.io/name: kubemeter
+    app.kubernetes.io/name: metering
     app.kubernetes.io/managed-by: kustomize
   name: resourcemeter-editor-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   verbs:
@@ -26,7 +26,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   verbs:

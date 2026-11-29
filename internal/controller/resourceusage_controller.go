@@ -24,7 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	meteringv1alpha1 "github.com/wutz/kubemeter/api/v1alpha1"
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
 // ResourceUsageReconciler reconciles a ResourceUsage object
@@ -33,9 +33,9 @@ type ResourceUsageReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages/finalizers,verbs=update
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/finalizers,verbs=update
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.

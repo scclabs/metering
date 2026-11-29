@@ -1,4 +1,4 @@
-apiVersion: metering.wutz.dev/v1alpha1
+apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
   name: pod-meter

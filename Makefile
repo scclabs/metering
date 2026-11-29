@@ -69,7 +69,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= kubemeter-test-e2e
+KIND_CLUSTER ?= metering-test-e2e
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -140,10 +140,10 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name kubemeter-builder
-	$(CONTAINER_TOOL) buildx use kubemeter-builder
+	- $(CONTAINER_TOOL) buildx create --name metering-builder
+	$(CONTAINER_TOOL) buildx use metering-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm kubemeter-builder
+	- $(CONTAINER_TOOL) buildx rm metering-builder
 	rm Dockerfile.cross
 
 .PHONY: build-installer
@@ -265,11 +265,11 @@ endef
 ## Helm binary to use for deploying the chart
 HELM ?= helm
 ## Namespace to deploy the Helm release
-HELM_NAMESPACE ?= kubemeter-system
+HELM_NAMESPACE ?= metering-system
 ## Name of the Helm release
-HELM_RELEASE ?= kubemeter
+HELM_RELEASE ?= metering
 ## Path to the Helm chart directory
-HELM_CHART_DIR ?= dist/chart
+HELM_CHART_DIR ?= charts/metering
 ## Additional arguments to pass to helm commands
 HELM_EXTRA_ARGS ?=
 

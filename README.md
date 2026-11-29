@@ -6,10 +6,10 @@ KubeMeter 是一个通用的 Kubernetes 资源计量系统，用于计量用户�
 
 - **基于申请量计费**：基于 KEP-753 Pod 调度语义（常规容器 + Sidecar Init 容器 + Init 峰值）计量 `requests`（CPU、内存、GPU、RDMA）和 PVC `storage`
 - **确定性 UTC 整点窗口切片**：可选配置 `spec.windowDuration`（如 `1h`），按 UTC 整点对齐切片为幂等 `ResourceUsage`，已关闭窗口不再重写，防重启重算或漏算
-- **Workspace 与异构算力维度**：自动提取 `workspace.wutz.dev/name`（兼容 `project`）、`workspace.wutz.dev/instance-type`、`workspace.wutz.dev/provisioning`（OnDemand/Tidal/Spot）、GPU 型号及 `externalLabelKeys` 自定义标签维度
+- **Workspace 与异构算力维度**：自动提取 `workspace.scclabs.dev/name`（兼容 `project`）、`workspace.scclabs.dev/instance-type`、`workspace.scclabs.dev/provisioning`（OnDemand/Tidal/Spot）、GPU 型号及 `externalLabelKeys` 自定义标签维度
 - **多资源类型支持**：CPU（`cpuCoreSeconds`）、内存（`memoryByteSeconds`）、GPU（`nvidia.com/gpu` / `amd.com/gpu` / `gpu`、`gpuSeconds`）、RDMA 与存储（`storageByteSeconds`）
 - **灵活的资源选择器**：支持通过多命名空间、标签选择器筛选资源
-- **Helm Chart 开箱部署**：内置 `dist/chart` Helm Chart 与预构建 `dist/install.yaml`
+- **Helm Chart 开箱部署**：内置 `charts/metering` Helm Chart 与预构建 `dist/install.yaml`
 
 ## 架构
 
@@ -38,14 +38,14 @@ ResourceUsage (计量结果)
 
 ```bash
 # 克隆仓库
-git clone https://github.com/wutz/kubemeter.git
-cd kubemeter
+git clone https://github.com/scclabs/metering.git
+cd metering
 
 # 安装 CRDs
 make install
 
 # 部署 operator
-make deploy IMG=ghcr.io/wutz/kubemeter:latest
+make deploy IMG=ghcr.io/scclabs/metering:latest
 ```
 
 ### 创建计量配置
@@ -53,7 +53,7 @@ make deploy IMG=ghcr.io/wutz/kubemeter:latest
 #### 计量 Pod 资源
 
 ```yaml
-apiVersion: metering.wutz.dev/v1alpha1
+apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
   name: pod-meter
@@ -79,7 +79,7 @@ spec:
 #### 计量 PVC 资源
 
 ```yaml
-apiVersion: metering.wutz.dev/v1alpha1
+apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
   name: pvc-meter
@@ -208,7 +208,7 @@ make lint-fix
 ### 构建镜像
 
 ```bash
-export IMG=<your-registry>/kubemeter:<tag>
+export IMG=<your-registry>/metering:<tag>
 make docker-build docker-push IMG=$IMG
 ```
 
@@ -217,7 +217,7 @@ make docker-build docker-push IMG=$IMG
 ### 使用 Kustomize
 
 ```bash
-make build-installer IMG=<your-registry>/kubemeter:<tag>
+make build-installer IMG=<your-registry>/metering:<tag>
 kubectl apply -f dist/install.yaml
 ```
 
@@ -228,7 +228,7 @@ kubectl apply -f dist/install.yaml
 kubebuilder edit --plugins=helm/v2-alpha
 
 # 部署
-helm install kubemeter ./dist/chart/ --namespace kubemeter-system --create-namespace
+helm install metering ./charts/metering/ --namespace metering-system --create-namespace
 ```
 
 ## 贡献
@@ -242,4 +242,4 @@ Apache License 2.0
 ## 联系方式
 
 - 作者：Taizeng Wu
-- 仓库：https://github.com/wutz/kubemeter
+- 仓库：https://github.com/scclabs/metering
