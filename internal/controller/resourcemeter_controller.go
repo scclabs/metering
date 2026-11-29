@@ -33,8 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	meteringv1alpha1 "github.com/wutz/kubemeter/api/v1alpha1"
-	"github.com/wutz/kubemeter/pkg/metering"
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
+	"github.com/scclabs/metering/pkg/metering"
 )
 
 // ResourceMeterReconciler reconciles a ResourceMeter object
@@ -45,11 +45,11 @@ type ResourceMeterReconciler struct {
 	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourcemeters,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourcemeters/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourcemeters/finalizers,verbs=update
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourcemeters,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourcemeters/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourcemeters/finalizers,verbs=update
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch

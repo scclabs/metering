@@ -1,4 +1,4 @@
-module github.com/wutz/kubemeter
+module github.com/scclabs/metering
 
 go 1.26.0
 

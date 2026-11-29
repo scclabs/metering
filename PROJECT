@@ -3,32 +3,28 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-plugins:
-  helm.kubebuilder.io/v2-alpha:
-    manifests: dist/install.yaml
-    output: dist
-projectName: kubemeter
-repo: github.com/wutz/kubemeter
+projectName: metering
+repo: github.com/scclabs/metering
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: metering
   kind: ResourceMeter
-  path: github.com/wutz/kubemeter/api/v1alpha1
+  path: github.com/scclabs/metering/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: metering
   kind: ResourceUsage
-  path: github.com/wutz/kubemeter/api/v1alpha1
+  path: github.com/scclabs/metering/api/v1alpha1
   version: v1alpha1
 version: "3"

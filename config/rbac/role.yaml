@@ -22,7 +22,7 @@ rules:
   - create
   - patch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   - resourceusages
@@ -35,14 +35,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/finalizers
   - resourceusages/finalizers
   verbs:
   - update
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   - resourceusages/status

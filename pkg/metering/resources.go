@@ -26,19 +26,19 @@ import (
 
 const (
 	// LabelWorkspaceName is the canonical Workspace v2 label.
-	LabelWorkspaceName = "workspace.wutz.dev/name"
+	LabelWorkspaceName = "workspace.scclabs.dev/name"
 	// LabelWorkspaceProject is the legacy tenant project label.
-	LabelWorkspaceProject = "workspace.wutz.dev/project"
+	LabelWorkspaceProject = "workspace.scclabs.dev/project"
 	// LabelInstanceType identifies the InstanceType on a metered workload.
-	LabelInstanceType = "workspace.wutz.dev/instance-type"
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelPool identifies the compute pool on a metered workload.
-	LabelPool = "workspace.wutz.dev/pool"
+	LabelPool = "workspace.scclabs.dev/pool"
 	// LabelProvisioning records the provisioning tier (e.g. OnDemand, Tidal, Spot).
-	LabelProvisioning = "workspace.wutz.dev/provisioning"
+	LabelProvisioning = "workspace.scclabs.dev/provisioning"
 	// LabelQueueClass distinguishes logical queue tiers (e.g. OnDemand, Spot).
-	LabelQueueClass = "workspace.wutz.dev/queue-class"
+	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// LabelGPUModel identifies the canonical GPU model on a workload.
-	LabelGPUModel = "workspace.wutz.dev/gpu-model"
+	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
 	// LabelGPUProduct is the NVIDIA GPU feature discovery node/pod label.
 	LabelGPUProduct = "nvidia.com/gpu.product"
 	// LabelQueueName is the standard Kueue LocalQueue label.

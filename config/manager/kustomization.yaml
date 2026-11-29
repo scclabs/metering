@@ -3,6 +3,6 @@ resources:
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 images:
-- digest: sha256:02d762d53dd001339fdd188ae074647eb76d4be2f1d4181353f3b235a3cf3210
-  name: controller
-  newName: ghcr.io/wutz/kubemeter
+- name: controller
+  newName: controller
+  newTag: latest

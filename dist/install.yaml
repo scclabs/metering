@@ -3,18 +3,18 @@ kind: Namespace
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
+    app.kubernetes.io/name: metering
     control-plane: controller-manager
-  name: kubemeter-system
+  name: metering-system
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: resourcemeters.metering.wutz.dev
+  name: resourcemeters.metering.scclabs.dev
 spec:
-  group: metering.wutz.dev
+  group: metering.scclabs.dev
   names:
     kind: ResourceMeter
     listKind: ResourceMeterList
@@ -243,9 +243,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: resourceusages.metering.wutz.dev
+  name: resourceusages.metering.scclabs.dev
 spec:
-  group: metering.wutz.dev
+  group: metering.scclabs.dev
   names:
     kind: ResourceUsage
     listKind: ResourceUsageList
@@ -529,18 +529,18 @@ kind: ServiceAccount
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-controller-manager
-  namespace: kubemeter-system
+    app.kubernetes.io/name: metering
+  name: metering-controller-manager
+  namespace: metering-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-leader-election-role
-  namespace: kubemeter-system
+    app.kubernetes.io/name: metering
+  name: metering-leader-election-role
+  namespace: metering-system
 rules:
 - apiGroups:
   - ""
@@ -577,7 +577,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubemeter-manager-role
+  name: metering-manager-role
 rules:
 - apiGroups:
   - ""
@@ -597,7 +597,7 @@ rules:
   - create
   - patch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   - resourceusages
@@ -610,14 +610,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/finalizers
   - resourceusages/finalizers
   verbs:
   - update
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   - resourceusages/status
@@ -629,7 +629,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubemeter-metrics-auth-role
+  name: metering-metrics-auth-role
 rules:
 - apiGroups:
   - authentication.k8s.io
@@ -647,7 +647,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubemeter-metrics-reader
+  name: metering-metrics-reader
 rules:
 - nonResourceURLs:
   - /metrics
@@ -659,17 +659,17 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourcemeter-admin-role
+    app.kubernetes.io/name: metering
+  name: metering-resourcemeter-admin-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   verbs:
   - '*'
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   verbs:
@@ -680,11 +680,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourcemeter-editor-role
+    app.kubernetes.io/name: metering
+  name: metering-resourcemeter-editor-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   verbs:
@@ -696,7 +696,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   verbs:
@@ -707,11 +707,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourcemeter-viewer-role
+    app.kubernetes.io/name: metering
+  name: metering-resourcemeter-viewer-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters
   verbs:
@@ -719,7 +719,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourcemeters/status
   verbs:
@@ -730,17 +730,17 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourceusage-admin-role
+    app.kubernetes.io/name: metering
+  name: metering-resourceusage-admin-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages
   verbs:
   - '*'
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages/status
   verbs:
@@ -751,11 +751,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourceusage-editor-role
+    app.kubernetes.io/name: metering
+  name: metering-resourceusage-editor-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages
   verbs:
@@ -767,7 +767,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages/status
   verbs:
@@ -778,11 +778,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-resourceusage-viewer-role
+    app.kubernetes.io/name: metering
+  name: metering-resourceusage-viewer-role
 rules:
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages
   verbs:
@@ -790,7 +790,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - metering.wutz.dev
+  - metering.scclabs.dev
   resources:
   - resourceusages/status
   verbs:
@@ -801,56 +801,56 @@ kind: RoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-leader-election-rolebinding
-  namespace: kubemeter-system
+    app.kubernetes.io/name: metering
+  name: metering-leader-election-rolebinding
+  namespace: metering-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: kubemeter-leader-election-role
+  name: metering-leader-election-role
 subjects:
 - kind: ServiceAccount
-  name: kubemeter-controller-manager
-  namespace: kubemeter-system
+  name: metering-controller-manager
+  namespace: metering-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
-  name: kubemeter-manager-rolebinding
+    app.kubernetes.io/name: metering
+  name: metering-manager-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubemeter-manager-role
+  name: metering-manager-role
 subjects:
 - kind: ServiceAccount
-  name: kubemeter-controller-manager
-  namespace: kubemeter-system
+  name: metering-controller-manager
+  namespace: metering-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubemeter-metrics-auth-rolebinding
+  name: metering-metrics-auth-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubemeter-metrics-auth-role
+  name: metering-metrics-auth-role
 subjects:
 - kind: ServiceAccount
-  name: kubemeter-controller-manager
-  namespace: kubemeter-system
+  name: metering-controller-manager
+  namespace: metering-system
 ---
 apiVersion: v1
 kind: Service
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
+    app.kubernetes.io/name: metering
     control-plane: controller-manager
-  name: kubemeter-controller-manager-metrics-service
-  namespace: kubemeter-system
+  name: metering-controller-manager-metrics-service
+  namespace: metering-system
 spec:
   ports:
   - name: https
@@ -858,7 +858,7 @@ spec:
     protocol: TCP
     targetPort: 8443
   selector:
-    app.kubernetes.io/name: kubemeter
+    app.kubernetes.io/name: metering
     control-plane: controller-manager
 ---
 apiVersion: apps/v1
@@ -866,22 +866,22 @@ kind: Deployment
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: kubemeter
+    app.kubernetes.io/name: metering
     control-plane: controller-manager
-  name: kubemeter-controller-manager
-  namespace: kubemeter-system
+  name: metering-controller-manager
+  namespace: metering-system
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: kubemeter
+      app.kubernetes.io/name: metering
       control-plane: controller-manager
   template:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
       labels:
-        app.kubernetes.io/name: kubemeter
+        app.kubernetes.io/name: metering
         control-plane: controller-manager
     spec:
       containers:
@@ -891,7 +891,7 @@ spec:
         - --health-probe-bind-address=:8081
         command:
         - /manager
-        image: ghcr.io/wutz/kubemeter@sha256:02d762d53dd001339fdd188ae074647eb76d4be2f1d4181353f3b235a3cf3210
+        image: controller:latest
         livenessProbe:
           httpGet:
             path: /healthz
@@ -927,6 +927,6 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      serviceAccountName: kubemeter-controller-manager
+      serviceAccountName: metering-controller-manager
       terminationGracePeriodSeconds: 10
       volumes: []

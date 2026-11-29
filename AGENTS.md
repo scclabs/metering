@@ -90,7 +90,7 @@ Business systems can aggregate costs by:
 ```go
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
-// +kubebuilder:rbac:groups=metering.wutz.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
 ```
 
 ### Parent Reference Extraction
@@ -180,14 +180,14 @@ kubectl get resourceusages      # Check results
 
 ```bash
 # Build and push image
-export IMG=ghcr.io/wutz/kubemeter:v0.1.0
+export IMG=ghcr.io/scclabs/metering:v0.1.0
 make docker-build docker-push IMG=$IMG
 
 # Deploy to cluster
 make deploy IMG=$IMG
 
 # Or use Helm
-helm install kubemeter ./dist/chart/
+helm install metering ./charts/metering/
 ```
 
 ## Monitoring Integration
@@ -207,7 +207,7 @@ import "github.com/prometheus/client_golang/prometheus"
 var (
     totalCost = prometheus.NewGaugeVec(
         prometheus.GaugeOpts{
-            Name: "kubemeter_resource_cost_total",
+            Name: "metering_resource_cost_total",
             Help: "Total cost by resource",
         },
         []string{"namespace", "name", "kind"},
@@ -254,7 +254,7 @@ if errors.IsNotFound(err) {
 If metering external resources (cloud storage, databases):
 
 ```go
-const finalizerName = "metering.wutz.dev/finalizer"
+const finalizerName = "metering.scclabs.dev/finalizer"
 
 // Add finalizer
 if !controllerutil.ContainsFinalizer(meter, finalizerName) {
@@ -283,4 +283,4 @@ if !meter.DeletionTimestamp.IsZero() {
 ## Contact
 
 - Author: Taizeng Wu
-- Repository: https://github.com/wutz/kubemeter
+- Repository: https://github.com/scclabs/metering

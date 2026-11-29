@@ -27,7 +27,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	meteringv1alpha1 "github.com/wutz/kubemeter/api/v1alpha1"
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
 var _ = Describe("ResourceUsage Controller", func() {
