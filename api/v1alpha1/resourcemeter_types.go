@@ -44,6 +44,16 @@ type ResourceMeterSpec struct {
 	// +optional
 	// +kubebuilder:default="168h"
 	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
+
+	// WindowDuration aligns metering records into deterministic UTC time windows
+	// (for example "1h"). When unset, one cumulative record is kept per resource.
+	// +optional
+	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
+
+	// ExternalLabelKeys lists extra label keys propagated from metered resources
+	// (or their Namespaces) into ResourceUsage.status.dimensions.
+	// +optional
+	ExternalLabelKeys []string `json:"externalLabelKeys,omitempty"`
 }
 
 // ResourceSelector defines which resources to meter

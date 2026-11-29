@@ -4,12 +4,12 @@ KubeMeter 是一个通用的 Kubernetes 资源计量系统，用于计量用户�
 
 ## 特性
 
-- **基于申请量计费**：计量 Pod 的 `requests` 和 PVC 的 `spec.resources.requests`，而非实际使用量
-- **多资源类型支持**：CPU、内存、GPU（nvidia.com/gpu）、存储（PVC）
-- **灵活的资源选择器**：支持通过命名空间、标签选择器筛选资源
-- **多级父资源信息**：自动从资源标签中提取父资源信息，支持业务侧按层级计费
-- **自动化计量**：定期收集资源使用数据，自动计算运行时长
-- **声明式配置**：通过 CRD 定义计量规则
+- **基于申请量计费**：基于 KEP-753 Pod 调度语义（常规容器 + Sidecar Init 容器 + Init 峰值）计量 `requests`（CPU、内存、GPU、RDMA）和 PVC `storage`
+- **确定性 UTC 整点窗口切片**：可选配置 `spec.windowDuration`（如 `1h`），按 UTC 整点对齐切片为幂等 `ResourceUsage`，已关闭窗口不再重写，防重启重算或漏算
+- **Workspace 与异构算力维度**：自动提取 `workspace.wutz.dev/name`（兼容 `project`）、`workspace.wutz.dev/instance-type`、`workspace.wutz.dev/provisioning`（OnDemand/Tidal/Spot）、GPU 型号及 `externalLabelKeys` 自定义标签维度
+- **多资源类型支持**：CPU（`cpuCoreSeconds`）、内存（`memoryByteSeconds`）、GPU（`nvidia.com/gpu` / `amd.com/gpu` / `gpu`、`gpuSeconds`）、RDMA 与存储（`storageByteSeconds`）
+- **灵活的资源选择器**：支持通过多命名空间、标签选择器筛选资源
+- **Helm Chart 开箱部署**：内置 `dist/chart` Helm Chart 与预构建 `dist/install.yaml`
 
 ## 架构
 

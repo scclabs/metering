@@ -115,6 +115,16 @@ spec:
                 required:
                 - startTime
                 type: object
+              windowEnd:
+                description: WindowEnd is the UTC end boundary when windowed metering
+                  is enabled
+                format: date-time
+                type: string
+              windowStart:
+                description: WindowStart is the UTC start boundary when windowed metering
+                  is enabled
+                format: date-time
+                type: string
             required:
             - meterRef
             - resourceRef
@@ -131,12 +141,25 @@ spec:
                     description: CPU cores requested
                     type: string
                   gpu:
-                    description: GPU count requested
+                    description: GPU count requested (legacy int32 field)
                     format: int32
+                    type: integer
+                  gpuModel:
+                    description: GPUModel is the accelerator model identifier extracted
+                      from labels
+                    type: string
+                  gpus:
+                    description: GPUs is the total accelerator count requested across
+                      all vendor device plugins
+                    format: int64
                     type: integer
                   memory:
                     description: Memory bytes requested
                     type: string
+                  rdma:
+                    description: RDMA is the count of RDMA HCA devices requested
+                    format: int64
+                    type: integer
                   storage:
                     description: Storage bytes requested (from PVC)
                     type: string
@@ -206,13 +229,55 @@ spec:
                 description: Cost is the calculated billing amount (if pricing is
                   configured)
                 type: string
+              cpuCoreSeconds:
+                description: CPUCoreSeconds records requested core-seconds accumulated
+                  during this window/range
+                format: int64
+                type: integer
+              dimensions:
+                additionalProperties:
+                  type: string
+                description: Dimensions captures custom external label dimensions
+                  configured on the ResourceMeter
+                type: object
+              gpuSeconds:
+                description: GPUSeconds records requested GPU-seconds accumulated
+                  during this window/range
+                format: int64
+                type: integer
+              instanceType:
+                description: InstanceType identifies the compute instance type label
+                  when present
+                type: string
               lastUpdateTime:
                 description: LastUpdateTime is when this usage was last calculated
                 format: date-time
                 type: string
+              memoryByteSeconds:
+                description: MemoryByteSeconds records requested memory byte-seconds
+                  accumulated during this window/range
+                format: int64
+                type: integer
+              provisioningTier:
+                description: ProvisioningTier identifies the capacity provisioning
+                  tier (e.g. OnDemand, Tidal, Spot)
+                type: string
               runningHours:
                 description: RunningHours is the total running time in hours (as a
                   decimal string)
+                type: string
+              storageByteSeconds:
+                description: StorageByteSeconds records requested storage byte-seconds
+                  accumulated during this window/range
+                format: int64
+                type: integer
+              windowClosed:
+                description: WindowClosed marks completed UTC windows so future reconciles
+                  skip rewriting them
+                type: boolean
+              workspace:
+                description: Workspace identifies the resolved tenant workspace for
+                  billing attribution
                 type: string
             type: object
         required:
