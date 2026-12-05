@@ -1,5 +1,7 @@
 # Metering（`metering`）— 开发与 Agent 指南
 
+完整架构、CRD、部署与开发说明见 [README.md](./README.md) 及 [docs/](./docs/)。本文件只列出开发与 Agent 必须遵守的硬性规则。
+
 ## 项目概述
 
 `Metering`（`scclabs/metering`）是一个面向云原生与 AI 算力集群的 Kubernetes 资源计量算子，基于**请求申请量（requests）**（而非实际瞬时监控利用率）进行计费计量：
@@ -95,7 +97,7 @@ helm lint charts/metering
 helm template metering charts/metering --namespace metering-system
 
 # 镜像构建与部署
-export IMG=ghcr.io/scclabs/metering:v0.2.0
+export IMG=ghcr.io/scclabs/metering:0.2.1
 make docker-build docker-push IMG=$IMG
 make deploy IMG=$IMG
 ```
