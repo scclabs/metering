@@ -24,6 +24,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -37,6 +38,8 @@ type ResourceUsageReconciler struct {
 	Scheme *runtime.Scheme
 	// Now optionally overrides wall-clock time for deterministic testing.
 	Now func() time.Time
+	// MaxConcurrentReconciles controls worker parallelism (defaults to 1 when <= 0).
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;delete
@@ -84,6 +87,9 @@ func (r *ResourceUsageReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&meteringv1alpha1.ResourceUsage{}, builder.WithPredicates(pred)).
+		WithOptions(ctrlcontroller.Options{
+			MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1),
+		}).
 		Named("resourceusage").
 		Complete(r)
 }

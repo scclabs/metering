@@ -19,7 +19,7 @@
 ## 快速开始
 
 ```bash
-helm install metering oci://ghcr.io/scclabs/charts/metering --version 0.2.1 \
+helm install metering oci://ghcr.io/scclabs/charts/metering \
   --namespace metering-system --create-namespace
 ```
 
@@ -39,7 +39,6 @@ kubectl get rusage -A
 | [docs/crd.md](docs/crd.md) | `ResourceMeter` 与 `ResourceUsage` 示例、字段参考与标准查询标签 |
 | [docs/deployment.md](docs/deployment.md) | Helm / Kustomize 安装、Chart 参数与控制器命令行参数 |
 | [docs/development.md](docs/development.md) | 项目结构、开发测试命令、生成物约束与发布流程 |
-| [docs/v1alpha1-refactor-plan.md](docs/v1alpha1-refactor-plan.md) | `v1alpha1` 重构技术规范与落地方案说明 |
 
 ## 许可证
 

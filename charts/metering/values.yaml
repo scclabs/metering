@@ -49,11 +49,14 @@ manager:
   ## Container-level security settings
   ##
   securityContext:
+    runAsNonRoot: true
     allowPrivilegeEscalation: false
     capabilities:
       drop:
       - ALL
     readOnlyRootFilesystem: true
+    seccompProfile:
+      type: RuntimeDefault
 
   ## Resource limits and requests
   ##
@@ -171,17 +174,10 @@ metrics:
   secure: true
 
 ## Cert-manager integration for TLS certificates.
-## Required for webhook certificates and metrics endpoint certificates.
+## Optional for metrics endpoint certificates.
 ##
 certManager:
   enabled: false
-
-## Webhook server configuration
-##
-webhook:
-  enabled: false
-  # Webhook server port
-  port: 9443
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.

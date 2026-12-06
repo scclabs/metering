@@ -22,7 +22,6 @@ package metering
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 
@@ -32,7 +31,10 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-const maxK8sNameLength = 63
+const (
+	maxK8sNameLength = 63
+	maxWindowSlices  = 10000
+)
 
 // WindowSlice represents one aligned UTC bucket [BucketStart, BucketEnd)
 // together with a resource's active overlap [ActiveStart, ActiveEnd).
@@ -55,6 +57,8 @@ func SliceWindows(
 ) []WindowSlice {
 	if step <= 0 {
 		step = time.Hour
+	} else if step < time.Minute {
+		step = time.Minute
 	}
 	startUTC := activeStart.UTC()
 	if !floor.IsZero() && startUTC.Before(floor.UTC()) {
@@ -94,9 +98,18 @@ func SliceWindows(
 		}}
 	}
 
-	var slices []WindowSlice
+	maxSpan := time.Duration(maxWindowSlices-1) * step
+	if effectiveEnd.Sub(startUTC) > maxSpan {
+		clampedStart := effectiveEnd.Add(-maxSpan).Truncate(step)
+		if clampedStart.After(startUTC) {
+			startUTC = clampedStart
+		}
+	}
+
+	est := min(int(effectiveEnd.Sub(startUTC)/step)+2, maxWindowSlices)
+	slices := make([]WindowSlice, 0, est)
 	cur := startUTC
-	for cur.Before(effectiveEnd) {
+	for cur.Before(effectiveEnd) && len(slices) < maxWindowSlices {
 		bStart := cur.Truncate(step)
 		bEnd := bStart.Add(step)
 
@@ -123,7 +136,8 @@ func SliceWindows(
 
 // WindowStamp formats a UTC bucket boundary as YYYYMMDDHHMM for labels and object names.
 func WindowStamp(bucketStart time.Time) string {
-	return bucketStart.UTC().Format("200601021504")
+	var buf [12]byte
+	return string(bucketStart.UTC().AppendFormat(buf[:0], "200601021504"))
 }
 
 // WindowRecordName returns a deterministic <=63 char DNS-1123 name for one resource window slice.
@@ -136,29 +150,46 @@ func WindowRecordName(
 	bucketStart time.Time,
 ) string {
 	stamp := WindowStamp(bucketStart)
-	kindShort := strings.ToLower(string(kind))
+	kindShort := "pod"
 	if kind == meteringv1alpha1.MeteredKindPVC {
 		kindShort = "pvc"
+	} else if kind != meteringv1alpha1.MeteredKindPod {
+		kindShort = string(kind)
 	}
 
-	rawParts := []string{meterName, kindShort, resourceName}
-	if uidClean := sanitizeDNSLabel(uid); uidClean != "" {
-		if len(uidClean) > 6 {
-			uidClean = uidClean[:6]
-		}
-		rawParts = append(rawParts, uidClean)
+	var b strings.Builder
+	b.Grow(len(meterName) + len(kindShort) + len(resourceName) + 24)
+	appendSanitizedDNS(&b, meterName)
+	appendSanitizedPart(&b, kindShort)
+	appendSanitizedPart(&b, resourceName)
+	if uid != "" {
+		appendSanitizedPartMax(&b, uid, 6)
 	}
 
-	prefix := sanitizeDNSLabel(strings.Join(rawParts, "-"))
-	candidate := prefix + "-" + stamp
-	if prefix != "" && len(candidate) <= maxK8sNameLength {
-		return candidate
+	prefixLen := b.Len()
+	if prefixLen > 0 && prefixLen+1+len(stamp) <= maxK8sNameLength {
+		b.WriteByte('-')
+		b.WriteString(stamp)
+		return b.String()
 	}
 
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%s/%s",
-		meterName, kind, resourceName, uid, stamp)))
-	shortHash := hex.EncodeToString(sum[:4])
-	suffix := "-" + shortHash + "-" + stamp
+	prefix := b.String()
+	h := sha256.New()
+	_, _ = h.Write([]byte(meterName))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(resourceName))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(uid))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(stamp))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+
+	var hexBuf [8]byte
+	hex.Encode(hexBuf[:], sum[:4])
+	suffix := "-" + string(hexBuf[:]) + "-" + stamp
 	maxPrefix := maxK8sNameLength - len(suffix)
 	if len(prefix) > maxPrefix {
 		prefix = strings.Trim(prefix[:maxPrefix], "-")
@@ -169,12 +200,69 @@ func WindowRecordName(
 	return prefix + suffix
 }
 
+func appendSanitizedPart(b *strings.Builder, s string) {
+	appendSanitizedPartMax(b, s, len(s))
+}
+
+func appendSanitizedPartMax(b *strings.Builder, s string, limit int) {
+	if s == "" || limit <= 0 {
+		return
+	}
+	startLen := b.Len()
+	if startLen > 0 {
+		b.WriteByte('-')
+	}
+	before := b.Len()
+	appendSanitizedDNSLimit(b, s, limit)
+	if b.Len() == before && startLen > 0 {
+		// Nothing written; trim trailing '-' by rebuilding only when empty.
+		cur := b.String()
+		b.Reset()
+		b.WriteString(cur[:startLen])
+	}
+}
+
+func appendSanitizedDNS(b *strings.Builder, s string) {
+	appendSanitizedDNSLimit(b, s, len(s))
+}
+
+func appendSanitizedDNSLimit(b *strings.Builder, s string, limit int) {
+	lastDash := false
+	written := 0
+	for i := 0; i < len(s) && written < limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastDash = false
+			written++
+			continue
+		}
+		if !lastDash && written > 0 {
+			b.WriteByte('-')
+			lastDash = true
+			written++
+		}
+	}
+	if lastDash {
+		cur := b.String()
+		b.Reset()
+		b.WriteString(strings.TrimRight(cur, "-"))
+	}
+}
+
 // SanitizeLabelValue normalizes an arbitrary string into a valid <=63-char Kubernetes label value.
 func SanitizeLabelValue(val string) string {
 	val = strings.TrimSpace(val)
 	if val == "" {
 		return "unknown"
 	}
+	if isCleanLabelValue(val) {
+		return val
+	}
+
 	var b strings.Builder
 	b.Grow(len(val))
 	for _, r := range val {
@@ -199,6 +287,26 @@ func SanitizeLabelValue(val string) string {
 	suffix := "-" + hex.EncodeToString(sum[:3])
 	prefix := strings.TrimRight(cleaned[:maxK8sNameLength-len(suffix)], "-_.")
 	return prefix + suffix
+}
+
+func isCleanLabelValue(val string) bool {
+	if len(val) == 0 || len(val) > maxK8sNameLength {
+		return false
+	}
+	if !isASCIIAlnumByte(val[0]) || !isASCIIAlnumByte(val[len(val)-1]) {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if !isASCIIAlnumByte(c) && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnumByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // IntegrateWindow advances the watermark of a ResourceUsageStatus over win using lossless integer math,
@@ -257,7 +365,7 @@ func IntegrateWindow(
 		status.ActiveRange.LastSampleTime = endMeta
 		status.WindowClosed = true
 	}
-	if len(currentReqs) > 0 {
+	if len(currentReqs) > 0 && !ResourceListsEqual(status.Requests, currentReqs) {
 		status.Requests = cloneResourceList(currentReqs)
 	}
 	return delta
@@ -333,23 +441,4 @@ func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
 
 func isASCIIAlnum(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
-}
-
-func sanitizeDNSLabel(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	lastDash := false
-	for _, r := range strings.ToLower(s) {
-		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
-		if isAlnum {
-			b.WriteRune(r)
-			lastDash = false
-			continue
-		}
-		if !lastDash && b.Len() > 0 {
-			b.WriteByte('-')
-			lastDash = true
-		}
-	}
-	return strings.Trim(b.String(), "-")
 }

@@ -30,8 +30,6 @@ rules:
   - statefulsets
   verbs:
   - get
-  - list
-  - watch
 - apiGroups:
   - batch
   resources:
@@ -39,34 +37,14 @@ rules:
   - jobs
   verbs:
   - get
-  - list
-  - watch
-- apiGroups:
-  - events.k8s.io
-  resources:
-  - events
-  verbs:
-  - create
-  - patch
 - apiGroups:
   - metering.scclabs.dev
   resources:
   - resourcemeters
-  - resourceusages
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourcemeters/finalizers
-  verbs:
-  - update
 - apiGroups:
   - metering.scclabs.dev
   resources:
@@ -76,6 +54,18 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - metering.scclabs.dev
+  resources:
+  - resourceusages
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 {{- with .Values.rbac.extraRules }}
 {{ toYaml . }}
 {{- end }}
