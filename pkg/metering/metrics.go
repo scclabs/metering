@@ -73,7 +73,7 @@ func boundMetricLabels(meterName, namespace, workloadKind, workloadName string) 
 		trackedWorkloads[key] = struct{}{}
 		return m, ns, wk, wn
 	}
-	return m, ns, wk, overflowWorkloadLabel
+	return m, ns, overflowWorkloadLabel, overflowWorkloadLabel
 }
 
 func boundExtendedResourceLabel(extName string) string {

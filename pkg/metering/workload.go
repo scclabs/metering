@@ -85,7 +85,7 @@ func (r *WorkloadResolver) Resolve(
 	owners []metav1.OwnerReference,
 ) (meteringv1alpha1.ObjectReference, []meteringv1alpha1.ObjectReference) {
 	cur := pickControllerOwner(owners)
-	if cur == nil || cur.Kind == "" || cur.Name == "" || strings.ContainsAny(cur.Name, "/\\") {
+	if isInvalidOwnerRef(cur) {
 		return selfRef, nil
 	}
 
@@ -104,7 +104,7 @@ func (r *WorkloadResolver) Resolve(
 	cacheable := canCache
 
 	for depth := 0; cur != nil && depth < maxOwnerClimbDepth; depth++ {
-		if cur.Kind == "" || cur.Name == "" || strings.ContainsAny(cur.Name, "/\\") {
+		if isInvalidOwnerRef(cur) {
 			break
 		}
 		vk := visitKey{apiVersion: cur.APIVersion, kind: cur.Kind, name: cur.Name}
@@ -257,6 +257,15 @@ func makeOwnerCacheKey(namespace string, owner *metav1.OwnerReference) ownerCach
 		name:       owner.Name,
 		uid:        owner.UID,
 	}
+}
+
+func isInvalidOwnerRef(ref *metav1.OwnerReference) bool {
+	return ref == nil ||
+		ref.Kind == "" ||
+		ref.Name == "" ||
+		ref.Name == "." ||
+		ref.Name == ".." ||
+		strings.ContainsAny(ref.Name, "/\\")
 }
 
 func pickControllerOwner(owners []metav1.OwnerReference) *metav1.OwnerReference {

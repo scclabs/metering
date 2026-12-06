@@ -1,4 +1,6 @@
-{{- if .Values.prometheus.enabled }}
+{{- $prom := .Values.prometheus | default dict }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- if $prom.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -8,12 +10,12 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
     control-plane: controller-manager
-    {{- with .Values.prometheus.labels }}
+    {{- with $prom.labels }}
     {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
     {{- end }}
-  {{- with .Values.prometheus.annotations }}
+  {{- with $prom.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -21,16 +23,16 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   endpoints:
-  - {{- if .Values.metrics.secure }}
+  - {{- if $metrics.secure }}
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     {{- end }}
     path: /metrics
-    port: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
-    scheme: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
-    {{- if .Values.metrics.secure }}
+    port: {{ if $metrics.secure }}https{{ else }}http{{ end }}
+    scheme: {{ if $metrics.secure }}https{{ else }}http{{ end }}
+    {{- if $metrics.secure }}
     tlsConfig:
       serverName: {{ include "metering.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}.{{ .Release.Namespace }}.svc
-      {{- if .Values.certManager.enabled }}
+      {{- if (.Values.certManager | default dict).enabled }}
       ca:
         secret:
           name: metrics-server-cert

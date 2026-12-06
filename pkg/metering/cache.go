@@ -212,22 +212,24 @@ func CompactPVCSnapshot(pvc *corev1.PersistentVolumeClaim) *corev1.PersistentVol
 }
 
 // CompactNodeForCache strips Node Spec and Status (including heavy Status.Images),
-// retaining only Name and Labels.
+// retaining only Name, ResourceVersion (required by client-go informer OnUpdate), and Labels.
 func CompactNodeForCache(obj any) (any, error) {
 	node, ok := obj.(*corev1.Node)
 	if !ok || node == nil {
 		return obj, nil
 	}
 	node.ObjectMeta = metav1.ObjectMeta{
-		Name:   node.Name,
-		Labels: node.Labels,
+		Name:            node.Name,
+		ResourceVersion: node.ResourceVersion,
+		Labels:          node.Labels,
 	}
 	node.Spec = corev1.NodeSpec{}
 	node.Status = corev1.NodeStatus{}
 	return node, nil
 }
 
-// CompactNamespaceForCache strips Namespace Spec, Annotations, ManagedFields, and unused Status fields.
+// CompactNamespaceForCache strips Namespace Spec, Annotations, ManagedFields, and unused Status fields,
+// preserving ResourceVersion so client-go informer OnUpdate delivers label changes.
 func CompactNamespaceForCache(obj any) (any, error) {
 	ns, ok := obj.(*corev1.Namespace)
 	if !ok || ns == nil {
@@ -235,6 +237,7 @@ func CompactNamespaceForCache(obj any) (any, error) {
 	}
 	ns.ObjectMeta = metav1.ObjectMeta{
 		Name:              ns.Name,
+		ResourceVersion:   ns.ResourceVersion,
 		Labels:            ns.Labels,
 		DeletionTimestamp: ns.DeletionTimestamp,
 	}

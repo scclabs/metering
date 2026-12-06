@@ -1,11 +1,12 @@
+{{- $rbac := .Values.rbac | default dict }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
 kind: Role
 {{- else }}
 kind: ClusterRole
 {{- end }}
 metadata:
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
   namespace: {{ .Release.Namespace }}
 {{- end }}
   name: {{ include "metering.resourceName" (dict "suffix" "manager-role" "context" $) }}
@@ -66,6 +67,6 @@ rules:
   - patch
   - update
   - watch
-{{- with .Values.rbac.extraRules }}
+{{- with ($rbac.extraRules | default list) }}
 {{ toYaml . }}
 {{- end }}

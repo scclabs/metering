@@ -1,4 +1,5 @@
-{{- if and .Values.networkPolicy.enabled .Values.metrics.enabled }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- if and (.Values.networkPolicy | default dict).enabled $metrics.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -20,6 +21,6 @@ spec:
           matchLabels:
             metrics: enabled
       ports:
-        - port: {{ .Values.metrics.port }}
+        - port: {{ $metrics.port | default 8443 }}
           protocol: TCP
 {{- end }}
