@@ -55,9 +55,10 @@ When enabled, use the chart's ServiceAccount name.
 When disabled, serviceAccount.name must be set; use "default" to pick the namespace default ServiceAccount.
 */}}
 {{- define "metering.serviceAccountName" -}}
-{{- if .Values.serviceAccount.enabled }}
+{{- $sa := .Values.serviceAccount | default dict -}}
+{{- if $sa.enabled }}
 {{- include "metering.resourceName" (dict "suffix" "controller-manager" "context" .) }}
 {{- else }}
-{{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" .Values.serviceAccount.name }}
+{{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" $sa.name }}
 {{- end }}
 {{- end }}

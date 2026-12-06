@@ -1,11 +1,12 @@
+{{- $rbac := .Values.rbac | default dict }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
 kind: Role
 {{- else }}
 kind: ClusterRole
 {{- end }}
 metadata:
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
   namespace: {{ .Release.Namespace }}
 {{- end }}
   name: {{ include "metering.resourceName" (dict "suffix" "manager-role" "context" $) }}
@@ -30,8 +31,6 @@ rules:
   - statefulsets
   verbs:
   - get
-  - list
-  - watch
 - apiGroups:
   - batch
   resources:
@@ -39,34 +38,14 @@ rules:
   - jobs
   verbs:
   - get
-  - list
-  - watch
-- apiGroups:
-  - events.k8s.io
-  resources:
-  - events
-  verbs:
-  - create
-  - patch
 - apiGroups:
   - metering.scclabs.dev
   resources:
   - resourcemeters
-  - resourceusages
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourcemeters/finalizers
-  verbs:
-  - update
 - apiGroups:
   - metering.scclabs.dev
   resources:
@@ -76,6 +55,18 @@ rules:
   - get
   - patch
   - update
-{{- with .Values.rbac.extraRules }}
+- apiGroups:
+  - metering.scclabs.dev
+  resources:
+  - resourceusages
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- with ($rbac.extraRules | default list) }}
 {{ toYaml . }}
 {{- end }}

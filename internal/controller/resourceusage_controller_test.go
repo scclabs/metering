@@ -45,8 +45,8 @@ var _ = Describe("ResourceUsage TTL Controller", func() {
 				Namespace: key.Namespace,
 			},
 			Spec: meteringv1alpha1.ResourceUsageSpec{
-				MeterRef:        "cluster-default",
-				ResourceRef:     meteringv1alpha1.ObjectReference{Kind: "Pod", Name: "train-0"},
+				MeterRef:        testMeterName,
+				ResourceRef:     meteringv1alpha1.ObjectReference{Kind: testKindPod, Name: "train-0"},
 				WorkloadRef:     meteringv1alpha1.ObjectReference{Kind: "Job", Name: "train"},
 				WindowStart:     metav1.NewTime(winStart),
 				WindowEnd:       metav1.NewTime(winEnd),

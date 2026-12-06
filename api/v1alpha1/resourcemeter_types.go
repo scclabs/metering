@@ -33,7 +33,9 @@ const (
 	MeteredKindPVC MeteredResourceKind = "PersistentVolumeClaim"
 
 	DefaultWindowDuration     = time.Hour
+	MinWindowDuration         = time.Minute
 	DefaultCollectionInterval = time.Minute
+	MinCollectionInterval     = 10 * time.Second
 	DefaultRetentionPeriod    = 168 * time.Hour
 )
 
@@ -115,17 +117,23 @@ type ResourceMeterSpec struct {
 	Dimensions DimensionExtractorSpec `json:"dimensions,omitempty"`
 }
 
-// EffectiveWindowDuration returns WindowDuration or DefaultWindowDuration (1h) when unset/non-positive.
+// EffectiveWindowDuration returns WindowDuration (clamped to >= MinWindowDuration) or DefaultWindowDuration (1h).
 func (s *ResourceMeterSpec) EffectiveWindowDuration() time.Duration {
 	if s.WindowDuration != nil && s.WindowDuration.Duration > 0 {
+		if s.WindowDuration.Duration < MinWindowDuration {
+			return MinWindowDuration
+		}
 		return s.WindowDuration.Duration
 	}
 	return DefaultWindowDuration
 }
 
-// EffectiveCollectionInterval returns CollectionInterval or DefaultCollectionInterval (1m) when unset/non-positive.
+// EffectiveCollectionInterval returns CollectionInterval (clamped to >= MinCollectionInterval) or DefaultCollectionInterval (1m).
 func (s *ResourceMeterSpec) EffectiveCollectionInterval() time.Duration {
 	if s.CollectionInterval != nil && s.CollectionInterval.Duration > 0 {
+		if s.CollectionInterval.Duration < MinCollectionInterval {
+			return MinCollectionInterval
+		}
 		return s.CollectionInterval.Duration
 	}
 	return DefaultCollectionInterval

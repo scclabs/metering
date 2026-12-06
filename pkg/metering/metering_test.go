@@ -36,9 +36,14 @@ import (
 )
 
 const (
-	testGPUResource = corev1.ResourceName("nvidia.com/gpu")
-	testNamespace   = "team-a"
-	testKindPod     = "Pod"
+	testGPUResource          = corev1.ResourceName("nvidia.com/gpu")
+	testNamespace            = "team-a"
+	testKindPod              = "Pod"
+	testKindDeployment       = "Deployment"
+	testKindInferenceService = "InferenceService"
+	testAppsV1               = "apps/v1"
+	testContainerApp         = "app"
+	testVictimDeploy         = "victim-deploy"
 )
 
 func TestSliceWindowsAlignedBucketsAndFloor(t *testing.T) {
@@ -244,7 +249,7 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 			// Owned by a custom InferenceService CRD not registered in scheme!
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "infer.scclabs.dev/v1alpha1",
-				Kind:       "InferenceService",
+				Kind:       testKindInferenceService,
 				Name:       "qwen-72b",
 				UID:        types.UID("uid-isvc"),
 				Controller: &isCtrl,
@@ -257,8 +262,8 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 			Namespace: testNamespace,
 			UID:       types.UID("uid-rs"),
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
+				APIVersion: testAppsV1,
+				Kind:       testKindDeployment,
 				Name:       deploy.Name,
 				UID:        deploy.UID,
 				Controller: &isCtrl,
@@ -295,10 +300,10 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	wRef, chain := resolver.Resolve(ctx, fakeClient, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1"},
 		[]metav1.OwnerReference{{
-			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+			APIVersion: testAppsV1, Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 		}},
 	)
-	if wRef.Kind != "InferenceService" || wRef.Name != "qwen-72b" || len(chain) != 3 {
+	if wRef.Kind != testKindInferenceService || wRef.Name != "qwen-72b" || len(chain) != 3 {
 		t.Fatalf("3-hop custom CRD resolution got workload=%+v, chain=%+v", wRef, chain)
 	}
 

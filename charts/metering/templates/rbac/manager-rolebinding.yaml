@@ -1,11 +1,12 @@
+{{- $rbac := .Values.rbac | default dict }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
 kind: RoleBinding
 {{- else }}
 kind: ClusterRoleBinding
 {{- end }}
 metadata:
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
   namespace: {{ .Release.Namespace }}
 {{- end }}
   labels:
@@ -16,7 +17,7 @@ metadata:
   name: {{ include "metering.resourceName" (dict "suffix" "manager-rolebinding" "context" $) }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  {{- if .Values.rbac.namespaced }}
+  {{- if $rbac.namespaced }}
   kind: Role
   {{- else }}
   kind: ClusterRole

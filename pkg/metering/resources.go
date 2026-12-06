@@ -33,73 +33,43 @@ func EffectivePodRequests(pod *corev1.Pod) corev1.ResourceList {
 	}
 	spec := &pod.Spec
 
-	capHint := len(pod.Status.ContainerStatuses) + len(pod.Status.InitContainerStatuses)
-	allocated := make(map[string]corev1.ResourceList, capHint)
-	for i := range pod.Status.ContainerStatuses {
-		cs := &pod.Status.ContainerStatuses[i]
-		if len(cs.AllocatedResources) > 0 {
-			allocated[cs.Name] = cs.AllocatedResources
-		}
-	}
-	for i := range pod.Status.InitContainerStatuses {
-		cs := &pod.Status.InitContainerStatuses[i]
-		if len(cs.AllocatedResources) > 0 {
-			allocated[cs.Name] = cs.AllocatedResources
-		}
+	// Fast path: single regular container with no init containers.
+	if len(spec.InitContainers) == 0 && len(spec.Containers) == 1 {
+		return effectiveSingleContainerRequests(&spec.Containers[0], pod.Status.ContainerStatuses)
 	}
 
+	allocated := collectAllocatedResources(pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses)
 	containerReqs := func(c *corev1.Container) corev1.ResourceList {
-		if r, ok := allocated[c.Name]; ok {
-			return r
+		if allocated != nil {
+			if r, ok := allocated[c.Name]; ok {
+				return r
+			}
 		}
 		return c.Resources.Requests
 	}
 
-	formats := make(map[corev1.ResourceName]resource.Format)
-	recordKeys := func(rl corev1.ResourceList) {
-		for name, q := range rl {
-			if q.Sign() > 0 {
-				if _, exists := formats[name]; !exists {
-					formats[name] = q.Format
-				}
+	formats := make(map[corev1.ResourceName]resource.Format, 4)
+	regular := make(map[corev1.ResourceName]int64, 4)
+	for i := range spec.Containers {
+		for name, q := range containerReqs(&spec.Containers[i]) {
+			if q.Sign() <= 0 {
+				continue
 			}
+			if _, exists := formats[name]; !exists {
+				formats[name] = q.Format
+			}
+			regular[name] += quantityToUnits(name, q)
 		}
 	}
 
-	for i := range spec.Containers {
-		recordKeys(containerReqs(&spec.Containers[i]))
-	}
-	for i := range spec.InitContainers {
-		recordKeys(containerReqs(&spec.InitContainers[i]))
-	}
+	sidecars, maxInit := accumulateInitRequests(spec.InitContainers, containerReqs, formats)
 	if len(formats) == 0 {
 		return nil
 	}
 
 	out := make(corev1.ResourceList, len(formats))
 	for resName, format := range formats {
-		var regular int64
-		for i := range spec.Containers {
-			regular += resourceUnits(containerReqs(&spec.Containers[i]), resName)
-		}
-
-		var sidecars, maxInit int64
-		for i := range spec.InitContainers {
-			ic := &spec.InitContainers[i]
-			u := resourceUnits(containerReqs(ic), resName)
-			if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-				sidecars += u
-				if sidecars > maxInit {
-					maxInit = sidecars
-				}
-				continue
-			}
-			if peak := sidecars + u; peak > maxInit {
-				maxInit = peak
-			}
-		}
-
-		effective := max(regular+sidecars, maxInit)
+		effective := max(regular[resName]+sidecars[resName], maxInit[resName])
 		if effective <= 0 {
 			continue
 		}
@@ -111,11 +81,103 @@ func EffectivePodRequests(pod *corev1.Pod) corev1.ResourceList {
 	return out
 }
 
-func resourceUnits(rl corev1.ResourceList, name corev1.ResourceName) int64 {
-	q, ok := rl[name]
-	if !ok || q.Sign() <= 0 {
-		return 0
+func effectiveSingleContainerRequests(
+	c *corev1.Container,
+	statuses []corev1.ContainerStatus,
+) corev1.ResourceList {
+	reqs := c.Resources.Requests
+	for i := range statuses {
+		if statuses[i].Name == c.Name && len(statuses[i].AllocatedResources) > 0 {
+			reqs = statuses[i].AllocatedResources
+			break
+		}
 	}
+	if len(reqs) == 0 {
+		return nil
+	}
+	out := make(corev1.ResourceList, len(reqs))
+	for name, q := range reqs {
+		if q.Sign() <= 0 {
+			continue
+		}
+		if u := quantityToUnits(name, q); u > 0 {
+			out[name] = unitsToQuantity(name, u, q.Format)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func collectAllocatedResources(
+	containers, initContainers []corev1.ContainerStatus,
+) map[string]corev1.ResourceList {
+	var allocated map[string]corev1.ResourceList
+	for _, list := range [][]corev1.ContainerStatus{containers, initContainers} {
+		for i := range list {
+			if len(list[i].AllocatedResources) == 0 {
+				continue
+			}
+			if allocated == nil {
+				allocated = make(map[string]corev1.ResourceList, len(list))
+			}
+			allocated[list[i].Name] = list[i].AllocatedResources
+		}
+	}
+	return allocated
+}
+
+func accumulateInitRequests(
+	initContainers []corev1.Container,
+	containerReqs func(*corev1.Container) corev1.ResourceList,
+	formats map[corev1.ResourceName]resource.Format,
+) (sidecars, maxInit map[corev1.ResourceName]int64) {
+	if len(initContainers) == 0 {
+		return nil, nil
+	}
+	sidecars = make(map[corev1.ResourceName]int64, 4)
+	maxInit = make(map[corev1.ResourceName]int64, 4)
+	for i := range initContainers {
+		ic := &initContainers[i]
+		isSidecar := ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways
+		for name, q := range containerReqs(ic) {
+			if q.Sign() <= 0 {
+				continue
+			}
+			if _, exists := formats[name]; !exists {
+				formats[name] = q.Format
+			}
+			u := quantityToUnits(name, q)
+			if isSidecar {
+				s := sidecars[name] + u
+				sidecars[name] = s
+				if s > maxInit[name] {
+					maxInit[name] = s
+				}
+			} else if peak := sidecars[name] + u; peak > maxInit[name] {
+				maxInit[name] = peak
+			}
+		}
+	}
+	return sidecars, maxInit
+}
+
+// ResourceListsEqual reports whether two ResourceLists contain identical keys and quantities without reflection.
+func ResourceListsEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, qa := range a {
+		qb, ok := b[k]
+		if !ok || qa.Cmp(qb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func quantityToUnits(name corev1.ResourceName, q resource.Quantity) int64 {
 	if name == corev1.ResourceCPU {
 		return q.MilliValue()
 	}

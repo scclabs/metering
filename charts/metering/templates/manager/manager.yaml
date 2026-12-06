@@ -1,4 +1,8 @@
-{{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) }}
+{{- $mgr := .Values.manager | default dict }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $healthPort := ($mgr.healthProbe | default dict).port | default 8081 }}
+{{- $metricsPort := $metrics.port | default 8443 }}
+{{- if or (not (hasKey $mgr "enabled")) ($mgr.enabled) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,22 +12,22 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
     control-plane: controller-manager
-    {{- with .Values.manager.labels }}
+    {{- with $mgr.labels }}
     {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
     {{- end }}
   name: {{ include "metering.resourceName" (dict "suffix" "controller-manager" "context" $) }}
   namespace: {{ .Release.Namespace }}
-  {{- if .Values.manager.annotations }}
+  {{- if $mgr.annotations }}
   annotations:
-    {{- toYaml .Values.manager.annotations | nindent 4 }}
+    {{- toYaml $mgr.annotations | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.manager.strategy }}
+  {{- with $mgr.strategy }}
   strategy: {{ toYaml . | nindent 6 }}
   {{- end }}
-  replicas: {{ .Values.manager.replicas }}
+  replicas: {{ $mgr.replicas | default 1 }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "metering.name" . }}
@@ -32,7 +36,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
-        {{- with .Values.manager.pod }}
+        {{- with $mgr.pod }}
         {{- with .annotations }}
         {{- with omit . "kubectl.kubernetes.io/default-container" }}
         {{- toYaml . | nindent 8 }}
@@ -45,7 +49,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         control-plane: controller-manager
-        {{- with .Values.manager.pod }}
+        {{- with $mgr.pod }}
         {{- with .labels }}
         {{- with omit . "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/managed-by" "control-plane" }}
         {{- toYaml . | nindent 8 }}
@@ -53,94 +57,104 @@ spec:
         {{- end }}
         {{- end }}
     spec:
-      {{- with .Values.manager.topologySpreadConstraints }}
+      {{- with $mgr.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.priorityClassName }}
+      {{- with $mgr.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
-      {{- with .Values.manager.tolerations }}
+      {{- with $mgr.tolerations }}
       tolerations: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.affinity }}
+      {{- with $mgr.affinity }}
       affinity: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.nodeSelector }}
+      {{- with $mgr.nodeSelector }}
       nodeSelector: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.imagePullSecrets }}
+      {{- with $mgr.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
       - args:
-        {{- if .Values.metrics.enabled }}
-        - --metrics-bind-address=:{{ .Values.metrics.port }}
-        {{- if not .Values.metrics.secure }}
+        {{- if $metrics.enabled }}
+        - --metrics-bind-address=:{{ $metricsPort }}
+        {{- if not $metrics.secure }}
         - --metrics-secure=false
         {{- end }}
         {{- else }}
         # Bind to :0 to disable the controller-runtime managed metrics server
         - --metrics-bind-address=0
         {{- end }}
-        - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
-        {{- range .Values.manager.args }}
+        - --health-probe-bind-address=:{{ $healthPort }}
+        {{- range $mgr.args }}
         - {{ tpl . $ }}
         {{- end }}
         command:
         - /manager
-        image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
-        {{- with .Values.manager.image.pullPolicy }}
+        {{- $img := $mgr.image | default dict }}
+        image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
+        {{- with $img.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
         livenessProbe:
           httpGet:
             path: /healthz
-            port: {{ .Values.manager.healthProbe.port }}
+            port: {{ $healthPort }}
           initialDelaySeconds: 15
           periodSeconds: 20
         name: manager
         ports:
-        - containerPort: {{ .Values.manager.healthProbe.port }}
+        - containerPort: {{ $healthPort }}
           name: health
           protocol: TCP
         readinessProbe:
           httpGet:
             path: /readyz
-            port: {{ .Values.manager.healthProbe.port }}
+            port: {{ $healthPort }}
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
-          {{- if .Values.manager.resources }}
-          {{- toYaml .Values.manager.resources | nindent 10 }}
+          {{- if $mgr.resources }}
+          {{- toYaml $mgr.resources | nindent 10 }}
           {{- else }}
           {}
           {{- end }}
         securityContext:
-          {{- if .Values.manager.securityContext }}
-          {{- toYaml .Values.manager.securityContext | nindent 10 }}
+          {{- if $mgr.securityContext }}
+          {{- toYaml $mgr.securityContext | nindent 10 }}
           {{- else }}
-          {}
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          seccompProfile:
+            type: RuntimeDefault
           {{- end }}
         volumeMounts:
-          {{- if .Values.manager.extraVolumeMounts }}
-          {{- toYaml .Values.manager.extraVolumeMounts | nindent 10 }}
+          {{- if $mgr.extraVolumeMounts }}
+          {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
           {{- else }}
           []
           {{- end }}
       securityContext:
-        {{- if .Values.manager.podSecurityContext }}
-        {{- toYaml .Values.manager.podSecurityContext | nindent 8 }}
+        {{- if $mgr.podSecurityContext }}
+        {{- toYaml $mgr.podSecurityContext | nindent 8 }}
         {{- else }}
-        {}
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
         {{- end }}
       serviceAccountName: {{ include "metering.serviceAccountName" . }}
-      {{- if and (hasKey .Values.manager "terminationGracePeriodSeconds") (ne .Values.manager.terminationGracePeriodSeconds nil) }}
-      terminationGracePeriodSeconds: {{ .Values.manager.terminationGracePeriodSeconds }}
+      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (ne $mgr.terminationGracePeriodSeconds nil) }}
+      terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
       {{- end }}
       volumes:
-        {{- if .Values.manager.extraVolumes }}
-        {{- toYaml .Values.manager.extraVolumes | nindent 8 }}
+        {{- if $mgr.extraVolumes }}
+        {{- toYaml $mgr.extraVolumes | nindent 8 }}
         {{- else }}
         []
         {{- end }}

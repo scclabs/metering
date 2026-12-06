@@ -41,12 +41,20 @@ spec:
 | `selector.excludeNamespaces` | `[]string` | `["kube-system","kube-public","kube-node-lease","metering-system"]` | 排除的系统或非租户 Namespace |
 | `selector.labelSelector` | `*LabelSelector` | 空 | 按标签筛选目标 Pod / PVC |
 | `selector.resourceTypes` | `[]MeteredResourceKind` | `["Pod","PersistentVolumeClaim"]` | 限制计量的基础资源类型 |
-| `windowDuration` | `Duration` | `1h` | 对齐的 UTC 时间窗口大小（如 `15m`、`1h`、`24h`） |
-| `collectionInterval` | `Duration` | `1m` | 运行中资源的周期性水位线推进间隔 |
+| `windowDuration` | `Duration` | `1h` | 对齐的 UTC 时间窗口大小（如 `15m`、`1h`、`24h`；低于 `1m` 将钳位至 `1m`） |
+| `collectionInterval` | `Duration` | `1m` | 运行中资源的周期性水位线推进间隔（低于 `10s` 将钳位至 `10s`） |
 | `retentionPeriod` | `Duration` | `168h` | 已封账记录（`windowClosed=true`）的保留时长（设为 `0s` 关闭自动删除） |
 | `dimensions.namespaceLabels` | `[]string` | 空 | 从租户 Namespace 提取到 `status.dimensions` 的标签键 |
 | `dimensions.resourceLabels` | `[]string` | 空 | 从被计量 Pod / PVC 提取到 `status.dimensions` 的标签键（同名覆盖 Namespace 标签） |
 | `dimensions.nodeLabels` | `[]string` | 空 | 从 Pod 所在 Node 提取到 `status.dimensions` 的标签键（如实例规格、GPU 卡型） |
+
+### `status` 字段说明
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `observedNamespaces` | `int32` | 最近一次全量调谐命中的租户 Namespace 数量 |
+| `lastSyncTime` | `*Time` | 最近一次全量调谐完成时间 |
+| `conditions` | `[]Condition` | 策略状态条件（如 `Ready`） |
 
 ---
 
@@ -85,6 +93,8 @@ spec:
 | `status.usage.extendedSeconds` | `map[string]int64` | 累计扩展设备资源单位·秒（如 `nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca`） |
 | `status.dimensions` | `map[string]string` | 提取的客观元数据维度（PVC 自动附带 `storageClassName` 与 `volumeMode`） |
 | `status.windowClosed` | `bool` | 是否已封账只读 |
+| `status.lastUpdateTime` | `*Time` | 最近一次状态更新墙钟时间 |
+| `status.conditions` | `[]Condition` | 标准 Kubernetes 状态条件（如 `Ready`） |
 
 ---
 

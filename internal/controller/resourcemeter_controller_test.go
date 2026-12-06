@@ -39,25 +39,24 @@ var _ = Describe("ResourceMeter Controller", func() {
 
 	It("meters multi-tenant namespaces locally, resolves Deployment/CRD workloads, integrates resize, and seals deleted pods", func() {
 		const (
-			meterName   = "cluster-default"
-			nsAlpha     = "tenant-alpha"
-			nsBeta      = "tenant-beta"
-			nodeName    = "gpu-node-01"
-			scName      = "nvme-ssd"
-			deployName  = "infer-api"
-			appLabelKey = "app"
-			instTypeK   = "node.kubernetes.io/instance-type"
-			gpuProdK    = "nvidia.com/gpu.product"
-			costK       = "billing.example.io/cost-center"
-			appTierK    = "tier"
+			meterName  = testMeterName
+			nsAlpha    = "tenant-alpha"
+			nsBeta     = "tenant-beta"
+			nodeName   = "gpu-node-01"
+			scName     = "nvme-ssd"
+			deployName = "infer-api"
+			instTypeK  = "node.kubernetes.io/instance-type"
+			gpuProdK   = "nvidia.com/gpu.product"
+			costK      = "billing.example.io/cost-center"
+			appTierK   = "tier"
 		)
 
 		Expect(k8sClient.Create(ctx, &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: nodeName,
 				Labels: map[string]string{
-					instTypeK: "gpu.h100.8x",
-					gpuProdK:  "NVIDIA-H100-80GB",
+					instTypeK: testInstTypeVal,
+					gpuProdK:  testGPUProdVal,
 				},
 			},
 		})).To(Succeed())
@@ -83,9 +82,9 @@ var _ = Describe("ResourceMeter Controller", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: deployName, Namespace: nsAlpha},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
-				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabelKey: deployName}},
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testAppLabelKey: deployName}},
 				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabelKey: deployName}},
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testAppLabelKey: deployName}},
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: "srv", Image: "nginx:alpine"}},
 					},
@@ -100,12 +99,12 @@ var _ = Describe("ResourceMeter Controller", func() {
 				Name:      "infer-api-6d8f9",
 				Namespace: nsAlpha,
 				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "apps/v1", Kind: "Deployment", Name: deploy.Name, UID: deploy.UID, Controller: &isCtrl,
+					APIVersion: testAppsV1, Kind: testKindDeployment, Name: deploy.Name, UID: deploy.UID, Controller: &isCtrl,
 				}},
 			},
 			Spec: appsv1.ReplicaSetSpec{
 				Replicas: &replicas,
-				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabelKey: deployName}},
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testAppLabelKey: deployName}},
 				Template: deploy.Spec.Template,
 			},
 		}
@@ -117,9 +116,9 @@ var _ = Describe("ResourceMeter Controller", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "worker-0",
 				Namespace: nsAlpha,
-				Labels:    map[string]string{appLabelKey: deployName, appTierK: "serving"},
+				Labels:    map[string]string{testAppLabelKey: deployName, appTierK: "serving"},
 				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+					APIVersion: testAppsV1, Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 				}},
 			},
 			Spec: corev1.PodSpec{
@@ -132,12 +131,12 @@ var _ = Describe("ResourceMeter Controller", func() {
 							corev1.ResourceCPU:              resource.MustParse("2500m"),
 							corev1.ResourceMemory:           resource.MustParse("32Gi"),
 							corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
-							"nvidia.com/gpu":                resource.MustParse("4"),
+							testGPUResource:                 resource.MustParse("4"),
 							"rdma/hca":                      resource.MustParse("1"),
 						},
 						Limits: corev1.ResourceList{
-							"nvidia.com/gpu": resource.MustParse("4"),
-							"rdma/hca":       resource.MustParse("1"),
+							testGPUResource: resource.MustParse("4"),
+							"rdma/hca":      resource.MustParse("1"),
 						},
 					},
 				}},
@@ -256,7 +255,7 @@ var _ = Describe("ResourceMeter Controller", func() {
 		// Verify tenant-alpha has 3 Pod windows (10:00, 11:00, 12:00); queued-job & unbound-pvc produced 0!
 		var alphaUsages meteringv1alpha1.ResourceUsageList
 		Expect(k8sClient.List(ctx, &alphaUsages, client.InNamespace(nsAlpha),
-			client.MatchingLabels{meteringv1alpha1.LabelResourceKind: "Pod"})).To(Succeed())
+			client.MatchingLabels{meteringv1alpha1.LabelResourceKind: testKindPod})).To(Succeed())
 		Expect(alphaUsages.Items).To(HaveLen(3))
 
 		firstBucket := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
@@ -267,20 +266,20 @@ var _ = Describe("ResourceMeter Controller", func() {
 		Expect(firstWin.Status.WindowClosed).To(BeTrue())
 		Expect(firstWin.Labels[meteringv1alpha1.LabelWindowStart]).To(Equal("202611291000"))
 		Expect(firstWin.Labels[meteringv1alpha1.LabelWindowClosed]).To(Equal("true"))
-		Expect(firstWin.Labels[meteringv1alpha1.LabelWorkloadKind]).To(Equal("Deployment"))
+		Expect(firstWin.Labels[meteringv1alpha1.LabelWorkloadKind]).To(Equal(testKindDeployment))
 		Expect(firstWin.Labels[meteringv1alpha1.LabelWorkloadName]).To(Equal(deployName))
-		Expect(firstWin.Spec.WorkloadRef.Kind).To(Equal("Deployment"))
+		Expect(firstWin.Spec.WorkloadRef.Kind).To(Equal(testKindDeployment))
 		Expect(firstWin.Spec.WorkloadRef.Name).To(Equal(deployName))
 		// 45 minutes = 2700s -> 2500m * 2700s = 6,750,000 millicore-seconds; 4 GPUs * 2700s = 10,800 GPU-seconds
 		Expect(firstWin.Status.ActiveSeconds).To(Equal(int64(2700)))
 		Expect(firstWin.Status.Usage.CPUMilliCoreSeconds).To(Equal(int64(2500 * 2700)))
-		Expect(firstWin.Status.Usage.ExtendedSeconds["nvidia.com/gpu"]).To(Equal(int64(4 * 2700)))
+		Expect(firstWin.Status.Usage.ExtendedSeconds[testGPUResource]).To(Equal(int64(4 * 2700)))
 		Expect(firstWin.Status.Usage.ExtendedSeconds["rdma/hca"]).To(Equal(int64(1 * 2700)))
 		Expect(firstWin.Status.Dimensions).To(Equal(map[string]string{
 			costK:     "cc-ai-lab",
 			appTierK:  "serving",
-			instTypeK: "gpu.h100.8x",
-			gpuProdK:  "NVIDIA-H100-80GB",
+			instTypeK: testInstTypeVal,
+			gpuProdK:  testGPUProdVal,
 		}))
 		rvBefore := firstWin.ResourceVersion
 

@@ -29,6 +29,8 @@ const (
 	DimensionStorageClass = "storageClassName"
 	// DimensionVolumeMode records the PVC VolumeMode (Filesystem/Block) automatically.
 	DimensionVolumeMode = "volumeMode"
+
+	maxDimensionKeys = 64
 )
 
 // ExtractPodDimensions collects configured label keys from Namespace, Pod, and Node
@@ -37,7 +39,11 @@ func ExtractPodDimensions(
 	spec meteringv1alpha1.DimensionExtractorSpec,
 	nsLabels, podLabels, nodeLabels map[string]string,
 ) map[string]string {
-	out := make(map[string]string)
+	if len(spec.NamespaceLabels) == 0 && len(spec.NodeLabels) == 0 && len(spec.ResourceLabels) == 0 {
+		return nil
+	}
+	capHint := min(len(spec.NamespaceLabels)+len(spec.NodeLabels)+len(spec.ResourceLabels), maxDimensionKeys)
+	out := make(map[string]string, capHint)
 	copySelectedKeys(out, nsLabels, spec.NamespaceLabels)
 	copySelectedKeys(out, nodeLabels, spec.NodeLabels)
 	copySelectedKeys(out, podLabels, spec.ResourceLabels)
@@ -54,15 +60,28 @@ func ExtractPVCDimensions(
 	nsLabels map[string]string,
 	pvc *corev1.PersistentVolumeClaim,
 ) map[string]string {
-	out := make(map[string]string)
+	var scName, volMode string
+	if pvc != nil {
+		if pvc.Spec.StorageClassName != nil {
+			scName = strings.TrimSpace(*pvc.Spec.StorageClassName)
+		}
+		if pvc.Spec.VolumeMode != nil {
+			volMode = string(*pvc.Spec.VolumeMode)
+		}
+	}
+	if len(spec.NamespaceLabels) == 0 && len(spec.ResourceLabels) == 0 && scName == "" && volMode == "" {
+		return nil
+	}
+	capHint := min(len(spec.NamespaceLabels)+len(spec.ResourceLabels)+2, maxDimensionKeys)
+	out := make(map[string]string, capHint)
 	copySelectedKeys(out, nsLabels, spec.NamespaceLabels)
 	if pvc != nil {
 		copySelectedKeys(out, pvc.Labels, spec.ResourceLabels)
-		if pvc.Spec.StorageClassName != nil && strings.TrimSpace(*pvc.Spec.StorageClassName) != "" {
-			out[DimensionStorageClass] = strings.TrimSpace(*pvc.Spec.StorageClassName)
+		if scName != "" && len(out) < maxDimensionKeys {
+			out[DimensionStorageClass] = scName
 		}
-		if pvc.Spec.VolumeMode != nil && string(*pvc.Spec.VolumeMode) != "" {
-			out[DimensionVolumeMode] = string(*pvc.Spec.VolumeMode)
+		if volMode != "" && len(out) < maxDimensionKeys {
+			out[DimensionVolumeMode] = volMode
 		}
 	}
 	if len(out) == 0 {
@@ -79,6 +98,9 @@ func copySelectedKeys(dst, src map[string]string, keys []string) {
 		k = strings.TrimSpace(k)
 		if k == "" {
 			continue
+		}
+		if _, exists := dst[k]; !exists && len(dst) >= maxDimensionKeys {
+			break
 		}
 		if v := strings.TrimSpace(src[k]); v != "" {
 			dst[k] = v

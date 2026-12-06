@@ -9,7 +9,7 @@
 
 ```bash
 # 从 OCI 仓库安装
-helm install metering oci://ghcr.io/scclabs/charts/metering --version 0.2.1 \
+helm install metering oci://ghcr.io/scclabs/charts/metering \
   --namespace metering-system --create-namespace
 
 # 或从本地 Chart 安装
@@ -40,7 +40,7 @@ kubectl get customresourcedefinitions | grep metering.scclabs.dev
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | 控制器指标端点及 HTTPS authn/authz 开关 |
 | `prometheus.enabled` | `false` | 是否创建 Prometheus `ServiceMonitor` |
 | `networkPolicy.enabled` | `false` | 是否启用入口 `NetworkPolicy` |
-| `certManager.enabled` / `webhook.enabled` | `false` / `false` | cert-manager 与 Webhook 配置 |
+| `certManager.enabled` | `false` | 是否启用 cert-manager 为指标端点签发 TLS 证书 |
 
 ## Kustomize / 清单部署
 
@@ -48,7 +48,7 @@ kubectl get customresourcedefinitions | grep metering.scclabs.dev
 
 ```bash
 # 使用仓库内清单或重新生成
-make build-installer IMG=ghcr.io/scclabs/metering:0.2.1
+make build-installer IMG=ghcr.io/scclabs/metering:latest
 kubectl apply -f dist/install.yaml
 ```
 
@@ -56,7 +56,7 @@ kubectl apply -f dist/install.yaml
 
 ```bash
 make install
-make deploy IMG=ghcr.io/scclabs/metering:0.2.1
+make deploy IMG=ghcr.io/scclabs/metering:latest
 ```
 
 ## 算子命令行参数
@@ -67,5 +67,8 @@ make deploy IMG=ghcr.io/scclabs/metering:0.2.1
 | `--health-probe-bind-address` | `:8081` | `/healthz` 与 `/readyz` 监听地址 |
 | `--metrics-bind-address` | `0`（关闭） | 指标地址（`:8443` HTTPS 或 `:8080` HTTP） |
 | `--metrics-secure` | `true` | 指标端点是否启用 HTTPS 与 authn/authz |
-| `--enable-http2` | `false` | 是否为指标/Webhook 启用 HTTP/2 |
-| `--webhook-port` | `9443` | Webhook 监听端口（`-1` 关闭） |
+| `--enable-http2` | `false` | 是否为指标服务器启用 HTTP/2 |
+| `--kube-api-qps` | `50` | Kubernetes API 客户端 QPS 上限 |
+| `--kube-api-burst` | `100` | Kubernetes API 客户端突发 Burst 上限 |
+| `--resourcemeter-concurrency` | `4` | `ResourceMeter` / Pod / PVC 事件并发调谐 Worker 数 |
+| `--resourceusage-concurrency` | `4` | `ResourceUsage` TTL 清理并发调谐 Worker 数 |

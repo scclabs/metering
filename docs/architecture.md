@@ -41,7 +41,10 @@ ResourceUsage (就地落盘至各租户自身 Namespace)  +  Prometheus Counter 
 ### 3. 精准生命周期与水位线增量积分
 
 - **排除排队未分配时间**：未绑定节点的 `Pending` Pod（`spec.nodeName == ""`）与未绑定的 `Pending` PVC（如 `WaitForFirstConsumer`）不产生计量记录。
-- **零 Finalizer 防漏算**：通过 Informer 监听 Pod / PVC 的 `Create/Update/Delete` 事件，在内存中短暂捕获 `DeleteEvent` 最终快照完成窗口封口，绝不向业务 Pod / PVC 注入 Finalizer。
+- **轻量级事件过滤与删除快照缓存**：
+  - 通过 `controller-runtime` `cache.Options` 裁剪 `managedFields`、`last-applied-configuration` 以及 Pod/PVC/Node/Namespace 中与计量无关的重型字段（如容器环境变量、卷定义、`node.status.images` 等），显著降低 Informer 内存占用。
+  - Pod/PVC 仅在 `NodeName`、`Phase`、`DeletionTimestamp`、有效请求配额或容量变化及删除事件时入队；`DeleteEvent` 捕获轻量快照完成即时封账。
+  - 利用 `FieldIndexer` 仅索引未封账 `ResourceUsage` 窗口并结合有界已封账水位线缓存，将周期全量巡检对历史窗口的扫描开销降至 O(活跃资源)。
 - **水位线分段积分**：在 `status.activeRange.lastSampleTime` 记录上次积分水位线；当窗口内发生 KEP-753 原地扩缩容（`status.containerStatuses[].allocatedResources` 变化）或 PVC 在线扩容（`status.capacity.storage` 变化）时，先按旧配额结算前半段 `Δt`，再切换新配额累计后半段，保证变配前后零误差。
 - **无损整数单位**：统一以 `cpuMilliCoreSeconds`、`memoryByteSeconds`、`ephemeralStorageByteSeconds`、`storageByteSeconds` 与通用字典 `extendedSeconds: map[string]int64` 存储，消除浮点与整除截断。
 
