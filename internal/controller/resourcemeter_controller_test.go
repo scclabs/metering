@@ -22,191 +22,317 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/metering"
 )
 
 var _ = Describe("ResourceMeter Controller", func() {
-	Context("When reconciling a resource", func() {
+	ctx := context.Background()
+
+	It("meters multi-tenant namespaces locally, resolves Deployment/CRD workloads, integrates resize, and seals deleted pods", func() {
 		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
+			meterName   = "cluster-default"
+			nsAlpha     = "tenant-alpha"
+			nsBeta      = "tenant-beta"
+			nodeName    = "gpu-node-01"
+			scName      = "nvme-ssd"
+			deployName  = "infer-api"
+			appLabelKey = "app"
+			instTypeK   = "node.kubernetes.io/instance-type"
+			gpuProdK    = "nvidia.com/gpu.product"
+			costK       = "billing.example.io/cost-center"
+			appTierK    = "tier"
 		)
 
-		ctx := context.Background()
+		Expect(k8sClient.Create(ctx, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: nodeName,
+				Labels: map[string]string{
+					instTypeK: "gpu.h100.8x",
+					gpuProdK:  "NVIDIA-H100-80GB",
+				},
+			},
+		})).To(Succeed())
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
-		}
-		resourcemeter := &meteringv1alpha1.ResourceMeter{}
-
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind ResourceMeter")
-			err := k8sClient.Get(ctx, typeNamespacedName, resourcemeter)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &meteringv1alpha1.ResourceMeter{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					Spec: meteringv1alpha1.ResourceMeterSpec{
-						Selector: meteringv1alpha1.ResourceSelector{},
-						Resources: []meteringv1alpha1.ResourceMetric{
-							{Type: meteringv1alpha1.ResourceTypeCPU, Unit: "core-hour"},
-						},
-					},
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
-
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &meteringv1alpha1.ResourceMeter{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("Cleanup the specific resource instance ResourceMeter")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &ResourceMeterReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
-
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
-	})
-
-	Context("When metering with UTC hourly windows and workspace dimensions", func() {
-		ctx := context.Background()
-
-		It("slices deterministic UTC windows, marks closed windows immutable, and captures GPU/Spot dimensions", func() {
-			const (
-				nsName      = "meter-ws-ns"
-				meterName   = "hourly-gpu"
-				costCenterK = "cost-center"
-			)
+		for _, ns := range []struct {
+			name string
+			cc   string
+		}{
+			{nsAlpha, "cc-ai-lab"},
+			{nsBeta, "cc-nlp"},
+		} {
 			Expect(k8sClient.Create(ctx, &corev1.Namespace{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: nsName,
-					Labels: map[string]string{
-						metering.LabelWorkspaceName: "ws-compute",
-						costCenterK:                 "ai-research",
-					},
+					Name:   ns.name,
+					Labels: map[string]string{costK: ns.cc},
 				},
 			})).To(Succeed())
+		}
 
-			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "gpu-trainer",
-					Namespace: nsName,
-					Labels: map[string]string{
-						metering.LabelInstanceType: "gpu.h100.8x",
-						metering.LabelProvisioning: "Spot",
-						metering.LabelGPUProduct:   "H100-80GB",
+		// Create Deployment -> ReplicaSet -> Pod in tenant-alpha
+		replicas := int32(1)
+		deploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: deployName, Namespace: nsAlpha},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabelKey: deployName}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabelKey: deployName}},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "srv", Image: "nginx:alpine"}},
 					},
 				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{
-						Name:  "worker",
-						Image: "pytorch:latest",
-						Resources: corev1.ResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceCPU:    resource.MustParse("8"),
-								corev1.ResourceMemory: resource.MustParse("64Gi"),
-								"nvidia.com/gpu":      resource.MustParse("4"),
-								"rdma/hca":            resource.MustParse("1"),
-							},
-							Limits: corev1.ResourceList{
-								"nvidia.com/gpu": resource.MustParse("4"),
-								"rdma/hca":       resource.MustParse("1"),
-							},
+			},
+		}
+		Expect(k8sClient.Create(ctx, deploy)).To(Succeed())
+
+		isCtrl := true
+		rs := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "infer-api-6d8f9",
+				Namespace: nsAlpha,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "Deployment", Name: deploy.Name, UID: deploy.UID, Controller: &isCtrl,
+				}},
+			},
+			Spec: appsv1.ReplicaSetSpec{
+				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabelKey: deployName}},
+				Template: deploy.Spec.Template,
+			},
+		}
+		Expect(k8sClient.Create(ctx, rs)).To(Succeed())
+
+		// Use synthetic historical dates so meter.CreationTimestamp floor does not clamp multi-window test slices.
+		podStart := time.Date(2026, 11, 29, 10, 15, 0, 0, time.UTC)
+		podAlpha := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "worker-0",
+				Namespace: nsAlpha,
+				Labels:    map[string]string{appLabelKey: deployName, appTierK: "serving"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: nodeName,
+				Containers: []corev1.Container{{
+					Name:  "worker",
+					Image: "vllm:latest",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:              resource.MustParse("2500m"),
+							corev1.ResourceMemory:           resource.MustParse("32Gi"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+							"nvidia.com/gpu":                resource.MustParse("4"),
+							"rdma/hca":                      resource.MustParse("1"),
 						},
-					}},
-				},
-			}
-			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
-			podStart := metav1.NewTime(time.Date(2026, 11, 29, 10, 15, 0, 0, time.UTC))
-			pod.Status.Phase = corev1.PodRunning
-			pod.Status.StartTime = &podStart
-			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-
-			meter := &meteringv1alpha1.ResourceMeter{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      meterName,
-					Namespace: nsName,
-				},
-				Spec: meteringv1alpha1.ResourceMeterSpec{
-					Selector: meteringv1alpha1.ResourceSelector{
-						Namespaces: []string{nsName},
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu": resource.MustParse("4"),
+							"rdma/hca":       resource.MustParse("1"),
+						},
 					},
-					Resources: []meteringv1alpha1.ResourceMetric{
-						{Type: meteringv1alpha1.ResourceTypeGPU, Unit: "gpu-hour"},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, podAlpha)).To(Succeed())
+		podStartMeta := metav1.NewTime(podStart)
+		podAlpha.Status.Phase = corev1.PodRunning
+		podAlpha.Status.StartTime = &podStartMeta
+		podAlpha.Status.Conditions = []corev1.PodCondition{{
+			Type:               corev1.PodScheduled,
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: podStartMeta,
+		}}
+		Expect(k8sClient.Status().Update(ctx, podAlpha)).To(Succeed())
+
+		// Unscheduled Pending Pod in tenant-alpha must NOT be metered.
+		pendingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "queued-job", Namespace: nsAlpha},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "job",
+					Image: "busybox",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")},
 					},
-					WindowDuration:    &metav1.Duration{Duration: time.Hour},
-					ExternalLabelKeys: []string{costCenterK},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pendingPod)).To(Succeed())
+
+		// Identically named Pod "worker-0" in tenant-beta owned by a PyTorchJob custom CRD.
+		podBeta := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "worker-0",
+				Namespace: nsBeta,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "kubeflow.org/v1", Kind: "PyTorchJob", Name: "llama3-sft", UID: "uid-ptjob", Controller: &isCtrl,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: nodeName,
+				Containers: []corev1.Container{{
+					Name:  "trainer",
+					Image: "pytorch:latest",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+					},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, podBeta)).To(Succeed())
+		podBeta.Status.Phase = corev1.PodRunning
+		podBeta.Status.StartTime = &podStartMeta
+		Expect(k8sClient.Status().Update(ctx, podBeta)).To(Succeed())
+
+		// Bound PVC in tenant-alpha (plus unbound Pending PVC that must be skipped).
+		scVal := scName
+		pvcBound := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "dataset-pvc", Namespace: nsAlpha},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				StorageClassName: &scVal,
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("100Gi")},
 				},
-			}
-			Expect(k8sClient.Create(ctx, meter)).To(Succeed())
+			},
+		}
+		Expect(k8sClient.Create(ctx, pvcBound)).To(Succeed())
+		pvcBound.Status.Phase = corev1.ClaimBound
+		pvcBound.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("100Gi")}
+		Expect(k8sClient.Status().Update(ctx, pvcBound)).To(Succeed())
 
-			now := time.Date(2026, 11, 29, 12, 30, 0, 0, time.UTC)
-			reconciler := &ResourceMeterReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-				Now:    func() time.Time { return now },
-			}
-			_, err := reconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: meterName, Namespace: nsName},
-			})
-			Expect(err).NotTo(HaveOccurred())
+		pvcPending := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "unbound-pvc", Namespace: nsAlpha},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("500Gi")},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pvcPending)).To(Succeed())
 
-			var usages meteringv1alpha1.ResourceUsageList
-			Expect(k8sClient.List(ctx, &usages, client.InNamespace(nsName))).To(Succeed())
-			Expect(usages.Items).To(HaveLen(3))
-
-			closedName := metering.WindowRecordName(meterName, "Pod", nsName, "gpu-trainer", podStart.Time)
-			var firstWindow meteringv1alpha1.ResourceUsage
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: closedName, Namespace: nsName}, &firstWindow)).To(Succeed())
-			Expect(firstWindow.Status.WindowClosed).To(BeTrue())
-			Expect(firstWindow.Status.Workspace).To(Equal("ws-compute"))
-			Expect(firstWindow.Status.InstanceType).To(Equal("gpu.h100.8x"))
-			Expect(firstWindow.Status.ProvisioningTier).To(Equal("Spot"))
-			Expect(firstWindow.Status.Dimensions).To(Equal(map[string]string{costCenterK: "ai-research"}))
-			Expect(firstWindow.Status.Allocations.GPUs).To(Equal(int64(4)))
-			Expect(firstWindow.Status.Allocations.RDMA).To(Equal(int64(1)))
-			Expect(firstWindow.Status.Allocations.GPUModel).To(Equal("H100-80GB"))
-			// First window is 45 minutes = 2700 seconds -> 4 GPUs * 2700s = 10800 GPUSeconds.
-			Expect(firstWindow.Status.GPUSeconds).To(Equal(int64(10800)))
-			rvBefore := firstWindow.ResourceVersion
-
-			// Advance clock within next reconcile and verify closed window is never rewritten.
-			now = time.Date(2026, 11, 29, 12, 45, 0, 0, time.UTC)
-			_, err = reconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: meterName, Namespace: nsName},
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			var firstAfter meteringv1alpha1.ResourceUsage
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: closedName, Namespace: nsName}, &firstAfter)).To(Succeed())
-			Expect(firstAfter.ResourceVersion).To(Equal(rvBefore))
+		// Create cluster-scoped ResourceMeter policy.
+		winDur := metav1.Duration{Duration: time.Hour}
+		meter := &meteringv1alpha1.ResourceMeter{
+			ObjectMeta: metav1.ObjectMeta{Name: meterName},
+			Spec: meteringv1alpha1.ResourceMeterSpec{
+				Selector: meteringv1alpha1.ResourceSelector{
+					Namespaces: []string{nsAlpha, nsBeta},
+				},
+				WindowDuration: &winDur,
+				Dimensions: meteringv1alpha1.DimensionExtractorSpec{
+					NamespaceLabels: []string{costK},
+					ResourceLabels:  []string{appTierK},
+					NodeLabels:      []string{instTypeK, gpuProdK},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, meter)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, meter)
 		})
+
+		now := time.Date(2026, 11, 29, 12, 30, 0, 0, time.UTC)
+		reconciler := &ResourceMeterReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Now:    func() time.Time { return now },
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: meterName}})
+		Expect(err).NotTo(HaveOccurred())
+
+		// Verify tenant-alpha has 3 Pod windows (10:00, 11:00, 12:00); queued-job & unbound-pvc produced 0!
+		var alphaUsages meteringv1alpha1.ResourceUsageList
+		Expect(k8sClient.List(ctx, &alphaUsages, client.InNamespace(nsAlpha),
+			client.MatchingLabels{meteringv1alpha1.LabelResourceKind: "Pod"})).To(Succeed())
+		Expect(alphaUsages.Items).To(HaveLen(3))
+
+		firstBucket := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+		firstName := metering.WindowRecordName(meterName, meteringv1alpha1.MeteredKindPod, podAlpha.Name, string(podAlpha.UID), firstBucket)
+		var firstWin meteringv1alpha1.ResourceUsage
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsAlpha, Name: firstName}, &firstWin)).To(Succeed())
+
+		Expect(firstWin.Status.WindowClosed).To(BeTrue())
+		Expect(firstWin.Labels[meteringv1alpha1.LabelWindowStart]).To(Equal("202611291000"))
+		Expect(firstWin.Labels[meteringv1alpha1.LabelWindowClosed]).To(Equal("true"))
+		Expect(firstWin.Labels[meteringv1alpha1.LabelWorkloadKind]).To(Equal("Deployment"))
+		Expect(firstWin.Labels[meteringv1alpha1.LabelWorkloadName]).To(Equal(deployName))
+		Expect(firstWin.Spec.WorkloadRef.Kind).To(Equal("Deployment"))
+		Expect(firstWin.Spec.WorkloadRef.Name).To(Equal(deployName))
+		// 45 minutes = 2700s -> 2500m * 2700s = 6,750,000 millicore-seconds; 4 GPUs * 2700s = 10,800 GPU-seconds
+		Expect(firstWin.Status.ActiveSeconds).To(Equal(int64(2700)))
+		Expect(firstWin.Status.Usage.CPUMilliCoreSeconds).To(Equal(int64(2500 * 2700)))
+		Expect(firstWin.Status.Usage.ExtendedSeconds["nvidia.com/gpu"]).To(Equal(int64(4 * 2700)))
+		Expect(firstWin.Status.Usage.ExtendedSeconds["rdma/hca"]).To(Equal(int64(1 * 2700)))
+		Expect(firstWin.Status.Dimensions).To(Equal(map[string]string{
+			costK:     "cc-ai-lab",
+			appTierK:  "serving",
+			instTypeK: "gpu.h100.8x",
+			gpuProdK:  "NVIDIA-H100-80GB",
+		}))
+		rvBefore := firstWin.ResourceVersion
+
+		// Verify tenant-beta got its own isolated ResourceUsage records with PyTorchJob workload attribution!
+		var betaUsages meteringv1alpha1.ResourceUsageList
+		Expect(k8sClient.List(ctx, &betaUsages, client.InNamespace(nsBeta))).To(Succeed())
+		Expect(betaUsages.Items).To(HaveLen(3))
+		Expect(betaUsages.Items[0].Spec.WorkloadRef.Kind).To(Equal("PyTorchJob"))
+		Expect(betaUsages.Items[0].Spec.WorkloadRef.Name).To(Equal("llama3-sft"))
+
+		// Advance clock to 12:45 and simulate Pod deletion event in tenant-beta; verify open window seals immediately
+		// while closed window in tenant-alpha is never rewritten.
+		now = time.Date(2026, 11, 29, 12, 45, 0, 0, time.UTC)
+		reconciler.recordDeletedPod(podBeta, now)
+		Expect(k8sClient.Delete(ctx, podBeta)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: podEventNamespacePrefix + nsBeta,
+			Name:      podBeta.Name,
+		}})
+		Expect(err).NotTo(HaveOccurred())
+
+		openBucket := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+		betaLastWinName := metering.WindowRecordName(meterName, meteringv1alpha1.MeteredKindPod, podBeta.Name, string(podBeta.UID), openBucket)
+		var betaClosed meteringv1alpha1.ResourceUsage
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsBeta, Name: betaLastWinName}, &betaClosed)).To(Succeed())
+		Expect(betaClosed.Status.WindowClosed).To(BeTrue())
+		Expect(betaClosed.Labels[meteringv1alpha1.LabelWindowClosed]).To(Equal("true"))
+		// 45 minutes in 12:00..12:45 = 2700s * 4000m = 10,800,000 millicore-seconds
+		Expect(betaClosed.Status.ActiveSeconds).To(Equal(int64(2700)))
+		Expect(betaClosed.Status.Usage.CPUMilliCoreSeconds).To(Equal(int64(4000 * 2700)))
+
+		// Verify closed window in tenant-alpha was never rewritten.
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: meterName}})
+		Expect(err).NotTo(HaveOccurred())
+		var firstAfter meteringv1alpha1.ResourceUsage
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsAlpha, Name: firstName}, &firstAfter)).To(Succeed())
+		Expect(firstAfter.ResourceVersion).To(Equal(rvBefore))
+
+		// Verify bound PVC in tenant-alpha is metered at current wall-clock window while unbound-pvc is ignored.
+		realNow := time.Now().UTC().Add(10 * time.Minute)
+		reconciler.Now = func() time.Time { return realNow }
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: meterName}})
+		Expect(err).NotTo(HaveOccurred())
+
+		var pvcUsages meteringv1alpha1.ResourceUsageList
+		Expect(k8sClient.List(ctx, &pvcUsages, client.InNamespace(nsAlpha),
+			client.MatchingLabels{meteringv1alpha1.LabelResourceKind: "PersistentVolumeClaim"})).To(Succeed())
+		Expect(pvcUsages.Items).NotTo(BeEmpty())
+		for _, item := range pvcUsages.Items {
+			Expect(item.Spec.ResourceRef.Name).To(Equal("dataset-pvc"))
+			Expect(item.Status.Dimensions[metering.DimensionStorageClass]).To(Equal(scName))
+		}
 	})
 })

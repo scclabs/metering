@@ -1,106 +1,103 @@
 # CRD 与 API 参考
 
-API Group 为 `metering.scclabs.dev/v1alpha1`，包含 `ResourceMeter`（计量配置）与 `ResourceUsage`（计量结果）两个 Namespaced CRD。
+API Group 为 `metering.scclabs.dev/v1alpha1`，包含 `ResourceMeter`（Cluster 作用域计量策略）与 `ResourceUsage`（Namespaced 作用域租户计量账本）。
 
-## ResourceMeter
+## 1. ResourceMeter（Cluster 作用域，简称 `rmeter`）
 
 ### 示例配置
 
-计量 Pod 计算资源：
-
 ```yaml
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
-  name: pod-meter
-  namespace: default
+  name: cluster-default
 spec:
   selector:
-    namespaces:
-      - default
-    labelSelector:
-      matchLabels:
-        app: myapp
-  resources:
-    - type: cpu
-      unit: core-hour
-    - type: memory
-      unit: GiB-hour
-    - type: gpu
-      unit: gpu-hour
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - metering-system
+  windowDuration: 1h
   collectionInterval: 1m
-  retentionPeriod: 168h  # 7 days
+  retentionPeriod: 168h
+  dimensions:
+    namespaceLabels:
+      - team
+      - cost-center
+    resourceLabels:
+      - tier
+    nodeLabels:
+      - node.kubernetes.io/instance-type
+      - nvidia.com/gpu.product
 ```
 
-计量 PVC 存储资源：
+### `spec` 字段说明
 
-```yaml
-apiVersion: metering.scclabs.dev/v1alpha1
-kind: ResourceMeter
-metadata:
-  name: pvc-meter
-  namespace: default
-spec:
-  selector:
-    namespaces:
-      - default
-  resources:
-    - type: storage
-      unit: GiB
-  collectionInterval: 5m
-```
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `selector.namespaceSelector` | `*LabelSelector` | 空（匹配全部非排除 NS） | 按标签筛选目标租户 Namespace |
+| `selector.namespaces` | `[]string` | 空 | 显式指定纳入计量的 Namespace 白名单 |
+| `selector.excludeNamespaces` | `[]string` | `["kube-system","kube-public","kube-node-lease","metering-system"]` | 排除的系统或非租户 Namespace |
+| `selector.labelSelector` | `*LabelSelector` | 空 | 按标签筛选目标 Pod / PVC |
+| `selector.resourceTypes` | `[]MeteredResourceKind` | `["Pod","PersistentVolumeClaim"]` | 限制计量的基础资源类型 |
+| `windowDuration` | `Duration` | `1h` | 对齐的 UTC 时间窗口大小（如 `15m`、`1h`、`24h`） |
+| `collectionInterval` | `Duration` | `1m` | 运行中资源的周期性水位线推进间隔 |
+| `retentionPeriod` | `Duration` | `168h` | 已封账记录（`windowClosed=true`）的保留时长（设为 `0s` 关闭自动删除） |
+| `dimensions.namespaceLabels` | `[]string` | 空 | 从租户 Namespace 提取到 `status.dimensions` 的标签键 |
+| `dimensions.resourceLabels` | `[]string` | 空 | 从被计量 Pod / PVC 提取到 `status.dimensions` 的标签键（同名覆盖 Namespace 标签） |
+| `dimensions.nodeLabels` | `[]string` | 空 | 从 Pod 所在 Node 提取到 `status.dimensions` 的标签键（如实例规格、GPU 卡型） |
 
-### spec 字段
+---
 
-| 字段 | 类型 | 描述 |
-|---|---|---|
-| `spec.selector` | `ResourceSelector` | 资源选择器（`namespaces`、`labelSelector`、`resourceTypes`） |
-| `spec.resources[]` | `ResourceMetric` | 要计量的资源类型列表（`cpu`、`memory`、`gpu`、`storage`） |
-| `spec.collectionInterval` | `Duration` | 数据收集间隔（默认 `1m`） |
-| `spec.retentionPeriod` | `Duration` | 数据保留时长（默认 `168h`） |
-| `spec.windowDuration` | `Duration` | 可选 UTC 整点对齐窗口时长（如 `1h`）；未设置时按资源保留单条累计记录 |
-| `spec.externalLabelKeys[]` | `[]string` | 从被计量资源或其 Namespace 传播到 `status.dimensions` 的额外标签键 |
+## 2. ResourceUsage（Namespaced 作用域，简称 `rusage`）
 
-### 资源类型（`spec.resources[].type`）
+每条 `ResourceUsage` 创建在被计量资源所在的租户 `Namespace` 下，代表单个资源在一个对齐 UTC 桶 `[windowStart, windowEnd)` 内的计量切片。
 
-- `cpu`：CPU 核心数（累计字段 `status.cpuCoreSeconds`）
-- `memory`：内存字节数（累计字段 `status.memoryByteSeconds`）
-- `gpu`：GPU 数量（支持 `nvidia.com/gpu`、`amd.com/gpu`、`gpu`，累计字段 `status.gpuSeconds`；RDMA 设备计数记录在 `status.allocations.rdma`）
-- `storage`：存储字节数（累计字段 `status.storageByteSeconds`）
+### 标准索引标签（`metadata.labels`）
 
-## ResourceUsage
+| 标签键 | 说明 |
+|---|---|
+| `metering.scclabs.dev/meter` | 关联的 `ResourceMeter` 名称 |
+| `metering.scclabs.dev/resource-kind` | `Pod` 或 `PersistentVolumeClaim` |
+| `metering.scclabs.dev/workload-kind` | 顶层根负载类型（如 `Deployment`、`StatefulSet`、`PyTorchJob`） |
+| `metering.scclabs.dev/workload-name` | 顶层根负载名称 |
+| `metering.scclabs.dev/window-start` | 对齐的 UTC 窗口起点时间戳（`YYYYMMDDHHMM`） |
+| `metering.scclabs.dev/window-closed` | 窗口是否已封账锁定（`"true"` / `"false"`） |
 
-| 字段 | 类型 | 描述 |
+### 字段参考
+
+| 字段 | 类型 | 说明 |
 |---|---|---|
 | `spec.meterRef` | `string` | 关联的 `ResourceMeter` 名称 |
-| `spec.resourceRef` | `ResourceReference` | 被计量的资源引用 |
-| `spec.parentRefs[]` | `[]ResourceReference` | 父资源信息列表 |
-| `spec.timeRange` | `TimeRange` | 时间范围（`startTime`、`endTime`） |
-| `spec.windowStart` | `Time` | 启用窗口计量时的 UTC 窗口起始边界 |
-| `spec.windowEnd` | `Time` | 启用窗口计量时的 UTC 窗口结束边界 |
-| `status.allocations` | `ResourceAllocations` | 资源申请量（`cpu`、`memory`、`gpu`/`gpus`、`gpuModel`、`rdma`、`storage`） |
-| `status.runningHours` | `string` | 运行时长（小时） |
-| `status.cpuCoreSeconds` | `int64` | 累计 CPU 请求核·秒 |
-| `status.gpuSeconds` | `int64` | 累计 GPU 请求卡·秒 |
-| `status.memoryByteSeconds` | `int64` | 累计内存请求字节·秒 |
-| `status.storageByteSeconds` | `int64` | 累计存储请求字节·秒 |
-| `status.workspace` | `string` | 解析出的所属 Workspace（来自 `workspace.scclabs.dev/name` 或兼容 `project`） |
-| `status.instanceType` | `string` | 实例规格标签（来自 `workspace.scclabs.dev/instance-type`） |
-| `status.provisioningTier` | `string` | 算力供给模式（`OnDemand` / `Tidal` / `Spot`） |
-| `status.dimensions` | `map[string]string` | 通过 `externalLabelKeys` 提取的自定义维度标签 |
-| `status.windowClosed` | `bool` | 标记历史 UTC 窗口已关闭，后续调谐跳过重写 |
-| `status.cost` | `string` | 计费金额（可选） |
-| `status.lastUpdateTime` | `Time` | 最近一次计算时间 |
+| `spec.resourceRef` | `ObjectReference` | 被计量的 Pod 或 PVC 引用（`apiVersion`、`kind`、`name`、`uid`） |
+| `spec.workloadRef` | `ObjectReference` | 溯源解析出的顶层根负载（独立资源则指向自身） |
+| `spec.ownerChain` | `[]ObjectReference` | 从直接父控制器到顶层根负载的控制链 |
+| `spec.windowStart` / `spec.windowEnd` | `Time` | 对齐后的 UTC 窗口起止边界 `[windowStart, windowEnd)` |
+| `spec.retentionPeriod` | `Duration` | 封账后生效的保留时长快照 |
+| `status.activeRange` | `ActiveTimeRange` | 窗口内实际活跃起止时间（`startTime`、`endTime`）与上次积分水位线（`lastSampleTime`） |
+| `status.activeSeconds` | `int64` | 窗口内累计活跃秒数 |
+| `status.requests` | `ResourceList` | 最新生效的标准 K8s 资源请求快照（如 `cpu`、`memory`、`nvidia.com/gpu`、`storage`） |
+| `status.usage.cpuMilliCoreSeconds` | `int64` | 累计 CPU 请求毫核·秒（`1 Core * 1h = 3,600,000`） |
+| `status.usage.memoryByteSeconds` | `int64` | 累计内存请求字节·秒 |
+| `status.usage.ephemeralStorageByteSeconds` | `int64` | 累计临时存储请求字节·秒 |
+| `status.usage.storageByteSeconds` | `int64` | 累计已绑定 PVC 持久存储字节·秒 |
+| `status.usage.extendedSeconds` | `map[string]int64` | 累计扩展设备资源单位·秒（如 `nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca`） |
+| `status.dimensions` | `map[string]string` | 提取的客观元数据维度（PVC 自动附带 `storageClassName` 与 `volumeMode`） |
+| `status.windowClosed` | `bool` | 是否已封账只读 |
 
-## 常用查看命令
+---
+
+## 3. 常用查询命令
 
 ```bash
-# 查看所有计量配置
-kubectl get resourcemeters
+# 查看全局计量策略状态
+kubectl get rmeter
 
-# 查看计量结果
-kubectl get resourceusages
+# 租户查看自身 Namespace 用量
+kubectl get rusage -n <tenant-namespace>
 
-# 查看详细信息
-kubectl describe resourceusage pod-meter-<pod-name>
+# 平台计费系统拉取指定 UTC 整点已封账切片
+kubectl get rusage -A \
+  -l metering.scclabs.dev/window-closed=true,metering.scclabs.dev/window-start=202612060400
 ```

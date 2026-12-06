@@ -17,100 +17,147 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"slices"
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+// MeteredResourceKind defines supported base Kubernetes resource kinds.
+// +kubebuilder:validation:Enum=Pod;PersistentVolumeClaim
+type MeteredResourceKind string
 
-// ResourceMeterSpec defines the desired state of ResourceMeter
+const (
+	MeteredKindPod MeteredResourceKind = "Pod"
+	MeteredKindPVC MeteredResourceKind = "PersistentVolumeClaim"
+
+	DefaultWindowDuration     = time.Hour
+	DefaultCollectionInterval = time.Minute
+	DefaultRetentionPeriod    = 168 * time.Hour
+)
+
+// DefaultExcludedNamespaces lists system namespaces skipped when ExcludeNamespaces is nil.
+var DefaultExcludedNamespaces = []string{
+	"kube-system",
+	"kube-public",
+	"kube-node-lease",
+	"metering-system",
+}
+
+// DimensionExtractorSpec configures declarative label propagation into ResourceUsage.status.dimensions.
+type DimensionExtractorSpec struct {
+	// NamespaceLabels lists label keys copied from the tenant Namespace.
+	// +optional
+	NamespaceLabels []string `json:"namespaceLabels,omitempty"`
+
+	// ResourceLabels lists label keys copied from the metered Pod or PVC
+	// (overrides NamespaceLabels on key collision).
+	// +optional
+	ResourceLabels []string `json:"resourceLabels,omitempty"`
+
+	// NodeLabels lists label keys copied from the scheduled Node of a Pod
+	// (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
+	// +optional
+	NodeLabels []string `json:"nodeLabels,omitempty"`
+}
+
+// ResourceSelector defines which tenant namespaces and workload resources to meter.
+type ResourceSelector struct {
+	// NamespaceSelector filters target tenant Namespaces by labels
+	// (empty matches all non-excluded Namespaces).
+	// +optional
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
+
+	// Namespaces restricts metering to an explicit allowlist of Namespace names when non-empty.
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+
+	// ExcludeNamespaces skips system or unmanaged Namespaces.
+	// Defaults to ["kube-system", "kube-public", "kube-node-lease", "metering-system"] when omitted.
+	// +optional
+	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
+
+	// LabelSelector filters target Pods and PVCs by labels.
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+
+	// ResourceTypes restricts metered resource kinds.
+	// Defaults to ["Pod", "PersistentVolumeClaim"] when empty.
+	// +optional
+	ResourceTypes []MeteredResourceKind `json:"resourceTypes,omitempty"`
+}
+
+// ResourceMeterSpec defines the desired cluster-wide metering policy.
 type ResourceMeterSpec struct {
-	// Selector defines which resources to meter
-	// +required
-	Selector ResourceSelector `json:"selector"`
+	// Selector defines which tenant namespaces and workload resources to meter.
+	// +optional
+	Selector ResourceSelector `json:"selector,omitempty"`
 
-	// Resources defines which resource types to meter (cpu, memory, gpu, storage)
-	// +required
-	// +kubebuilder:validation:MinItems=1
-	Resources []ResourceMetric `json:"resources"`
+	// WindowDuration is the deterministic UTC bucket size (for example "1h", "15m").
+	// +optional
+	// +kubebuilder:default="1h"
+	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 
-	// CollectionInterval defines how often to collect usage data
+	// CollectionInterval is the periodic watermark advancement interval for running resources.
 	// +optional
 	// +kubebuilder:default="1m"
 	CollectionInterval *metav1.Duration `json:"collectionInterval,omitempty"`
 
-	// RetentionPeriod defines how long to keep usage data
+	// RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
+	// Set to "0s" to disable automatic deletion.
 	// +optional
 	// +kubebuilder:default="168h"
 	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
 
-	// WindowDuration aligns metering records into deterministic UTC time windows
-	// (for example "1h"). When unset, one cumulative record is kept per resource.
+	// Dimensions configures generic metadata label extraction from Namespace, Pod/PVC, and Node.
 	// +optional
-	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
-
-	// ExternalLabelKeys lists extra label keys propagated from metered resources
-	// (or their Namespaces) into ResourceUsage.status.dimensions.
-	// +optional
-	ExternalLabelKeys []string `json:"externalLabelKeys,omitempty"`
+	Dimensions DimensionExtractorSpec `json:"dimensions,omitempty"`
 }
 
-// ResourceSelector defines which resources to meter
-type ResourceSelector struct {
-	// Namespaces to include (empty means all namespaces)
-	// +optional
-	Namespaces []string `json:"namespaces,omitempty"`
-
-	// LabelSelector to filter resources
-	// +optional
-	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
-
-	// ResourceTypes to meter (Pod, PersistentVolumeClaim, etc.)
-	// +optional
-	ResourceTypes []string `json:"resourceTypes,omitempty"`
+// EffectiveWindowDuration returns WindowDuration or DefaultWindowDuration (1h) when unset/non-positive.
+func (s *ResourceMeterSpec) EffectiveWindowDuration() time.Duration {
+	if s.WindowDuration != nil && s.WindowDuration.Duration > 0 {
+		return s.WindowDuration.Duration
+	}
+	return DefaultWindowDuration
 }
 
-// ResourceMetric defines a resource type to meter
-type ResourceMetric struct {
-	// Type of resource (cpu, memory, gpu, storage)
-	// +required
-	// +kubebuilder:validation:Enum=cpu;memory;gpu;storage
-	Type ResourceType `json:"type"`
-
-	// Unit for billing (e.g., core-hour, GiB-hour, gpu-hour, GiB)
-	// +required
-	Unit string `json:"unit"`
+// EffectiveCollectionInterval returns CollectionInterval or DefaultCollectionInterval (1m) when unset/non-positive.
+func (s *ResourceMeterSpec) EffectiveCollectionInterval() time.Duration {
+	if s.CollectionInterval != nil && s.CollectionInterval.Duration > 0 {
+		return s.CollectionInterval.Duration
+	}
+	return DefaultCollectionInterval
 }
 
-// ResourceType defines the type of resource to meter
-// +kubebuilder:validation:Enum=cpu;memory;gpu;storage
-type ResourceType string
+// EffectiveRetentionPeriod returns RetentionPeriod; nil defaults to 168h, while explicit <=0 disables TTL cleanup.
+func (s *ResourceMeterSpec) EffectiveRetentionPeriod() time.Duration {
+	if s.RetentionPeriod == nil {
+		return DefaultRetentionPeriod
+	}
+	return s.RetentionPeriod.Duration
+}
 
-const (
-	ResourceTypeCPU     ResourceType = "cpu"
-	ResourceTypeMemory  ResourceType = "memory"
-	ResourceTypeGPU     ResourceType = "gpu"
-	ResourceTypeStorage ResourceType = "storage"
-)
+// MetersKind reports whether kind is enabled by Selector.ResourceTypes (empty means both Pod and PVC).
+func (s *ResourceMeterSpec) MetersKind(kind MeteredResourceKind) bool {
+	if len(s.Selector.ResourceTypes) == 0 {
+		return true
+	}
+	return slices.Contains(s.Selector.ResourceTypes, kind)
+}
 
 // ResourceMeterStatus defines the observed state of ResourceMeter.
 type ResourceMeterStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// ObservedNamespaces records the count of active tenant Namespaces matched in the latest reconcile.
+	// +optional
+	ObservedNamespaces int32 `json:"observedNamespaces,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// LastSyncTime is when periodic reconciliation last completed.
+	// +optional
+	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
 
-	// conditions represent the current state of the ResourceMeter resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// Conditions represent the current state of the ResourceMeter policy.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -119,8 +166,15 @@ type ResourceMeterStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster,shortName=rmeter
+// +kubebuilder:printcolumn:name="Window",type="string",JSONPath=".spec.windowDuration"
+// +kubebuilder:printcolumn:name="Interval",type="string",JSONPath=".spec.collectionInterval"
+// +kubebuilder:printcolumn:name="Retention",type="string",JSONPath=".spec.retentionPeriod"
+// +kubebuilder:printcolumn:name="Namespaces",type="integer",JSONPath=".status.observedNamespaces"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
-// ResourceMeter is the Schema for the resourcemeters API
+// ResourceMeter is the Schema for the cluster-scoped resourcemeters API.
 type ResourceMeter struct {
 	metav1.TypeMeta `json:",inline"`
 
@@ -129,7 +183,7 @@ type ResourceMeter struct {
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
 	// spec defines the desired state of ResourceMeter
-	// +required
+	// +optional
 	Spec ResourceMeterSpec `json:"spec"`
 
 	// status defines the observed state of ResourceMeter
@@ -139,7 +193,7 @@ type ResourceMeter struct {
 
 // +kubebuilder:object:root=true
 
-// ResourceMeterList contains a list of ResourceMeter
+// ResourceMeterList contains a list of ResourceMeter.
 type ResourceMeterList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`

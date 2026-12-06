@@ -4,19 +4,25 @@
 
 ## 项目概述
 
-`Metering`（`scclabs/metering`）是一个面向云原生与 AI 算力集群的 Kubernetes 资源计量算子，基于**请求申请量（requests）**（而非实际瞬时监控利用率）进行计费计量：
-- **计算资源**：CPU、Memory、GPU、RDMA
-- **存储资源**：PersistentVolumeClaims（PVC）
+`Metering`（`scclabs/metering`）是一个以 **Kubernetes Namespace 为租户基础**、面向**通用 Workload**（原生、开源、自定义 CRD）的资源计量算子，基于**请求申请量（requests）**进行确定性无损计量（**只计量、不参与计费定价**）：
+- **计算资源**：CPU（毫核·秒）、Memory（字节·秒）、EphemeralStorage（字节·秒）及任意扩展设备资源（如 `nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca` 等单位·秒）
+- **存储资源**：已绑定（`Bound`）PersistentVolumeClaims（字节·秒）
 
 ## 项目结构
 
-```
+```text
 api/v1alpha1/
-  resourcemeter_types.go       # ResourceMeter CRD（计量策略、选择器与 UTC 窗口切片配置）
-  resourceusage_types.go       # ResourceUsage CRD（计量结果与用量窗口记录）
+  resourcemeter_types.go       # ResourceMeter CRD（Cluster 级策略、选择器、UTC 窗口与维度提取规则）
+  resourceusage_types.go       # ResourceUsage CRD（Namespaced 租户本地窗口计量账本）
 internal/controller/
-  resourcemeter_controller.go  # 主计量调谐逻辑
-  resourceusage_controller.go  # 用量记录生命周期管理
+  resourcemeter_controller.go  # 主计量与 Pod/PVC 事件驱动调谐器
+  resourceusage_controller.go  # 已封账窗口 TTL 到期自动回收调谐器
+pkg/metering/
+  resources.go                 # KEP-753 Pod 请求与 PVC 容量/生命周期提取
+  window.go                    # 对齐 UTC 桶切片、UID 防碰撞命名与水位线增量积分
+  workload.go                  # 基于 ownerReferences + PartialObjectMetadata 的通用根负载解析器
+  dimensions.go                # 声明式 Namespace/Resource/Node 维度提取
+  metrics.go                   # 租户维度 Prometheus Counter 导出指标
 config/
   crd/bases/                   # 自动生成的 CRD（严禁手动编辑）
   rbac/role.yaml               # 自动生成的 RBAC（严禁手动编辑）
@@ -31,60 +37,21 @@ charts/metering/               # Helm Chart
 - `config/rbac/role.yaml` — 由 `make manifests` 生成
 - `api/v1alpha1/zz_generated.*.go` — 由 `make generate` 生成
 
-### 修改 API 类型后必须重新生成清单
+### 修改 API 类型后必须重新生成并同步清单
 ```bash
-make manifests  # 修改 *_types.go 或标记后重新生成 CRD 与 RBAC
-make generate   # 修改 *_types.go 后重新生成 DeepCopy
+make manifests generate  # 修改 *_types.go 或 RBAC 标记后重新生成 CRD、RBAC 与 DeepCopy
 ```
+修改 CRD / RBAC 后需同步更新 `charts/metering/templates/crd/` 与 `charts/metering/templates/rbac/`。
 
 ## 核心设计原则
 
-### 1. 基于请求配额（Requests）计费，而非实际使用量
-
-**计量来源：**
-- Pod：`spec.containers[].resources.requests`（配合 KEP-753 原地扩缩容与 Init 容器峰值语义，含 CPU、Memory、GPU、RDMA）
-- PVC：`spec.resources.requests.storage`
-
-**不直接计量：**
-- 瞬时 CPU/内存利用率（由 Prometheus 监控系统负责）
-- `metrics-server` 实时监控采样数据
-
-**原因：**
-- 计费模型简洁、确定且可重算对齐
-- 零外部监控栈强依赖，符合云原生计费标准
-
-### 2. 多级父资源与 Workspace 归属标签
-
-`ResourceUsage` 支持记录多级 `parentRefs[]` 以及 `Workspace` 维度标签（如 `workspace.scclabs.dev/name`、`instance-type`、`provisioning`、`externalLabelKeys`）：
-
-```yaml
-spec:
-  resourceRef:
-    name: training-job-worker-1
-    kind: Pod
-  parentRefs:
-    - name: training-platform
-      kind: worker
-      labels:
-        project: nlp-research
-        team: ai-lab
-```
-
-业务计费系统可按项目/Workspace、团队、实例规格、付费模式或父资源名称灵活聚合成本。
-
-## 实现细节
-
-### ResourceMeter 控制器调谐流程
-1. 列举匹配 `spec.selector`（命名空间与标签选择器）的 Pod 与 PVC；
-2. 抽取 `requests`、运行起止时间，并按 `spec.windowDuration`（如 `1h` UTC 整点对齐窗口）生成或更新幂等 `ResourceUsage`；
-3. 为已关闭历史窗口锁止写入，并通过 OwnerReference 在删除 `ResourceMeter` 时级联清理；
-4. 按 `spec.collectionInterval` 重新入队调谐。
-
-### 父资源引用提取模式
-自动识别并保留常见 Kubernetes 标签模式：
-- `app.kubernetes.io/name` + `app.kubernetes.io/component`
-- `app` + `component`
-- `owner` + `owner-kind`
+1. **职责纯粹（只计量不计费）**：严禁引入货币、单价、`cost` 等计费字段或硬编码私有业务域名标签；计费关联元数据统一通过 `spec.dimensions`（从 `Namespace`、`Pod/PVC`、`Node` 提取标签）输出至 `status.dimensions`。
+2. **以 Namespace 为租户隔离边界**：`ResourceMeter` 为 `Cluster` 作用域，`ResourceUsage` 必须就地创建在被计量资源所在的租户 `Namespace` 中。
+3. **严禁向业务 Pod / PVC 注入 Finalizer**：使用 Informer `DeleteEvent` 内存快照完成被删资源的窗口封账，绝不阻塞集群负载删除。
+4. **基于请求配额（Requests）与精准生命周期**：
+   - Pod 仅在已调度绑定节点（`spec.nodeName != ""`）后开始计量，优先读取 KEP-753 `status.containerStatuses[].allocatedResources` 回退 `spec.containers[].resources.requests`；
+   - PVC 仅在 `ClaimBound` 后开始计量，优先读取 `status.capacity.storage` 回退 `spec.resources.requests.storage`。
+5. **通用 `ownerReferences` 负载溯源**：通过 `WorkloadResolver` 递归解析 `ownerReferences` 至顶层根负载写入 `spec.workloadRef`，无需硬编码静态应用标签。
 
 ## 测试与部署
 
@@ -92,25 +59,9 @@ spec:
 # 单元测试与 envtest 集成测试
 make test
 
+# 代码规范检查
+make lint
+
 # Helm Chart 校验与渲染
-helm lint charts/metering
-helm template metering charts/metering --namespace metering-system
-
-# 镜像构建与部署
-export IMG=ghcr.io/scclabs/metering:0.2.1
-make docker-build docker-push IMG=$IMG
-make deploy IMG=$IMG
+make helm-lint helm-template
 ```
-
-## 与 Prometheus 监控体系的关系
-
-`Metering` 专注**确定性计费账本**，Prometheus 专注**运行时可观测性与利用率监控**，两者互补：
-1. `Metering` 基于 `requests` 计算准确公平的计费计量数据；
-2. Prometheus 展示真实硬件与计算利用率；
-3. 平台与用户结合两侧数据优化资源申请率。
-
-## 参考资料
-
-- **Kubebuilder Book**：<https://book.kubebuilder.io>
-- **API 规范约定**：<https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md>
-- **仓库地址**：<https://github.com/scclabs/metering>

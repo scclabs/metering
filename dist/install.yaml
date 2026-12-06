@@ -19,13 +19,35 @@ spec:
     kind: ResourceMeter
     listKind: ResourceMeterList
     plural: resourcemeters
+    shortNames:
+    - rmeter
     singular: resourcemeter
-  scope: Namespaced
+  scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.windowDuration
+      name: Window
+      type: string
+    - jsonPath: .spec.collectionInterval
+      name: Interval
+      type: string
+    - jsonPath: .spec.retentionPeriod
+      name: Retention
+      type: string
+    - jsonPath: .status.observedNamespaces
+      name: Namespaces
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ResourceMeter is the Schema for the resourcemeters API
+        description: ResourceMeter is the Schema for the cluster-scoped resourcemeters
+          API.
         properties:
           apiVersion:
             description: |-
@@ -49,49 +71,101 @@ spec:
             properties:
               collectionInterval:
                 default: 1m
-                description: CollectionInterval defines how often to collect usage
-                  data
+                description: CollectionInterval is the periodic watermark advancement
+                  interval for running resources.
                 type: string
-              externalLabelKeys:
-                description: |-
-                  ExternalLabelKeys lists extra label keys propagated from metered resources
-                  (or their Namespaces) into ResourceUsage.status.dimensions.
-                items:
-                  type: string
-                type: array
-              resources:
-                description: Resources defines which resource types to meter (cpu,
-                  memory, gpu, storage)
-                items:
-                  description: ResourceMetric defines a resource type to meter
-                  properties:
-                    type:
-                      description: Type of resource (cpu, memory, gpu, storage)
-                      enum:
-                      - cpu
-                      - memory
-                      - gpu
-                      - storage
+              dimensions:
+                description: Dimensions configures generic metadata label extraction
+                  from Namespace, Pod/PVC, and Node.
+                properties:
+                  namespaceLabels:
+                    description: NamespaceLabels lists label keys copied from the
+                      tenant Namespace.
+                    items:
                       type: string
-                    unit:
-                      description: Unit for billing (e.g., core-hour, GiB-hour, gpu-hour,
-                        GiB)
+                    type: array
+                  nodeLabels:
+                    description: |-
+                      NodeLabels lists label keys copied from the scheduled Node of a Pod
+                      (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
+                    items:
                       type: string
-                  required:
-                  - type
-                  - unit
-                  type: object
-                minItems: 1
-                type: array
+                    type: array
+                  resourceLabels:
+                    description: |-
+                      ResourceLabels lists label keys copied from the metered Pod or PVC
+                      (overrides NamespaceLabels on key collision).
+                    items:
+                      type: string
+                    type: array
+                type: object
               retentionPeriod:
                 default: 168h
-                description: RetentionPeriod defines how long to keep usage data
+                description: |-
+                  RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
+                  Set to "0s" to disable automatic deletion.
                 type: string
               selector:
-                description: Selector defines which resources to meter
+                description: Selector defines which tenant namespaces and workload
+                  resources to meter.
                 properties:
+                  excludeNamespaces:
+                    description: |-
+                      ExcludeNamespaces skips system or unmanaged Namespaces.
+                      Defaults to ["kube-system", "kube-public", "kube-node-lease", "metering-system"] when omitted.
+                    items:
+                      type: string
+                    type: array
                   labelSelector:
-                    description: LabelSelector to filter resources
+                    description: LabelSelector filters target Pods and PVCs by labels.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  namespaceSelector:
+                    description: |-
+                      NamespaceSelector filters target tenant Namespaces by labels
+                      (empty matches all non-excluded Namespaces).
                     properties:
                       matchExpressions:
                         description: matchExpressions is a list of label selector
@@ -137,40 +211,36 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                   namespaces:
-                    description: Namespaces to include (empty means all namespaces)
+                    description: Namespaces restricts metering to an explicit allowlist
+                      of Namespace names when non-empty.
                     items:
                       type: string
                     type: array
                   resourceTypes:
-                    description: ResourceTypes to meter (Pod, PersistentVolumeClaim,
-                      etc.)
+                    description: |-
+                      ResourceTypes restricts metered resource kinds.
+                      Defaults to ["Pod", "PersistentVolumeClaim"] when empty.
                     items:
+                      description: MeteredResourceKind defines supported base Kubernetes
+                        resource kinds.
+                      enum:
+                      - Pod
+                      - PersistentVolumeClaim
                       type: string
                     type: array
                 type: object
               windowDuration:
-                description: |-
-                  WindowDuration aligns metering records into deterministic UTC time windows
-                  (for example "1h"). When unset, one cumulative record is kept per resource.
+                default: 1h
+                description: WindowDuration is the deterministic UTC bucket size (for
+                  example "1h", "15m").
                 type: string
-            required:
-            - resources
-            - selector
             type: object
           status:
             description: status defines the observed state of ResourceMeter
             properties:
               conditions:
-                description: |-
-                  conditions represent the current state of the ResourceMeter resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                description: Conditions represent the current state of the ResourceMeter
+                  policy.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -229,9 +299,16 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lastSyncTime:
+                description: LastSyncTime is when periodic reconciliation last completed.
+                format: date-time
+                type: string
+              observedNamespaces:
+                description: ObservedNamespaces records the count of active tenant
+                  Namespaces matched in the latest reconcile.
+                format: int32
+                type: integer
             type: object
-        required:
-        - spec
         type: object
     served: true
     storage: true
@@ -250,13 +327,42 @@ spec:
     kind: ResourceUsage
     listKind: ResourceUsageList
     plural: resourceusages
+    shortNames:
+    - rusage
     singular: resourceusage
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.resourceRef.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.resourceRef.name
+      name: Resource
+      type: string
+    - jsonPath: .spec.workloadRef.kind
+      name: WorkloadKind
+      type: string
+    - jsonPath: .spec.workloadRef.name
+      name: Workload
+      type: string
+    - jsonPath: .spec.windowStart
+      name: WindowStart
+      type: string
+    - jsonPath: .status.activeSeconds
+      name: ActiveSec
+      type: integer
+    - jsonPath: .status.windowClosed
+      name: Closed
+      type: boolean
+    - jsonPath: .status.usage.cpuMilliCoreSeconds
+      name: CPUMilliSec
+      priority: 1
+      type: integer
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ResourceUsage is the Schema for the resourceusages API
+        description: ResourceUsage is the Schema for the namespaced resourceusages
+          API.
         properties:
           apiVersion:
             description: |-
@@ -276,35 +382,32 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of ResourceUsage
+            description: spec defines the immutable identity and window of ResourceUsage
             properties:
               meterRef:
-                description: MeterRef references the ResourceMeter that created this
-                  usage record
+                description: MeterRef is the name of the cluster-scoped ResourceMeter
+                  policy.
                 type: string
-              parentRefs:
-                description: ParentRefs contains hierarchical parent resource information
-                  for billing aggregation
+              ownerChain:
+                description: OwnerChain records intermediate controllers from immediate
+                  owner up to WorkloadRef (excluding ResourceRef).
                 items:
-                  description: ResourceReference identifies a Kubernetes resource
+                  description: ObjectReference uniquely identifies a Kubernetes object
+                    within the same tenant Namespace.
                   properties:
+                    apiVersion:
+                      description: APIVersion of the object (for example "v1", "apps/v1",
+                        "kubeflow.org/v1").
+                      type: string
                     kind:
-                      description: Kind of the resource (Pod, PersistentVolumeClaim,
-                        etc.)
+                      description: Kind of the object (for example "Pod", "Deployment",
+                        "PyTorchJob", "PersistentVolumeClaim").
                       type: string
-                    labels:
-                      additionalProperties:
-                        type: string
-                      description: Labels of the resource for business grouping
-                      type: object
                     name:
-                      description: Name of the resource
-                      type: string
-                    namespace:
-                      description: Namespace of the resource
+                      description: Name of the object.
                       type: string
                     uid:
-                      description: UID of the resource
+                      description: UID of the object.
                       type: string
                   required:
                   - kind
@@ -312,97 +415,102 @@ spec:
                   type: object
                 type: array
               resourceRef:
-                description: ResourceRef identifies the metered resource
+                description: ResourceRef identifies the metered Pod or PersistentVolumeClaim
+                  in this Namespace.
                 properties:
+                  apiVersion:
+                    description: APIVersion of the object (for example "v1", "apps/v1",
+                      "kubeflow.org/v1").
+                    type: string
                   kind:
-                    description: Kind of the resource (Pod, PersistentVolumeClaim,
-                      etc.)
+                    description: Kind of the object (for example "Pod", "Deployment",
+                      "PyTorchJob", "PersistentVolumeClaim").
                     type: string
-                  labels:
-                    additionalProperties:
-                      type: string
-                    description: Labels of the resource for business grouping
-                    type: object
                   name:
-                    description: Name of the resource
-                    type: string
-                  namespace:
-                    description: Namespace of the resource
+                    description: Name of the object.
                     type: string
                   uid:
-                    description: UID of the resource
+                    description: UID of the object.
                     type: string
                 required:
                 - kind
                 - name
                 type: object
-              timeRange:
-                description: TimeRange specifies the time period for this usage record
-                properties:
-                  endTime:
-                    description: EndTime is when the resource ended (empty if still
-                      running)
-                    format: date-time
-                    type: string
-                  startTime:
-                    description: StartTime is when the resource started
-                    format: date-time
-                    type: string
-                required:
-                - startTime
-                type: object
+              retentionPeriod:
+                description: RetentionPeriod snapshots the TTL duration applied once
+                  WindowClosed becomes true.
+                type: string
               windowEnd:
-                description: WindowEnd is the UTC end boundary when windowed metering
-                  is enabled
+                description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
                 format: date-time
                 type: string
               windowStart:
-                description: WindowStart is the UTC start boundary when windowed metering
-                  is enabled
+                description: WindowStart is the aligned UTC bucket start boundary
+                  (inclusive).
                 format: date-time
                 type: string
+              workloadRef:
+                description: WorkloadRef identifies the resolved top-level root controller/workload
+                  (or self when standalone).
+                properties:
+                  apiVersion:
+                    description: APIVersion of the object (for example "v1", "apps/v1",
+                      "kubeflow.org/v1").
+                    type: string
+                  kind:
+                    description: Kind of the object (for example "Pod", "Deployment",
+                      "PyTorchJob", "PersistentVolumeClaim").
+                    type: string
+                  name:
+                    description: Name of the object.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - kind
+                - name
+                type: object
             required:
             - meterRef
             - resourceRef
-            - timeRange
+            - windowEnd
+            - windowStart
+            - workloadRef
             type: object
           status:
             description: status defines the observed state of ResourceUsage
             properties:
-              allocations:
-                description: Allocations contains the resource requests (not actual
-                  usage)
+              activeRange:
+                description: ActiveRange records the active lifecycle overlap and
+                  integration watermark inside this window.
                 properties:
-                  cpu:
-                    description: CPU cores requested
+                  endTime:
+                    description: EndTime is when the resource stopped or reached WindowEnd
+                      (populated when closed or terminated).
+                    format: date-time
                     type: string
-                  gpu:
-                    description: GPU count requested (legacy int32 field)
-                    format: int32
-                    type: integer
-                  gpuModel:
-                    description: GPUModel is the accelerator model identifier extracted
-                      from labels
+                  lastSampleTime:
+                    description: LastSampleTime is the watermark timestamp up to which
+                      resource-seconds have been integrated.
+                    format: date-time
                     type: string
-                  gpus:
-                    description: GPUs is the total accelerator count requested across
-                      all vendor device plugins
-                    format: int64
-                    type: integer
-                  memory:
-                    description: Memory bytes requested
+                  startTime:
+                    description: StartTime is when the resource became active within
+                      this window.
+                    format: date-time
                     type: string
-                  rdma:
-                    description: RDMA is the count of RDMA HCA devices requested
-                    format: int64
-                    type: integer
-                  storage:
-                    description: Storage bytes requested (from PVC)
-                    type: string
+                required:
+                - lastSampleTime
+                - startTime
                 type: object
+              activeSeconds:
+                description: ActiveSeconds is the total active duration integrated
+                  in this window so far.
+                format: int64
+                type: integer
               conditions:
-                description: conditions represent the current state of the ResourceUsage
-                  resource.
+                description: Conditions represent standard Kubernetes status conditions.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -461,60 +569,64 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              cost:
-                description: Cost is the calculated billing amount (if pricing is
-                  configured)
-                type: string
-              cpuCoreSeconds:
-                description: CPUCoreSeconds records requested core-seconds accumulated
-                  during this window/range
-                format: int64
-                type: integer
               dimensions:
                 additionalProperties:
                   type: string
-                description: Dimensions captures custom external label dimensions
-                  configured on the ResourceMeter
+                description: Dimensions holds extracted metadata labels (from Namespace,
+                  Resource, Node, or PVC StorageClass/VolumeMode).
                 type: object
-              gpuSeconds:
-                description: GPUSeconds records requested GPU-seconds accumulated
-                  during this window/range
-                format: int64
-                type: integer
-              instanceType:
-                description: InstanceType identifies the compute instance type label
-                  when present
-                type: string
               lastUpdateTime:
-                description: LastUpdateTime is when this usage was last calculated
+                description: LastUpdateTime is the wall-clock timestamp of the latest
+                  status update.
                 format: date-time
                 type: string
-              memoryByteSeconds:
-                description: MemoryByteSeconds records requested memory byte-seconds
-                  accumulated during this window/range
-                format: int64
-                type: integer
-              provisioningTier:
-                description: ProvisioningTier identifies the capacity provisioning
-                  tier (e.g. OnDemand, Tidal, Spot)
-                type: string
-              runningHours:
-                description: RunningHours is the total running time in hours (as a
-                  decimal string)
-                type: string
-              storageByteSeconds:
-                description: StorageByteSeconds records requested storage byte-seconds
-                  accumulated during this window/range
-                format: int64
-                type: integer
+              requests:
+                additionalProperties:
+                  anyOf:
+                  - type: integer
+                  - type: string
+                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                  x-kubernetes-int-or-string: true
+                description: Requests snapshots the latest effective Kubernetes resource
+                  requests.
+                type: object
+              usage:
+                description: Usage holds the accumulated lossless resource-seconds
+                  within [WindowStart, WindowEnd).
+                properties:
+                  cpuMilliCoreSeconds:
+                    description: CPUMilliCoreSeconds accumulates requested CPU in
+                      millicore-seconds (1 core * 1s = 1000).
+                    format: int64
+                    type: integer
+                  ephemeralStorageByteSeconds:
+                    description: EphemeralStorageByteSeconds accumulates requested
+                      pod ephemeral-storage in byte-seconds.
+                    format: int64
+                    type: integer
+                  extendedSeconds:
+                    additionalProperties:
+                      format: int64
+                      type: integer
+                    description: |-
+                      ExtendedSeconds accumulates any extended/device-plugin resources
+                      (for example "nvidia.com/gpu", "amd.com/gpu", "rdma/hca") in unit-seconds.
+                    type: object
+                  memoryByteSeconds:
+                    description: MemoryByteSeconds accumulates requested memory in
+                      byte-seconds.
+                    format: int64
+                    type: integer
+                  storageByteSeconds:
+                    description: StorageByteSeconds accumulates bound PVC storage
+                      in byte-seconds.
+                    format: int64
+                    type: integer
+                type: object
               windowClosed:
-                description: WindowClosed marks completed UTC windows so future reconciles
-                  skip rewriting them
+                description: WindowClosed locks this record once the UTC window has
+                  elapsed or the resource has permanently terminated/deleted.
                 type: boolean
-              workspace:
-                description: Workspace identifies the resolved tenant workspace for
-                  billing attribution
-                type: string
             type: object
         required:
         - spec
@@ -583,8 +695,29 @@ rules:
   - ""
   resources:
   - namespaces
+  - nodes
   - persistentvolumeclaims
   - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  - jobs
   verbs:
   - get
   - list
@@ -613,7 +746,6 @@ rules:
   - metering.scclabs.dev
   resources:
   - resourcemeters/finalizers
-  - resourceusages/finalizers
   verbs:
   - update
 - apiGroups:

@@ -11,7 +11,7 @@ repo: github.com/scclabs/metering
 resources:
 - api:
     crdVersion: v1
-    namespaced: true
+    namespaced: false
   controller: true
   domain: scclabs.dev
   group: metering

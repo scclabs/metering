@@ -1,9 +1,27 @@
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceUsage
 metadata:
+  name: cluster-default-pod-worker-0-a1b2c3-202612061000
+  namespace: default
   labels:
-    app.kubernetes.io/name: metering
-    app.kubernetes.io/managed-by: kustomize
-  name: resourceusage-sample
+    metering.scclabs.dev/meter: cluster-default
+    metering.scclabs.dev/resource-kind: Pod
+    metering.scclabs.dev/workload-kind: Deployment
+    metering.scclabs.dev/workload-name: infer-api
+    metering.scclabs.dev/window-start: "202612061000"
+    metering.scclabs.dev/window-closed: "true"
 spec:
-  # TODO(user): Add fields here
+  meterRef: cluster-default
+  resourceRef:
+    apiVersion: v1
+    kind: Pod
+    name: worker-0
+    uid: a1b2c3d4-0000-0000-0000-000000000001
+  workloadRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: infer-api
+    uid: d4c3b2a1-0000-0000-0000-000000000002
+  windowStart: "2026-12-06T10:00:00Z"
+  windowEnd: "2026-12-06T11:00:00Z"
+  retentionPeriod: 168h

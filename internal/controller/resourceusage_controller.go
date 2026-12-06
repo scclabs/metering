@@ -18,46 +18,79 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-// ResourceUsageReconciler reconciles a ResourceUsage object
+// ResourceUsageReconciler enforces TTL retention cleanup on ResourceUsage records
+// once WindowEnd + RetentionPeriod has elapsed.
 type ResourceUsageReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Now optionally overrides wall-clock time for deterministic testing.
+	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/finalizers,verbs=update
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourceusages/status,verbs=get
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the ResourceUsage object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile deletes ResourceUsage objects once WindowEnd + RetentionPeriod has elapsed,
+// ensuring even orphaned windows from controller downtime never leak in etcd.
 func (r *ResourceUsageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	usage := &meteringv1alpha1.ResourceUsage{}
+	if err := r.Get(ctx, req.NamespacedName, usage); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 
-	// TODO(user): your logic here
+	if usage.Spec.RetentionPeriod == nil || usage.Spec.RetentionPeriod.Duration <= 0 {
+		return ctrl.Result{}, nil
+	}
 
-	return ctrl.Result{}, nil
+	expireAt := usage.Spec.WindowEnd.Add(usage.Spec.RetentionPeriod.Duration)
+	now := r.now()
+	if !now.Before(expireAt) {
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, usage))
+	}
+
+	return ctrl.Result{RequeueAfter: expireAt.Sub(now)}, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager wires ResourceUsageReconciler for records carrying a positive RetentionPeriod.
 func (r *ResourceUsageReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	hasTTL := func(obj client.Object) bool {
+		u, ok := obj.(*meteringv1alpha1.ResourceUsage)
+		return ok && u.Spec.RetentionPeriod != nil && u.Spec.RetentionPeriod.Duration > 0
+	}
+
+	pred := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return hasTTL(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return !hasTTL(e.ObjectOld) && hasTTL(e.ObjectNew)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return false
+		},
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&meteringv1alpha1.ResourceUsage{}).
+		For(&meteringv1alpha1.ResourceUsage{}, builder.WithPredicates(pred)).
 		Named("resourceusage").
 		Complete(r)
+}
+
+func (r *ResourceUsageReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }

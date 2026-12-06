@@ -18,74 +18,63 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-var _ = Describe("ResourceUsage Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+var _ = Describe("ResourceUsage TTL Controller", func() {
+	ctx := context.Background()
 
-		ctx := context.Background()
+	It("schedules exact RequeueAfter before expiration and deletes closed windows after retentionPeriod", func() {
+		winStart := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+		winEnd := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+		ttl := metav1.Duration{Duration: 2 * time.Hour}
+		key := types.NamespacedName{Namespace: "default", Name: "ttl-closed-window"}
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+		usage := &meteringv1alpha1.ResourceUsage{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      key.Name,
+				Namespace: key.Namespace,
+			},
+			Spec: meteringv1alpha1.ResourceUsageSpec{
+				MeterRef:        "cluster-default",
+				ResourceRef:     meteringv1alpha1.ObjectReference{Kind: "Pod", Name: "train-0"},
+				WorkloadRef:     meteringv1alpha1.ObjectReference{Kind: "Job", Name: "train"},
+				WindowStart:     metav1.NewTime(winStart),
+				WindowEnd:       metav1.NewTime(winEnd),
+				RetentionPeriod: &ttl,
+			},
 		}
-		resourceusage := &meteringv1alpha1.ResourceUsage{}
+		Expect(k8sClient.Create(ctx, usage)).To(Succeed())
+		usage.Status.WindowClosed = true
+		Expect(k8sClient.Status().Update(ctx, usage)).To(Succeed())
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind ResourceUsage")
-			err := k8sClient.Get(ctx, typeNamespacedName, resourceusage)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &meteringv1alpha1.ResourceUsage{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					Spec: meteringv1alpha1.ResourceUsageSpec{
-						MeterRef:    "test-meter",
-						ResourceRef: meteringv1alpha1.ResourceReference{Name: "test-pod", Kind: "Pod"},
-						TimeRange:   meteringv1alpha1.TimeRange{StartTime: metav1.Now()},
-					},
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+		now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC) // 30m before 13:00 expiration
+		reconciler := &ResourceUsageReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Now:    func() time.Time { return now },
+		}
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &meteringv1alpha1.ResourceUsage{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+		res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(30 * time.Minute))
 
-			By("Cleanup the specific resource instance ResourceUsage")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &ResourceUsageReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+		// Advance past 13:00 expiration -> must be deleted.
+		now = time.Date(2026, 12, 6, 13, 0, 1, 0, time.UTC)
+		res, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeZero())
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+		err = k8sClient.Get(ctx, key, &meteringv1alpha1.ResourceUsage{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 })

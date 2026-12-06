@@ -11,13 +11,42 @@ spec:
     kind: ResourceUsage
     listKind: ResourceUsageList
     plural: resourceusages
+    shortNames:
+    - rusage
     singular: resourceusage
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.resourceRef.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.resourceRef.name
+      name: Resource
+      type: string
+    - jsonPath: .spec.workloadRef.kind
+      name: WorkloadKind
+      type: string
+    - jsonPath: .spec.workloadRef.name
+      name: Workload
+      type: string
+    - jsonPath: .spec.windowStart
+      name: WindowStart
+      type: string
+    - jsonPath: .status.activeSeconds
+      name: ActiveSec
+      type: integer
+    - jsonPath: .status.windowClosed
+      name: Closed
+      type: boolean
+    - jsonPath: .status.usage.cpuMilliCoreSeconds
+      name: CPUMilliSec
+      priority: 1
+      type: integer
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ResourceUsage is the Schema for the resourceusages API
+        description: ResourceUsage is the Schema for the namespaced resourceusages
+          API.
         properties:
           apiVersion:
             description: |-
@@ -37,35 +66,32 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of ResourceUsage
+            description: spec defines the immutable identity and window of ResourceUsage
             properties:
               meterRef:
-                description: MeterRef references the ResourceMeter that created this
-                  usage record
+                description: MeterRef is the name of the cluster-scoped ResourceMeter
+                  policy.
                 type: string
-              parentRefs:
-                description: ParentRefs contains hierarchical parent resource information
-                  for billing aggregation
+              ownerChain:
+                description: OwnerChain records intermediate controllers from immediate
+                  owner up to WorkloadRef (excluding ResourceRef).
                 items:
-                  description: ResourceReference identifies a Kubernetes resource
+                  description: ObjectReference uniquely identifies a Kubernetes object
+                    within the same tenant Namespace.
                   properties:
+                    apiVersion:
+                      description: APIVersion of the object (for example "v1", "apps/v1",
+                        "kubeflow.org/v1").
+                      type: string
                     kind:
-                      description: Kind of the resource (Pod, PersistentVolumeClaim,
-                        etc.)
+                      description: Kind of the object (for example "Pod", "Deployment",
+                        "PyTorchJob", "PersistentVolumeClaim").
                       type: string
-                    labels:
-                      additionalProperties:
-                        type: string
-                      description: Labels of the resource for business grouping
-                      type: object
                     name:
-                      description: Name of the resource
-                      type: string
-                    namespace:
-                      description: Namespace of the resource
+                      description: Name of the object.
                       type: string
                     uid:
-                      description: UID of the resource
+                      description: UID of the object.
                       type: string
                   required:
                   - kind
@@ -73,97 +99,102 @@ spec:
                   type: object
                 type: array
               resourceRef:
-                description: ResourceRef identifies the metered resource
+                description: ResourceRef identifies the metered Pod or PersistentVolumeClaim
+                  in this Namespace.
                 properties:
+                  apiVersion:
+                    description: APIVersion of the object (for example "v1", "apps/v1",
+                      "kubeflow.org/v1").
+                    type: string
                   kind:
-                    description: Kind of the resource (Pod, PersistentVolumeClaim,
-                      etc.)
+                    description: Kind of the object (for example "Pod", "Deployment",
+                      "PyTorchJob", "PersistentVolumeClaim").
                     type: string
-                  labels:
-                    additionalProperties:
-                      type: string
-                    description: Labels of the resource for business grouping
-                    type: object
                   name:
-                    description: Name of the resource
-                    type: string
-                  namespace:
-                    description: Namespace of the resource
+                    description: Name of the object.
                     type: string
                   uid:
-                    description: UID of the resource
+                    description: UID of the object.
                     type: string
                 required:
                 - kind
                 - name
                 type: object
-              timeRange:
-                description: TimeRange specifies the time period for this usage record
-                properties:
-                  endTime:
-                    description: EndTime is when the resource ended (empty if still
-                      running)
-                    format: date-time
-                    type: string
-                  startTime:
-                    description: StartTime is when the resource started
-                    format: date-time
-                    type: string
-                required:
-                - startTime
-                type: object
+              retentionPeriod:
+                description: RetentionPeriod snapshots the TTL duration applied once
+                  WindowClosed becomes true.
+                type: string
               windowEnd:
-                description: WindowEnd is the UTC end boundary when windowed metering
-                  is enabled
+                description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
                 format: date-time
                 type: string
               windowStart:
-                description: WindowStart is the UTC start boundary when windowed metering
-                  is enabled
+                description: WindowStart is the aligned UTC bucket start boundary
+                  (inclusive).
                 format: date-time
                 type: string
+              workloadRef:
+                description: WorkloadRef identifies the resolved top-level root controller/workload
+                  (or self when standalone).
+                properties:
+                  apiVersion:
+                    description: APIVersion of the object (for example "v1", "apps/v1",
+                      "kubeflow.org/v1").
+                    type: string
+                  kind:
+                    description: Kind of the object (for example "Pod", "Deployment",
+                      "PyTorchJob", "PersistentVolumeClaim").
+                    type: string
+                  name:
+                    description: Name of the object.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - kind
+                - name
+                type: object
             required:
             - meterRef
             - resourceRef
-            - timeRange
+            - windowEnd
+            - windowStart
+            - workloadRef
             type: object
           status:
             description: status defines the observed state of ResourceUsage
             properties:
-              allocations:
-                description: Allocations contains the resource requests (not actual
-                  usage)
+              activeRange:
+                description: ActiveRange records the active lifecycle overlap and
+                  integration watermark inside this window.
                 properties:
-                  cpu:
-                    description: CPU cores requested
+                  endTime:
+                    description: EndTime is when the resource stopped or reached WindowEnd
+                      (populated when closed or terminated).
+                    format: date-time
                     type: string
-                  gpu:
-                    description: GPU count requested (legacy int32 field)
-                    format: int32
-                    type: integer
-                  gpuModel:
-                    description: GPUModel is the accelerator model identifier extracted
-                      from labels
+                  lastSampleTime:
+                    description: LastSampleTime is the watermark timestamp up to which
+                      resource-seconds have been integrated.
+                    format: date-time
                     type: string
-                  gpus:
-                    description: GPUs is the total accelerator count requested across
-                      all vendor device plugins
-                    format: int64
-                    type: integer
-                  memory:
-                    description: Memory bytes requested
+                  startTime:
+                    description: StartTime is when the resource became active within
+                      this window.
+                    format: date-time
                     type: string
-                  rdma:
-                    description: RDMA is the count of RDMA HCA devices requested
-                    format: int64
-                    type: integer
-                  storage:
-                    description: Storage bytes requested (from PVC)
-                    type: string
+                required:
+                - lastSampleTime
+                - startTime
                 type: object
+              activeSeconds:
+                description: ActiveSeconds is the total active duration integrated
+                  in this window so far.
+                format: int64
+                type: integer
               conditions:
-                description: conditions represent the current state of the ResourceUsage
-                  resource.
+                description: Conditions represent standard Kubernetes status conditions.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -222,60 +253,64 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              cost:
-                description: Cost is the calculated billing amount (if pricing is
-                  configured)
-                type: string
-              cpuCoreSeconds:
-                description: CPUCoreSeconds records requested core-seconds accumulated
-                  during this window/range
-                format: int64
-                type: integer
               dimensions:
                 additionalProperties:
                   type: string
-                description: Dimensions captures custom external label dimensions
-                  configured on the ResourceMeter
+                description: Dimensions holds extracted metadata labels (from Namespace,
+                  Resource, Node, or PVC StorageClass/VolumeMode).
                 type: object
-              gpuSeconds:
-                description: GPUSeconds records requested GPU-seconds accumulated
-                  during this window/range
-                format: int64
-                type: integer
-              instanceType:
-                description: InstanceType identifies the compute instance type label
-                  when present
-                type: string
               lastUpdateTime:
-                description: LastUpdateTime is when this usage was last calculated
+                description: LastUpdateTime is the wall-clock timestamp of the latest
+                  status update.
                 format: date-time
                 type: string
-              memoryByteSeconds:
-                description: MemoryByteSeconds records requested memory byte-seconds
-                  accumulated during this window/range
-                format: int64
-                type: integer
-              provisioningTier:
-                description: ProvisioningTier identifies the capacity provisioning
-                  tier (e.g. OnDemand, Tidal, Spot)
-                type: string
-              runningHours:
-                description: RunningHours is the total running time in hours (as a
-                  decimal string)
-                type: string
-              storageByteSeconds:
-                description: StorageByteSeconds records requested storage byte-seconds
-                  accumulated during this window/range
-                format: int64
-                type: integer
+              requests:
+                additionalProperties:
+                  anyOf:
+                  - type: integer
+                  - type: string
+                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                  x-kubernetes-int-or-string: true
+                description: Requests snapshots the latest effective Kubernetes resource
+                  requests.
+                type: object
+              usage:
+                description: Usage holds the accumulated lossless resource-seconds
+                  within [WindowStart, WindowEnd).
+                properties:
+                  cpuMilliCoreSeconds:
+                    description: CPUMilliCoreSeconds accumulates requested CPU in
+                      millicore-seconds (1 core * 1s = 1000).
+                    format: int64
+                    type: integer
+                  ephemeralStorageByteSeconds:
+                    description: EphemeralStorageByteSeconds accumulates requested
+                      pod ephemeral-storage in byte-seconds.
+                    format: int64
+                    type: integer
+                  extendedSeconds:
+                    additionalProperties:
+                      format: int64
+                      type: integer
+                    description: |-
+                      ExtendedSeconds accumulates any extended/device-plugin resources
+                      (for example "nvidia.com/gpu", "amd.com/gpu", "rdma/hca") in unit-seconds.
+                    type: object
+                  memoryByteSeconds:
+                    description: MemoryByteSeconds accumulates requested memory in
+                      byte-seconds.
+                    format: int64
+                    type: integer
+                  storageByteSeconds:
+                    description: StorageByteSeconds accumulates bound PVC storage
+                      in byte-seconds.
+                    format: int64
+                    type: integer
+                type: object
               windowClosed:
-                description: WindowClosed marks completed UTC windows so future reconciles
-                  skip rewriting them
+                description: WindowClosed locks this record once the UTC window has
+                  elapsed or the resource has permanently terminated/deleted.
                 type: boolean
-              workspace:
-                description: Workspace identifies the resolved tenant workspace for
-                  billing attribution
-                type: string
             type: object
         required:
         - spec
