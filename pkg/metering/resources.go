@@ -17,207 +17,265 @@ limitations under the License.
 package metering
 
 import (
-	"slices"
-	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-const (
-	// LabelWorkspaceName is the canonical Workspace v2 label.
-	LabelWorkspaceName = "workspace.scclabs.dev/name"
-	// LabelWorkspaceProject is the legacy tenant project label.
-	LabelWorkspaceProject = "workspace.scclabs.dev/project"
-	// LabelInstanceType identifies the InstanceType on a metered workload.
-	LabelInstanceType = "workspace.scclabs.dev/instance-type"
-	// LabelPool identifies the compute pool on a metered workload.
-	LabelPool = "workspace.scclabs.dev/pool"
-	// LabelProvisioning records the provisioning tier (e.g. OnDemand, Tidal, Spot).
-	LabelProvisioning = "workspace.scclabs.dev/provisioning"
-	// LabelQueueClass distinguishes logical queue tiers (e.g. OnDemand, Spot).
-	LabelQueueClass = "workspace.scclabs.dev/queue-class"
-	// LabelGPUModel identifies the canonical GPU model on a workload.
-	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
-	// LabelGPUProduct is the NVIDIA GPU feature discovery node/pod label.
-	LabelGPUProduct = "nvidia.com/gpu.product"
-	// LabelQueueName is the standard Kueue LocalQueue label.
-	LabelQueueName = "kueue.x-k8s.io/queue-name"
-)
-
-// EffectiveResources holds Pod-level effective requested compute resources.
-type EffectiveResources struct {
-	CPUMilli int64
-	Memory   int64
-	GPUs     int64
-	RDMA     int64
-}
-
-// EffectivePodResources computes Kubernetes scheduling-semantic pod resource
+// EffectivePodRequests computes Kubernetes KEP-753 scheduling-semantic pod resource
 // reservations across regular containers, sidecar init containers, and init peaks.
-func EffectivePodResources(spec *corev1.PodSpec) EffectiveResources {
-	if spec == nil {
-		return EffectiveResources{}
+// When KEP-753 in-place pod resize AllocatedResources are reported in container status,
+// AllocatedResources take precedence over spec.containers[].resources.requests.
+func EffectivePodRequests(pod *corev1.Pod) corev1.ResourceList {
+	if pod == nil {
+		return nil
 	}
-	return EffectiveResources{
-		CPUMilli: podEffectiveMetric(spec, metricCPU),
-		Memory:   podEffectiveMetric(spec, metricMemory),
-		GPUs:     podEffectiveMetric(spec, metricGPU),
-		RDMA:     podEffectiveMetric(spec, metricRDMA),
+	spec := &pod.Spec
+
+	capHint := len(pod.Status.ContainerStatuses) + len(pod.Status.InitContainerStatuses)
+	allocated := make(map[string]corev1.ResourceList, capHint)
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if len(cs.AllocatedResources) > 0 {
+			allocated[cs.Name] = cs.AllocatedResources
+		}
 	}
-}
-
-type metricKind int
-
-const (
-	metricCPU metricKind = iota
-	metricMemory
-	metricGPU
-	metricRDMA
-)
-
-func podEffectiveMetric(spec *corev1.PodSpec, kind metricKind) int64 {
-	var regular int64
-	for i := range spec.Containers {
-		regular += containerMetric(spec.Containers[i].Resources.Requests, kind)
+	for i := range pod.Status.InitContainerStatuses {
+		cs := &pod.Status.InitContainerStatuses[i]
+		if len(cs.AllocatedResources) > 0 {
+			allocated[cs.Name] = cs.AllocatedResources
+		}
 	}
-	var sidecars, maxInit int64
-	for i := range spec.InitContainers {
-		ic := &spec.InitContainers[i]
-		u := containerMetric(ic.Resources.Requests, kind)
-		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			sidecars += u
-			if sidecars > maxInit {
-				maxInit = sidecars
+
+	containerReqs := func(c *corev1.Container) corev1.ResourceList {
+		if r, ok := allocated[c.Name]; ok {
+			return r
+		}
+		return c.Resources.Requests
+	}
+
+	formats := make(map[corev1.ResourceName]resource.Format)
+	recordKeys := func(rl corev1.ResourceList) {
+		for name, q := range rl {
+			if q.Sign() > 0 {
+				if _, exists := formats[name]; !exists {
+					formats[name] = q.Format
+				}
 			}
+		}
+	}
+
+	for i := range spec.Containers {
+		recordKeys(containerReqs(&spec.Containers[i]))
+	}
+	for i := range spec.InitContainers {
+		recordKeys(containerReqs(&spec.InitContainers[i]))
+	}
+	if len(formats) == 0 {
+		return nil
+	}
+
+	out := make(corev1.ResourceList, len(formats))
+	for resName, format := range formats {
+		var regular int64
+		for i := range spec.Containers {
+			regular += resourceUnits(containerReqs(&spec.Containers[i]), resName)
+		}
+
+		var sidecars, maxInit int64
+		for i := range spec.InitContainers {
+			ic := &spec.InitContainers[i]
+			u := resourceUnits(containerReqs(ic), resName)
+			if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				sidecars += u
+				if sidecars > maxInit {
+					maxInit = sidecars
+				}
+				continue
+			}
+			if peak := sidecars + u; peak > maxInit {
+				maxInit = peak
+			}
+		}
+
+		effective := max(regular+sidecars, maxInit)
+		if effective <= 0 {
 			continue
 		}
-		if peak := sidecars + u; peak > maxInit {
-			maxInit = peak
-		}
+		out[resName] = unitsToQuantity(resName, effective, format)
 	}
-	return max(regular+sidecars, maxInit)
-}
-
-func containerMetric(res corev1.ResourceList, kind metricKind) int64 {
-	switch kind {
-	case metricCPU:
-		if q, ok := res[corev1.ResourceCPU]; ok && q.MilliValue() > 0 {
-			return q.MilliValue()
-		}
-	case metricMemory:
-		if q, ok := res[corev1.ResourceMemory]; ok && q.Value() > 0 {
-			return q.Value()
-		}
-	case metricGPU:
-		return sumMatchingResources(res, isGPUResource)
-	case metricRDMA:
-		return sumMatchingResources(res, isRDMAResource)
+	if len(out) == 0 {
+		return nil
 	}
-	return 0
+	return out
 }
 
-func sumMatchingResources(res corev1.ResourceList, match func(corev1.ResourceName) bool) int64 {
-	var total int64
-	for k, q := range res {
-		if match(k) && q.Value() > 0 {
-			total += q.Value()
-		}
-	}
-	return total
-}
-
-func isGPUResource(name corev1.ResourceName) bool {
-	s := string(name)
-	if s == "gpu" {
-		return true
-	}
-	vendor, base, ok := strings.Cut(s, "/")
-	return ok && vendor != "" && (base == "gpu" || strings.HasSuffix(base, "-gpu"))
-}
-
-func isRDMAResource(name corev1.ResourceName) bool {
-	s := string(name)
-	return s == "rdma/hca" || strings.HasPrefix(s, "rdma/") || strings.HasSuffix(s, "/rdma")
-}
-
-// EffectivePVCStorage returns the requested PVC storage in bytes.
-func EffectivePVCStorage(pvc *corev1.PersistentVolumeClaim) int64 {
-	if pvc == nil {
+func resourceUnits(rl corev1.ResourceList, name corev1.ResourceName) int64 {
+	q, ok := rl[name]
+	if !ok || q.Sign() <= 0 {
 		return 0
 	}
-	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && q.Value() > 0 {
-		return q.Value()
+	if name == corev1.ResourceCPU {
+		return q.MilliValue()
 	}
-	return 0
+	return q.Value()
 }
 
-// Dimensions holds extracted billing and tenant attribution metadata.
-type Dimensions struct {
-	Workspace        string
-	InstanceType     string
-	Pool             string
-	ProvisioningTier string
-	GPUModel         string
-	QueueName        string
-	Labels           map[string]string
+func unitsToQuantity(name corev1.ResourceName, val int64, format resource.Format) resource.Quantity {
+	if name == corev1.ResourceCPU {
+		return *resource.NewMilliQuantity(val, resource.DecimalSI)
+	}
+	if name == corev1.ResourceMemory || name == corev1.ResourceEphemeralStorage || name == corev1.ResourceStorage {
+		return *resource.NewQuantity(val, resource.BinarySI)
+	}
+	if format == "" {
+		format = resource.DecimalSI
+	}
+	return *resource.NewQuantity(val, format)
 }
 
-// ExtractDimensions extracts canonical workspace/billing dimensions from object
-// labels, falling back to namespace labels and fallbackNamespace.
-func ExtractDimensions(
-	objLabels, nsLabels map[string]string,
-	fallbackNamespace string,
-	externalKeys []string,
-) Dimensions {
-	dims := Dimensions{
-		Workspace: firstNonEmptyLabel(objLabels, nsLabels,
-			LabelWorkspaceName, LabelWorkspaceProject),
-		InstanceType: firstNonEmptyLabel(objLabels, nsLabels, LabelInstanceType),
-		Pool:         firstNonEmptyLabel(objLabels, nsLabels, LabelPool),
-		ProvisioningTier: firstNonEmptyLabel(objLabels, nsLabels,
-			LabelProvisioning, LabelQueueClass),
-		GPUModel:  firstNonEmptyLabel(objLabels, nsLabels, LabelGPUModel, LabelGPUProduct),
-		QueueName: firstNonEmptyLabel(objLabels, nsLabels, LabelQueueName),
-	}
-	if dims.Workspace == "" {
-		dims.Workspace = fallbackNamespace
+// PodLifecycle extracts the active resource reservation interval [start, end) for a Pod.
+// Unscheduled Pending Pods (not bound to a Node) return active=false so queue wait time is not metered.
+func PodLifecycle(pod *corev1.Pod, deletedAt *time.Time) (start time.Time, end *time.Time, active bool) {
+	if pod == nil {
+		return time.Time{}, nil, false
 	}
 
-	if len(externalKeys) > 0 {
-		keys := slices.Clone(externalKeys)
-		slices.Sort(keys)
-		collected := make(map[string]string, len(keys))
-		for _, k := range keys {
-			if val := firstNonEmptyLabel(objLabels, nsLabels, k); val != "" {
-				collected[k] = val
+	scheduledAt := podScheduledTime(pod)
+	isTerminal := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	isRunningOrBound := pod.Spec.NodeName != "" || !scheduledAt.IsZero() ||
+		pod.Status.Phase == corev1.PodRunning || isTerminal
+	if !isRunningOrBound {
+		return time.Time{}, nil, false
+	}
+
+	start, ok := podStartTime(pod, scheduledAt)
+	if !ok {
+		return time.Time{}, nil, false
+	}
+	end = podEndTime(pod, start, deletedAt, isTerminal)
+	return start, end, true
+}
+
+func podScheduledTime(pod *corev1.Pod) time.Time {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue && !cond.LastTransitionTime.IsZero() {
+			return cond.LastTransitionTime.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func podStartTime(pod *corev1.Pod, scheduledAt time.Time) (time.Time, bool) {
+	switch {
+	case !scheduledAt.IsZero():
+		return scheduledAt, true
+	case pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero():
+		return pod.Status.StartTime.UTC(), true
+	case !pod.CreationTimestamp.IsZero():
+		return pod.CreationTimestamp.UTC(), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func podEndTime(pod *corev1.Pod, start time.Time, deletedAt *time.Time, isTerminal bool) *time.Time {
+	var end *time.Time
+	if isTerminal {
+		latest := latestContainerFinish(pod)
+		switch {
+		case !latest.IsZero():
+			end = &latest
+		case deletedAt != nil && !deletedAt.IsZero():
+			t := deletedAt.UTC()
+			end = &t
+		case pod.DeletionTimestamp != nil && !pod.DeletionTimestamp.IsZero():
+			t := pod.DeletionTimestamp.UTC()
+			end = &t
+		default:
+			t := start
+			end = &t
+		}
+	} else if deletedAt != nil && !deletedAt.IsZero() {
+		t := deletedAt.UTC()
+		if pod.DeletionTimestamp != nil {
+			delTime := pod.DeletionTimestamp.UTC()
+			if delTime.Before(t) && !delTime.Before(start) {
+				t = delTime
 			}
 		}
-		if len(collected) > 0 {
-			dims.Labels = collected
-		}
+		end = &t
 	}
-	return dims
+	if end != nil && end.Before(start) {
+		t := start
+		end = &t
+	}
+	return end
 }
 
-func firstNonEmptyLabel(primary, secondary map[string]string, keys ...string) string {
-	for _, k := range keys {
-		if v := strings.TrimSpace(primary[k]); v != "" {
-			return v
+func latestContainerFinish(pod *corev1.Pod) time.Time {
+	var latest time.Time
+	for i := range pod.Status.ContainerStatuses {
+		if t := pod.Status.ContainerStatuses[i].State.Terminated; t != nil && t.FinishedAt.After(latest) {
+			latest = t.FinishedAt.UTC()
 		}
 	}
-	for _, k := range keys {
-		if v := strings.TrimSpace(secondary[k]); v != "" {
-			return v
+	for i := range pod.Status.InitContainerStatuses {
+		if t := pod.Status.InitContainerStatuses[i].State.Terminated; t != nil && t.FinishedAt.After(latest) {
+			latest = t.FinishedAt.UTC()
 		}
 	}
-	return ""
+	return latest
 }
 
-// QuantityString formats milli-units into a canonical Kubernetes CPU string.
-func CPUString(milli int64) string {
-	if milli <= 0 {
-		return ""
+// EffectivePVCRequests returns the bound PVC capacity (or requested storage fallback) as a ResourceList.
+func EffectivePVCRequests(pvc *corev1.PersistentVolumeClaim) corev1.ResourceList {
+	if pvc == nil {
+		return nil
 	}
-	return resource.NewMilliQuantity(milli, resource.DecimalSI).String()
+	if q, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && q.Value() > 0 {
+		return corev1.ResourceList{corev1.ResourceStorage: q.DeepCopy()}
+	}
+	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && q.Value() > 0 {
+		return corev1.ResourceList{corev1.ResourceStorage: q.DeepCopy()}
+	}
+	return nil
+}
+
+// PVCLifecycle extracts the active interval [start, end) for a PersistentVolumeClaim.
+// Unbound Pending PVCs (e.g. WaitForFirstConsumer) return active=false until ClaimBound.
+func PVCLifecycle(
+	pvc *corev1.PersistentVolumeClaim,
+	deletedAt *time.Time,
+) (start time.Time, end *time.Time, active bool) {
+	if pvc == nil {
+		return time.Time{}, nil, false
+	}
+	wasBound := pvc.Status.Phase == corev1.ClaimBound ||
+		pvc.Spec.VolumeName != "" ||
+		len(pvc.Status.Capacity) > 0
+	if !wasBound {
+		return time.Time{}, nil, false
+	}
+	if pvc.CreationTimestamp.IsZero() {
+		return time.Time{}, nil, false
+	}
+	start = pvc.CreationTimestamp.UTC()
+
+	if deletedAt != nil && !deletedAt.IsZero() {
+		t := deletedAt.UTC()
+		end = &t
+	} else if pvc.Status.Phase == corev1.ClaimLost {
+		if pvc.DeletionTimestamp != nil && !pvc.DeletionTimestamp.IsZero() {
+			t := pvc.DeletionTimestamp.UTC()
+			end = &t
+		}
+	}
+	if end != nil && end.Before(start) {
+		t := start
+		end = &t
+	}
+	return start, end, true
 }

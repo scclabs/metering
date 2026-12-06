@@ -14,13 +14,35 @@ spec:
     kind: ResourceMeter
     listKind: ResourceMeterList
     plural: resourcemeters
+    shortNames:
+    - rmeter
     singular: resourcemeter
-  scope: Namespaced
+  scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.windowDuration
+      name: Window
+      type: string
+    - jsonPath: .spec.collectionInterval
+      name: Interval
+      type: string
+    - jsonPath: .spec.retentionPeriod
+      name: Retention
+      type: string
+    - jsonPath: .status.observedNamespaces
+      name: Namespaces
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ResourceMeter is the Schema for the resourcemeters API
+        description: ResourceMeter is the Schema for the cluster-scoped resourcemeters
+          API.
         properties:
           apiVersion:
             description: |-
@@ -44,49 +66,101 @@ spec:
             properties:
               collectionInterval:
                 default: 1m
-                description: CollectionInterval defines how often to collect usage
-                  data
+                description: CollectionInterval is the periodic watermark advancement
+                  interval for running resources.
                 type: string
-              externalLabelKeys:
-                description: |-
-                  ExternalLabelKeys lists extra label keys propagated from metered resources
-                  (or their Namespaces) into ResourceUsage.status.dimensions.
-                items:
-                  type: string
-                type: array
-              resources:
-                description: Resources defines which resource types to meter (cpu,
-                  memory, gpu, storage)
-                items:
-                  description: ResourceMetric defines a resource type to meter
-                  properties:
-                    type:
-                      description: Type of resource (cpu, memory, gpu, storage)
-                      enum:
-                      - cpu
-                      - memory
-                      - gpu
-                      - storage
+              dimensions:
+                description: Dimensions configures generic metadata label extraction
+                  from Namespace, Pod/PVC, and Node.
+                properties:
+                  namespaceLabels:
+                    description: NamespaceLabels lists label keys copied from the
+                      tenant Namespace.
+                    items:
                       type: string
-                    unit:
-                      description: Unit for billing (e.g., core-hour, GiB-hour, gpu-hour,
-                        GiB)
+                    type: array
+                  nodeLabels:
+                    description: |-
+                      NodeLabels lists label keys copied from the scheduled Node of a Pod
+                      (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
+                    items:
                       type: string
-                  required:
-                  - type
-                  - unit
-                  type: object
-                minItems: 1
-                type: array
+                    type: array
+                  resourceLabels:
+                    description: |-
+                      ResourceLabels lists label keys copied from the metered Pod or PVC
+                      (overrides NamespaceLabels on key collision).
+                    items:
+                      type: string
+                    type: array
+                type: object
               retentionPeriod:
                 default: 168h
-                description: RetentionPeriod defines how long to keep usage data
+                description: |-
+                  RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
+                  Set to "0s" to disable automatic deletion.
                 type: string
               selector:
-                description: Selector defines which resources to meter
+                description: Selector defines which tenant namespaces and workload
+                  resources to meter.
                 properties:
+                  excludeNamespaces:
+                    description: |-
+                      ExcludeNamespaces skips system or unmanaged Namespaces.
+                      Defaults to ["kube-system", "kube-public", "kube-node-lease", "metering-system"] when omitted.
+                    items:
+                      type: string
+                    type: array
                   labelSelector:
-                    description: LabelSelector to filter resources
+                    description: LabelSelector filters target Pods and PVCs by labels.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  namespaceSelector:
+                    description: |-
+                      NamespaceSelector filters target tenant Namespaces by labels
+                      (empty matches all non-excluded Namespaces).
                     properties:
                       matchExpressions:
                         description: matchExpressions is a list of label selector
@@ -132,40 +206,36 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                   namespaces:
-                    description: Namespaces to include (empty means all namespaces)
+                    description: Namespaces restricts metering to an explicit allowlist
+                      of Namespace names when non-empty.
                     items:
                       type: string
                     type: array
                   resourceTypes:
-                    description: ResourceTypes to meter (Pod, PersistentVolumeClaim,
-                      etc.)
+                    description: |-
+                      ResourceTypes restricts metered resource kinds.
+                      Defaults to ["Pod", "PersistentVolumeClaim"] when empty.
                     items:
+                      description: MeteredResourceKind defines supported base Kubernetes
+                        resource kinds.
+                      enum:
+                      - Pod
+                      - PersistentVolumeClaim
                       type: string
                     type: array
                 type: object
               windowDuration:
-                description: |-
-                  WindowDuration aligns metering records into deterministic UTC time windows
-                  (for example "1h"). When unset, one cumulative record is kept per resource.
+                default: 1h
+                description: WindowDuration is the deterministic UTC bucket size (for
+                  example "1h", "15m").
                 type: string
-            required:
-            - resources
-            - selector
             type: object
           status:
             description: status defines the observed state of ResourceMeter
             properties:
               conditions:
-                description: |-
-                  conditions represent the current state of the ResourceMeter resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                description: Conditions represent the current state of the ResourceMeter
+                  policy.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -224,9 +294,16 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lastSyncTime:
+                description: LastSyncTime is when periodic reconciliation last completed.
+                format: date-time
+                type: string
+              observedNamespaces:
+                description: ObservedNamespaces records the count of active tenant
+                  Namespaces matched in the latest reconcile.
+                format: int32
+                type: integer
             type: object
-        required:
-        - spec
         type: object
     served: true
     storage: true

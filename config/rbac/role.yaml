@@ -8,8 +8,29 @@ rules:
   - ""
   resources:
   - namespaces
+  - nodes
   - persistentvolumeclaims
   - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  - jobs
   verbs:
   - get
   - list
@@ -38,7 +59,6 @@ rules:
   - metering.scclabs.dev
   resources:
   - resourcemeters/finalizers
-  - resourceusages/finalizers
   verbs:
   - update
 - apiGroups:

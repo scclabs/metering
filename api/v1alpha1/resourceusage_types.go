@@ -17,170 +17,165 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+const (
+	// LabelMeterName identifies the ResourceMeter policy that produced this record.
+	LabelMeterName = "metering.scclabs.dev/meter"
+	// LabelResourceKind identifies the metered base resource kind (Pod or PersistentVolumeClaim).
+	LabelResourceKind = "metering.scclabs.dev/resource-kind"
+	// LabelWorkloadKind identifies the resolved top-level root workload kind.
+	LabelWorkloadKind = "metering.scclabs.dev/workload-kind"
+	// LabelWorkloadName identifies the resolved top-level root workload name.
+	LabelWorkloadName = "metering.scclabs.dev/workload-name"
+	// LabelWindowStart stores the aligned UTC bucket start stamp (YYYYMMDDHHMM).
+	LabelWindowStart = "metering.scclabs.dev/window-start"
+	// LabelWindowClosed marks whether the UTC window is sealed ("true" or "false").
+	LabelWindowClosed = "metering.scclabs.dev/window-closed"
+)
 
-// ResourceUsageSpec defines the desired state of ResourceUsage
-type ResourceUsageSpec struct {
-	// MeterRef references the ResourceMeter that created this usage record
-	// +required
-	MeterRef string `json:"meterRef"`
-
-	// ResourceRef identifies the metered resource
-	// +required
-	ResourceRef ResourceReference `json:"resourceRef"`
-
-	// ParentRefs contains hierarchical parent resource information for billing aggregation
+// ObjectReference uniquely identifies a Kubernetes object within the same tenant Namespace.
+type ObjectReference struct {
+	// APIVersion of the object (for example "v1", "apps/v1", "kubeflow.org/v1").
 	// +optional
-	ParentRefs []ResourceReference `json:"parentRefs,omitempty"`
+	APIVersion string `json:"apiVersion,omitempty"`
 
-	// TimeRange specifies the time period for this usage record
-	// +required
-	TimeRange TimeRange `json:"timeRange"`
-
-	// WindowStart is the UTC start boundary when windowed metering is enabled
-	// +optional
-	WindowStart *metav1.Time `json:"windowStart,omitempty"`
-
-	// WindowEnd is the UTC end boundary when windowed metering is enabled
-	// +optional
-	WindowEnd *metav1.Time `json:"windowEnd,omitempty"`
-}
-
-// ResourceReference identifies a Kubernetes resource
-type ResourceReference struct {
-	// Namespace of the resource
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-
-	// Name of the resource
-	// +required
-	Name string `json:"name"`
-
-	// Kind of the resource (Pod, PersistentVolumeClaim, etc.)
+	// Kind of the object (for example "Pod", "Deployment", "PyTorchJob", "PersistentVolumeClaim").
 	// +required
 	Kind string `json:"kind"`
 
-	// UID of the resource
+	// Name of the object.
+	// +required
+	Name string `json:"name"`
+
+	// UID of the object.
 	// +optional
 	UID string `json:"uid,omitempty"`
-
-	// Labels of the resource for business grouping
-	// +optional
-	Labels map[string]string `json:"labels,omitempty"`
 }
 
-// TimeRange defines a time period
-type TimeRange struct {
-	// StartTime is when the resource started
+// ResourceUsageSpec defines the immutable identity and UTC bucket of a usage slice.
+type ResourceUsageSpec struct {
+	// MeterRef is the name of the cluster-scoped ResourceMeter policy.
+	// +required
+	MeterRef string `json:"meterRef"`
+
+	// ResourceRef identifies the metered Pod or PersistentVolumeClaim in this Namespace.
+	// +required
+	ResourceRef ObjectReference `json:"resourceRef"`
+
+	// WorkloadRef identifies the resolved top-level root controller/workload (or self when standalone).
+	// +required
+	WorkloadRef ObjectReference `json:"workloadRef"`
+
+	// OwnerChain records intermediate controllers from immediate owner up to WorkloadRef (excluding ResourceRef).
+	// +optional
+	OwnerChain []ObjectReference `json:"ownerChain,omitempty"`
+
+	// WindowStart is the aligned UTC bucket start boundary (inclusive).
+	// +required
+	WindowStart metav1.Time `json:"windowStart"`
+
+	// WindowEnd is the aligned UTC bucket end boundary (exclusive).
+	// +required
+	WindowEnd metav1.Time `json:"windowEnd"`
+
+	// RetentionPeriod snapshots the TTL duration applied once WindowClosed becomes true.
+	// +optional
+	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
+}
+
+// ActiveTimeRange tracks the resource's actual active overlap and watermark within [WindowStart, WindowEnd).
+type ActiveTimeRange struct {
+	// StartTime is when the resource became active within this window.
 	// +required
 	StartTime metav1.Time `json:"startTime"`
 
-	// EndTime is when the resource ended (empty if still running)
+	// EndTime is when the resource stopped or reached WindowEnd (populated when closed or terminated).
 	// +optional
 	EndTime *metav1.Time `json:"endTime,omitempty"`
+
+	// LastSampleTime is the watermark timestamp up to which resource-seconds have been integrated.
+	// +required
+	LastSampleTime metav1.Time `json:"lastSampleTime"`
 }
 
-// ResourceUsageStatus defines the observed state of ResourceUsage.
-type ResourceUsageStatus struct {
-	// Allocations contains the resource requests (not actual usage)
+// UsageQuantities stores lossless cumulative resource-time integrals in base integer units.
+type UsageQuantities struct {
+	// CPUMilliCoreSeconds accumulates requested CPU in millicore-seconds (1 core * 1s = 1000).
 	// +optional
-	Allocations ResourceAllocations `json:"allocations,omitempty"`
+	CPUMilliCoreSeconds int64 `json:"cpuMilliCoreSeconds,omitempty"`
 
-	// RunningHours is the total running time in hours (as a decimal string)
-	// +optional
-	RunningHours string `json:"runningHours,omitempty"`
-
-	// CPUCoreSeconds records requested core-seconds accumulated during this window/range
-	// +optional
-	CPUCoreSeconds int64 `json:"cpuCoreSeconds,omitempty"`
-
-	// GPUSeconds records requested GPU-seconds accumulated during this window/range
-	// +optional
-	GPUSeconds int64 `json:"gpuSeconds,omitempty"`
-
-	// MemoryByteSeconds records requested memory byte-seconds accumulated during this window/range
+	// MemoryByteSeconds accumulates requested memory in byte-seconds.
 	// +optional
 	MemoryByteSeconds int64 `json:"memoryByteSeconds,omitempty"`
 
-	// StorageByteSeconds records requested storage byte-seconds accumulated during this window/range
+	// EphemeralStorageByteSeconds accumulates requested pod ephemeral-storage in byte-seconds.
+	// +optional
+	EphemeralStorageByteSeconds int64 `json:"ephemeralStorageByteSeconds,omitempty"`
+
+	// StorageByteSeconds accumulates bound PVC storage in byte-seconds.
 	// +optional
 	StorageByteSeconds int64 `json:"storageByteSeconds,omitempty"`
 
-	// Workspace identifies the resolved tenant workspace for billing attribution
+	// ExtendedSeconds accumulates any extended/device-plugin resources
+	// (for example "nvidia.com/gpu", "amd.com/gpu", "rdma/hca") in unit-seconds.
 	// +optional
-	Workspace string `json:"workspace,omitempty"`
+	ExtendedSeconds map[string]int64 `json:"extendedSeconds,omitempty"`
+}
 
-	// InstanceType identifies the compute instance type label when present
+// ResourceUsageStatus defines the observed usage ledger state.
+type ResourceUsageStatus struct {
+	// ActiveRange records the active lifecycle overlap and integration watermark inside this window.
 	// +optional
-	InstanceType string `json:"instanceType,omitempty"`
+	ActiveRange *ActiveTimeRange `json:"activeRange,omitempty"`
 
-	// ProvisioningTier identifies the capacity provisioning tier (e.g. OnDemand, Tidal, Spot)
+	// ActiveSeconds is the total active duration integrated in this window so far.
 	// +optional
-	ProvisioningTier string `json:"provisioningTier,omitempty"`
+	ActiveSeconds int64 `json:"activeSeconds,omitempty"`
 
-	// Dimensions captures custom external label dimensions configured on the ResourceMeter
+	// Requests snapshots the latest effective Kubernetes resource requests.
+	// +optional
+	Requests corev1.ResourceList `json:"requests,omitempty"`
+
+	// Usage holds the accumulated lossless resource-seconds within [WindowStart, WindowEnd).
+	// +optional
+	Usage UsageQuantities `json:"usage,omitempty"`
+
+	// Dimensions holds extracted metadata labels (from Namespace, Resource, Node, or PVC StorageClass/VolumeMode).
 	// +optional
 	Dimensions map[string]string `json:"dimensions,omitempty"`
 
-	// WindowClosed marks completed UTC windows so future reconciles skip rewriting them
+	// WindowClosed locks this record once the UTC window has elapsed or the resource has permanently terminated/deleted.
 	// +optional
 	WindowClosed bool `json:"windowClosed,omitempty"`
 
-	// Cost is the calculated billing amount (if pricing is configured)
-	// +optional
-	Cost string `json:"cost,omitempty"`
-
-	// LastUpdateTime is when this usage was last calculated
+	// LastUpdateTime is the wall-clock timestamp of the latest status update.
 	// +optional
 	LastUpdateTime *metav1.Time `json:"lastUpdateTime,omitempty"`
 
-	// conditions represent the current state of the ResourceUsage resource.
+	// Conditions represent standard Kubernetes status conditions.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// ResourceAllocations contains resource requests from Pod/PVC specs
-type ResourceAllocations struct {
-	// CPU cores requested
-	// +optional
-	CPU string `json:"cpu,omitempty"`
-
-	// Memory bytes requested
-	// +optional
-	Memory string `json:"memory,omitempty"`
-
-	// GPU count requested (legacy int32 field)
-	// +optional
-	GPU int32 `json:"gpu,omitempty"`
-
-	// GPUs is the total accelerator count requested across all vendor device plugins
-	// +optional
-	GPUs int64 `json:"gpus,omitempty"`
-
-	// GPUModel is the accelerator model identifier extracted from labels
-	// +optional
-	GPUModel string `json:"gpuModel,omitempty"`
-
-	// RDMA is the count of RDMA HCA devices requested
-	// +optional
-	RDMA int64 `json:"rdma,omitempty"`
-
-	// Storage bytes requested (from PVC)
-	// +optional
-	Storage string `json:"storage,omitempty"`
-}
-
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=rusage
+// +kubebuilder:printcolumn:name="Kind",type="string",JSONPath=".spec.resourceRef.kind"
+// +kubebuilder:printcolumn:name="Resource",type="string",JSONPath=".spec.resourceRef.name"
+// +kubebuilder:printcolumn:name="WorkloadKind",type="string",JSONPath=".spec.workloadRef.kind"
+// +kubebuilder:printcolumn:name="Workload",type="string",JSONPath=".spec.workloadRef.name"
+// +kubebuilder:printcolumn:name="WindowStart",type="string",JSONPath=".spec.windowStart"
+// +kubebuilder:printcolumn:name="ActiveSec",type="integer",JSONPath=".status.activeSeconds"
+// +kubebuilder:printcolumn:name="Closed",type="boolean",JSONPath=".status.windowClosed"
+// +kubebuilder:printcolumn:name="CPUMilliSec",type="integer",JSONPath=".status.usage.cpuMilliCoreSeconds",priority=1
 
-// ResourceUsage is the Schema for the resourceusages API
+// ResourceUsage is the Schema for the namespaced resourceusages API.
 type ResourceUsage struct {
 	metav1.TypeMeta `json:",inline"`
 
@@ -188,7 +183,7 @@ type ResourceUsage struct {
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of ResourceUsage
+	// spec defines the immutable identity and window of ResourceUsage
 	// +required
 	Spec ResourceUsageSpec `json:"spec"`
 
@@ -199,7 +194,7 @@ type ResourceUsage struct {
 
 // +kubebuilder:object:root=true
 
-// ResourceUsageList contains a list of ResourceUsage
+// ResourceUsageList contains a list of ResourceUsage.
 type ResourceUsageList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`

@@ -1,19 +1,11 @@
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
-  name: pvc-meter
-  namespace: default
+  name: storage-meter
 spec:
   selector:
-    namespaces:
-      - default
-    labelSelector:
-      matchLabels:
-        # type: training-data
     resourceTypes:
       - PersistentVolumeClaim
-  resources:
-    - type: storage
-      unit: GiB
+  windowDuration: 1h
   collectionInterval: 5m
-  retentionPeriod: 720h  # 30 days
+  retentionPeriod: 720h

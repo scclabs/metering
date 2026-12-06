@@ -17,137 +17,310 @@ limitations under the License.
 package metering
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-func TestSliceWindowsUTC(t *testing.T) {
-	start := time.Date(2026, 11, 29, 10, 15, 0, 0, time.UTC)
-	now := time.Date(2026, 11, 29, 12, 30, 0, 0, time.UTC)
+const (
+	testGPUResource = corev1.ResourceName("nvidia.com/gpu")
+	testNamespace   = "team-a"
+	testKindPod     = "Pod"
+)
 
-	windows := SliceWindows(start, nil, now, time.Hour)
-	if len(windows) != 3 {
-		t.Fatalf("len(windows) = %d, want 3: %+v", len(windows), windows)
+func TestSliceWindowsAlignedBucketsAndFloor(t *testing.T) {
+	start := time.Date(2026, 12, 6, 10, 15, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
+
+	wins := SliceWindows(start, nil, time.Time{}, now, time.Hour)
+	if len(wins) != 3 {
+		t.Fatalf("len(wins) = %d, want 3: %+v", len(wins), wins)
 	}
-	if !windows[0].Closed || !windows[1].Closed || windows[2].Closed {
-		t.Fatalf("unexpected closed flags: %+v", windows)
+	if !wins[0].BucketStart.Equal(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)) ||
+		!wins[0].ActiveStart.Equal(start) || !wins[0].Closed {
+		t.Fatalf("unexpected first window: %+v", wins[0])
 	}
-	wantRanges := [][2]time.Time{
-		{start, time.Date(2026, 11, 29, 11, 0, 0, 0, time.UTC)},
-		{time.Date(2026, 11, 29, 11, 0, 0, 0, time.UTC), time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)},
-		{time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC), now},
-	}
-	for i, w := range windows {
-		if !w.Start.Equal(wantRanges[i][0]) || !w.End.Equal(wantRanges[i][1]) {
-			t.Errorf("window[%d] = [%v, %v), want [%v, %v)", i, w.Start, w.End, wantRanges[i][0], wantRanges[i][1])
-		}
+	if !wins[1].Closed || wins[2].Closed {
+		t.Fatalf("unexpected closed flags: %+v", wins)
 	}
 
-	end := time.Date(2026, 11, 29, 11, 40, 0, 0, time.UTC)
-	closedWindows := SliceWindows(start, &end, now, time.Hour)
-	if len(closedWindows) != 2 || !closedWindows[0].Closed || !closedWindows[1].Closed {
-		t.Fatalf("terminated resource windows = %+v, want 2 closed windows", closedWindows)
+	// Verify historical floor bounds backfill for long-running 300-day-old Pods/PVCs.
+	ancient := time.Date(2025, 11, 1, 0, 0, 0, 0, time.UTC)
+	floor := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	clamped := SliceWindows(ancient, nil, floor, now, time.Hour)
+	if len(clamped) != 1 || !clamped[0].ActiveStart.Equal(floor) {
+		t.Fatalf("clamped windows = %+v, want single [12:00, 12:30) slice", clamped)
 	}
 }
 
-func TestWindowRecordNameLengthAndDeterminism(t *testing.T) {
-	ws := time.Date(2026, 11, 29, 10, 15, 0, 0, time.UTC)
-	short := WindowRecordName("meter-a", "Pod", "team-alpha", "worker-0", ws)
-	if short != "meter-a-pod-team-alpha-worker-0-202611291015" {
-		t.Errorf("short name = %q", short)
+func TestWindowRecordNameUIDDisambiguationAndTruncation(t *testing.T) {
+	bucket := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	nameA := WindowRecordName("cluster", meteringv1alpha1.MeteredKindPod, "worker-0", "aaa111-uid", bucket)
+	nameB := WindowRecordName("cluster", meteringv1alpha1.MeteredKindPod, "worker-0", "bbb222-uid", bucket)
+
+	if nameA == nameB {
+		t.Fatalf("recreated Pod with different UID collided: %q", nameA)
+	}
+	if !strings.HasSuffix(nameA, "-202612061000") {
+		t.Errorf("expected aligned stamp suffix -202612061000, got %q", nameA)
 	}
 
 	longA := WindowRecordName(
-		"very-long-meter-name", "PersistentVolumeClaim",
-		"very-long-workspace-namespace", "extremely-long-claim-name-alpha", ws,
+		"enterprise-global-meter", meteringv1alpha1.MeteredKindPVC,
+		"extremely-long-persistent-volume-claim-alpha", "uid-alpha-001", bucket,
 	)
 	longB := WindowRecordName(
-		"very-long-meter-name", "PersistentVolumeClaim",
-		"very-long-workspace-namespace", "extremely-long-claim-name-beta", ws,
+		"enterprise-global-meter", meteringv1alpha1.MeteredKindPVC,
+		"extremely-long-persistent-volume-claim-beta", "uid-beta-002", bucket,
 	)
-	if len(longA) > maxRecordNameLength || len(longB) > maxRecordNameLength {
-		t.Errorf("record names exceed 63 chars: %d, %d", len(longA), len(longB))
-	}
-	if !strings.HasSuffix(longA, "-202611291015") || longA == longB {
-		t.Errorf("unexpected truncated names: %q vs %q", longA, longB)
+	if len(longA) > maxK8sNameLength || len(longB) > maxK8sNameLength || longA == longB {
+		t.Fatalf("invalid truncated names: %q (%d) vs %q (%d)", longA, len(longA), longB, len(longB))
 	}
 }
 
-func TestEffectivePodResourcesKEP753(t *testing.T) {
+func TestEffectivePodRequestsKEP753AndInPlaceResize(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
-	spec := &corev1.PodSpec{
-		InitContainers: []corev1.Container{
-			{
-				Name:          "sidecar-proxy",
-				RestartPolicy: &always,
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("500m"),
-						corev1.ResourceMemory: resource.MustParse("1Gi"),
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{
+					Name:          "sidecar",
+					RestartPolicy: &always,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+				{
+					Name: "model-downloader",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:              resource.MustParse("6"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+						},
 					},
 				},
 			},
-			{
-				Name: "heavy-init",
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU: resource.MustParse("4"),
+			Containers: []corev1.Container{
+				{
+					Name: "trainer",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("16Gi"),
+							testGPUResource:       resource.MustParse("4"),
+							"amd.com/gpu":         resource.MustParse("2"),
+							"rdma/hca":            resource.MustParse("1"),
+						},
 					},
 				},
 			},
 		},
-		Containers: []corev1.Container{
-			{
-				Name: "trainer",
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("2"),
-						corev1.ResourceMemory: resource.MustParse("8Gi"),
-						"nvidia.com/gpu":      resource.MustParse("4"),
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "trainer",
+					// Simulate KEP-753 in-place resize allocating 8 cores instead of spec's 2 cores.
+					AllocatedResources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("8"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						testGPUResource:       resource.MustParse("4"),
+						"amd.com/gpu":         resource.MustParse("2"),
 						"rdma/hca":            resource.MustParse("1"),
 					},
 				},
 			},
 		},
 	}
-	got := EffectivePodResources(spec)
-	if got.CPUMilli != 4500 {
-		t.Errorf("CPUMilli = %d, want 4500 (500m sidecar + 4000m init peak)", got.CPUMilli)
+
+	got := EffectivePodRequests(pod)
+	// regular(8000m) + sidecar(500m) = 8500m > initPeak(500m + 6000m = 6500m)
+	if cpu := got[corev1.ResourceCPU]; cpu.MilliValue() != 8500 {
+		t.Errorf("CPU = %dm, want 8500m", cpu.MilliValue())
 	}
-	if got.GPUs != 4 {
-		t.Errorf("GPUs = %d, want 4", got.GPUs)
+	if eph := got[corev1.ResourceEphemeralStorage]; eph.Value() != 20*1024*1024*1024 {
+		t.Errorf("ephemeral-storage = %d, want 20Gi", eph.Value())
 	}
-	if got.RDMA != 1 {
-		t.Errorf("RDMA = %d, want 1", got.RDMA)
+	// Heterogeneous accelerators stay distinct rather than summed blindly.
+	if nv := got[testGPUResource]; nv.Value() != 4 {
+		t.Errorf("nvidia.com/gpu = %d, want 4", nv.Value())
+	}
+	if amd := got["amd.com/gpu"]; amd.Value() != 2 {
+		t.Errorf("amd.com/gpu = %d, want 2", amd.Value())
+	}
+	if rdma := got["rdma/hca"]; rdma.Value() != 1 {
+		t.Errorf("rdma/hca = %d, want 1", rdma.Value())
 	}
 }
 
-func TestExtractDimensions(t *testing.T) {
-	dims := ExtractDimensions(
-		map[string]string{
-			LabelWorkspaceName: "ws-ml",
-			LabelInstanceType:  "gpu.h100.8x",
-			LabelProvisioning:  "Spot",
-			LabelGPUProduct:    "NVIDIA-H100-80GB",
-			"cost-center":      "rd-42",
-		},
-		map[string]string{
-			LabelWorkspaceName: "ns-ws-fallback",
-			LabelQueueClass:    "OnDemand",
-			"org":              "ai-infra",
-		},
-		"team-ns",
-		[]string{"org", "cost-center", "missing"},
-	)
-	if dims.Workspace != "ws-ml" || dims.InstanceType != "gpu.h100.8x" ||
-		dims.ProvisioningTier != "Spot" || dims.GPUModel != "NVIDIA-H100-80GB" {
-		t.Fatalf("unexpected dims: %+v", dims)
+func TestWatermarkIntegrationAcrossInPlaceResize(t *testing.T) {
+	bStart := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	bEnd := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+	mid := time.Date(2026, 12, 6, 10, 30, 0, 0, time.UTC)
+
+	reqsInitial := corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("250m"),
+		testGPUResource:    resource.MustParse("2"),
 	}
-	if dims.Labels["org"] != "ai-infra" || dims.Labels["cost-center"] != "rd-42" || len(dims.Labels) != 2 {
-		t.Fatalf("unexpected external labels: %+v", dims.Labels)
+	reqsResized := corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("4"),
+		testGPUResource:    resource.MustParse("2"),
+	}
+
+	var status meteringv1alpha1.ResourceUsageStatus
+	// T0 = 10:00:00 (just scheduled: 0s elapsed, baseline recorded)
+	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
+		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: bStart, Closed: false,
+	}, reqsInitial)
+
+	// T1 = 10:30:00 (resized at 10:30 from 250m -> 4000m; first 1800s must integrate at 250m!)
+	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
+		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: mid, Closed: false,
+	}, reqsResized)
+	if status.Usage.CPUMilliCoreSeconds != 250*1800 {
+		t.Fatalf("after first 30m: CPUMilliCoreSeconds = %d, want %d", status.Usage.CPUMilliCoreSeconds, 250*1800)
+	}
+
+	// T2 = 11:00:00 (window closes; second 1800s integrates at 4000m!)
+	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
+		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: bEnd, Closed: true,
+	}, reqsResized)
+
+	wantCPU := int64(250*1800 + 4000*1800)
+	if status.Usage.CPUMilliCoreSeconds != wantCPU {
+		t.Fatalf("closed window CPUMilliCoreSeconds = %d, want %d", status.Usage.CPUMilliCoreSeconds, wantCPU)
+	}
+	if status.Usage.ExtendedSeconds["nvidia.com/gpu"] != 2*3600 {
+		t.Fatalf("ExtendedSeconds[nvidia.com/gpu] = %d, want %d", status.Usage.ExtendedSeconds["nvidia.com/gpu"], 7200)
+	}
+	if !status.WindowClosed || status.ActiveSeconds != 3600 {
+		t.Fatalf("unexpected status on close: %+v", status)
+	}
+}
+
+func TestPodAndPVCLifecycleFiltering(t *testing.T) {
+	unscheduledPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now()},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	if _, _, active := PodLifecycle(unscheduledPod, nil); active {
+		t.Fatal("expected unscheduled Pending Pod to be inactive")
+	}
+
+	unboundPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now()},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+	}
+	if _, _, active := PVCLifecycle(unboundPVC, nil); active {
+		t.Fatal("expected unbound Pending PVC to be inactive")
+	}
+}
+
+func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	isCtrl := true
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-serving-deploy",
+			Namespace: testNamespace,
+			UID:       types.UID("uid-deploy"),
+			// Owned by a custom InferenceService CRD not registered in scheme!
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "infer.scclabs.dev/v1alpha1",
+				Kind:       "InferenceService",
+				Name:       "qwen-72b",
+				UID:        types.UID("uid-isvc"),
+				Controller: &isCtrl,
+			}},
+		},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-serving-deploy-7f8d9",
+			Namespace: testNamespace,
+			UID:       types.UID("uid-rs"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       deploy.Name,
+				UID:        deploy.UID,
+				Controller: &isCtrl,
+			}},
+		},
+	}
+	cron := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nightly-etl",
+			Namespace: testNamespace,
+			UID:       types.UID("uid-cron"),
+		},
+	}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nightly-etl-29011200",
+			Namespace: testNamespace,
+			UID:       types.UID("uid-job"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "CronJob",
+				Name:       cron.Name,
+				UID:        cron.UID,
+				Controller: &isCtrl,
+			}},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deploy, rs, cron, job).Build()
+	resolver := NewWorkloadResolver()
+	ctx := context.Background()
+
+	// 1. 3-hop chain: Pod -> ReplicaSet -> Deployment -> InferenceService (unregistered custom CRD)
+	wRef, chain := resolver.Resolve(ctx, fakeClient, testNamespace,
+		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1"},
+		[]metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+		}},
+	)
+	if wRef.Kind != "InferenceService" || wRef.Name != "qwen-72b" || len(chain) != 3 {
+		t.Fatalf("3-hop custom CRD resolution got workload=%+v, chain=%+v", wRef, chain)
+	}
+
+	// 2. 2-hop native chain: Pod -> Job -> CronJob
+	cronWRef, _ := resolver.Resolve(ctx, fakeClient, testNamespace,
+		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "etl-pod"},
+		[]metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &isCtrl,
+		}},
+	)
+	if cronWRef.Kind != "CronJob" || cronWRef.Name != "nightly-etl" {
+		t.Fatalf("CronJob resolution got %+v", cronWRef)
+	}
+
+	// 3. Direct 1-hop open-source CRD: Pod -> PyTorchJob (0 API objects needed)
+	ptWRef, _ := resolver.Resolve(ctx, fakeClient, testNamespace,
+		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "sft-worker-0"},
+		[]metav1.OwnerReference{{
+			APIVersion: "kubeflow.org/v1", Kind: "PyTorchJob", Name: "llama3-sft", UID: "uid-pt", Controller: &isCtrl,
+		}},
+	)
+	if ptWRef.Kind != "PyTorchJob" || ptWRef.Name != "llama3-sft" {
+		t.Fatalf("PyTorchJob resolution got %+v", ptWRef)
 	}
 }

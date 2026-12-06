@@ -4,6 +4,21 @@ metadata:
   labels:
     app.kubernetes.io/name: metering
     app.kubernetes.io/managed-by: kustomize
-  name: resourcemeter-sample
+  name: cluster-default
 spec:
-  # TODO(user): Add fields here
+  selector:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - metering-system
+  windowDuration: 1h
+  collectionInterval: 1m
+  retentionPeriod: 168h
+  dimensions:
+    namespaceLabels:
+      - team
+      - cost-center
+    nodeLabels:
+      - node.kubernetes.io/instance-type
+      - nvidia.com/gpu.product

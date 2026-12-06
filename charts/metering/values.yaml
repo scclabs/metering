@@ -127,6 +127,10 @@ rbac:
     ##
     enabled: false
 
+  ## Optional additional RBAC rules for multi-hop custom workload CRDs
+  ##
+  extraRules: []
+
 ## ServiceAccount configuration
 ##
 serviceAccount:

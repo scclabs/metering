@@ -1,99 +1,54 @@
-# 架构与计费设计
+# 架构设计
 
-`Metering`（`scclabs/metering`）是一个面向云原生与 AI 算力集群的 Kubernetes 资源计量算子，基于**请求申请量（requests）**（而非实际瞬时监控利用率）进行确定性计费计量。
+`Metering`（`scclabs/metering`）提供以 **Kubernetes Namespace 为租户基础**、面向**通用 Workload** 的计算与存储请求量（`requests`）计量能力，将确定性、不可篡改的计量数据输出给租户用户与平台计费系统（本项目本身不参与定价与金额计算）。
 
-## 整体架构
+## 整体数据流
 
 ```text
-ResourceMeter (计量配置)
-    ↓ 定义选择器和计量维度
-    ↓
-ResourceMeter Controller
-    ↓ 监控并筛选资源
-    ├─ Pods (开发机、训练任务等)
-    └─ PersistentVolumeClaims (存储)
-    ↓ 读取 requests 并按窗口计算时长
-ResourceUsage (计量结果)
-    ↓ 包含资源分配量、累计资源·秒与归属维度
-业务端计费系统
+ResourceMeter (Cluster 级计量策略)
+    │ 筛选目标租户 Namespace、定义 UTC 窗口与声明式标签提取规则
+    ▼
+ResourceMeterReconciler (Watch Pod/PVC 事件 + 周期推进)
+    ├─ 提取有效配额 (KEP-753 AllocatedResources/Requests & PVC Bound Capacity)
+    ├─ 递归解析 ownerReferences 定位顶层 Workload (原生/开源/自定义 CRD)
+    ├─ 提取 Namespace / Pod / PVC / Node 客观元数据至 dimensions
+    └─ 按对齐 UTC 时间桶执行水位线增量积分
+    ▼
+ResourceUsage (就地落盘至各租户自身 Namespace)  +  Prometheus Counter (/metrics)
+    ├─ 租户用户：基于本 Namespace RBAC 自助查询应用与实例级用量明细
+    ├─ 平台计费系统：按 window-closed=true & window-start 标签增量拉取对账
+    └─ ResourceUsageReconciler：按 windowEnd + retentionPeriod 定时自动 GC
 ```
 
-## 控制器调谐流程
+## 核心设计要点
 
-1. 列举匹配 `spec.selector`（命名空间与标签选择器）的 `Pod` 与 `PersistentVolumeClaim`；
-2. 抽取 `requests`、运行起止时间，并按 `spec.windowDuration`（如 `1h` UTC 整点对齐窗口）生成或更新幂等 `ResourceUsage`；
-3. 为已关闭历史窗口锁止写入（`status.windowClosed=true`），并通过 `OwnerReference` 在删除 `ResourceMeter` 时级联清理；
-4. 按 `spec.collectionInterval` 重新入队调谐。
+### 1. 多租户模型：Cluster 策略 + Namespace 就地账本
 
-`ResourceUsage` 控制器负责用量记录生命周期与保留期（`spec.retentionPeriod`）清理。
+- **`ResourceMeter`（`Cluster` 作用域）**：由平台管理员统一配置需要纳入计量的租户命名空间（默认自动排除 `kube-system`、`kube-public`、`kube-node-lease`、`metering-system`）、窗口粒度（默认 `1h`）与保留期（默认 `168h`）。
+- **`ResourceUsage`（`Namespaced` 作用域）**：严格创建在被计量 Pod / PVC 所在的租户 `Namespace` 内：
+  - 租户拥有自身 Namespace 只读权限即可查看全部计量结果；
+  - 避免全集群账单集中写入单一 Namespace 引发 etcd 热点或同名冲突；
+  - 不绑定跨作用域级联删除 `OwnerReference`，防止策略变更误删未结算账单。
 
-## 基于请求配额（Requests）计费原则
+### 2. 面向任意通用 Workload 的 `ownerReferences` 溯源
 
-**计量来源**：
+`WorkloadResolver` 通过 `metadata.ownerReferences`（优先 `controller: true`）结合 `metav1.PartialObjectMetadata` 并发缓存向上递归解析（最多 5 层）：
 
-- **Pod**：`spec.containers[].resources.requests`，基于 KEP-753 Pod 调度语义（常规容器 + Sidecar Init 容器 + Init 峰值）计量 CPU、Memory、GPU（`nvidia.com/gpu`、`amd.com/gpu`、`gpu`）与 RDMA。
-- **PVC**：`spec.resources.requests.storage`。
+- **原生负载**：`Pod → ReplicaSet → Deployment`、`Pod → Job → CronJob`、`Pod → StatefulSet / DaemonSet`；
+- **开源负载**：`Pod → PyTorchJob`、`Pod → RayCluster`、`Pod → VolcanoJob`、`Pod → SparkApplication`、`Pod → LeaderWorkerSet`；
+- **多层自定义 Operator**：如 `Pod → ReplicaSet → Deployment → InferenceService`，即便顶层自定义 CRD 未额外授予 RBAC 读权限，也能从下层对象的 `ownerReferences` 准确拿到顶层 CR 的 `apiVersion`、`kind`、`name` 与 `uid`。
 
-**不直接计量**：
+### 3. 精准生命周期与水位线增量积分
 
-- 瞬时 CPU/内存利用率（由 Prometheus 监控系统负责）
-- `metrics-server` 实时监控采样数据
+- **排除排队未分配时间**：未绑定节点的 `Pending` Pod（`spec.nodeName == ""`）与未绑定的 `Pending` PVC（如 `WaitForFirstConsumer`）不产生计量记录。
+- **零 Finalizer 防漏算**：通过 Informer 监听 Pod / PVC 的 `Create/Update/Delete` 事件，在内存中短暂捕获 `DeleteEvent` 最终快照完成窗口封口，绝不向业务 Pod / PVC 注入 Finalizer。
+- **水位线分段积分**：在 `status.activeRange.lastSampleTime` 记录上次积分水位线；当窗口内发生 KEP-753 原地扩缩容（`status.containerStatuses[].allocatedResources` 变化）或 PVC 在线扩容（`status.capacity.storage` 变化）时，先按旧配额结算前半段 `Δt`，再切换新配额累计后半段，保证变配前后零误差。
+- **无损整数单位**：统一以 `cpuMilliCoreSeconds`、`memoryByteSeconds`、`ephemeralStorageByteSeconds`、`storageByteSeconds` 与通用字典 `extendedSeconds: map[string]int64` 存储，消除浮点与整除截断。
 
-这样可确保计费模型简洁、确定且可重算对齐，并且零外部监控栈强依赖。
+## 与监控及计费系统的职责边界
 
-## 多级父资源与 Workspace 归属维度
-
-`Metering` 自动从资源（及其所属 Namespace）标签中提取多级父资源与业务归属维度：
-
-- **父资源提取模式**（写入 `spec.parentRefs[]`）：
-  - `app.kubernetes.io/name` + `app.kubernetes.io/component`
-  - `app` + `component`
-  - `owner` + `owner-kind`
-- **Workspace 与算力维度**（写入 `status`）：
-  - `workspace.scclabs.dev/name`（兼容 `project`）→ `status.workspace`
-  - `workspace.scclabs.dev/instance-type` → `status.instanceType`
-  - `workspace.scclabs.dev/provisioning`（`OnDemand` / `Tidal` / `Spot`）→ `status.provisioningTier`
-  - GPU 型号标签 → `status.allocations.gpuModel`
-  - `spec.externalLabelKeys[]` → `status.dimensions`
-
-示例 Pod 标签：
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: training-job-worker-1
-  labels:
-    app.kubernetes.io/name: training-platform
-    app.kubernetes.io/component: worker
-    project: nlp-research
-    team: ai-lab
-```
-
-生成的 `ResourceUsage` 将包含：
-
-```yaml
-spec:
-  parentRefs:
-    - name: training-platform
-      kind: worker
-      labels:
-        project: nlp-research
-        team: ai-lab
-```
-
-业务端可据此按项目/Workspace、团队、实例规格、供给模式或父资源名称灵活聚合成本。
-
-## 与 Prometheus 监控体系的关系
-
-`Metering` 专注**确定性计费账本**，Prometheus 专注**运行时可观测性与利用率监控**，两者互补：
-
-1. `Metering` 基于 `requests` 提供准确、公平的计费数据；
-2. Prometheus 展示真实硬件与计算利用率；
-3. 平台与用户结合两侧数据发现资源浪费并优化申请量。
-
-## 相关文档
-
-- [CRD 与 API 参考](crd.md)
-- [安装与配置](deployment.md)
-- [开发与发布](development.md)
+| 系统 | 核心职责 |
+|---|---|
+| **Metering（本项目）** | 基于 `requests` 与资源生命周期产出确定性、防重算的租户级资源·秒计量账本 |
+| **Prometheus / 监控栈** | 采集容器实际瞬时 CPU/GPU/内存利用率，辅助用户结合申请量优化资源使用率 |
+| **平台计费系统** | 拉取 `window-closed=true` 的计量切片，结合 `namespace`、`workloadRef` 与 `dimensions` 匹配单价出账 |

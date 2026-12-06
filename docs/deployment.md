@@ -34,7 +34,8 @@ kubectl get customresourcedefinitions | grep metering.scclabs.dev
 | `manager.healthProbe.port` | `8081` | `/healthz`、`/readyz` 端口 |
 | `manager.resources` | requests `10m`/`64Mi`，limits `500m`/`128Mi` | 控制器资源配额 |
 | `rbac.namespaced` | `false` | `false` 安装 ClusterRole（全集群计量）；`true` 安装 Role（仅发布命名空间） |
-| `rbac.helpers.enabled` | `false` | 是否安装 `ResourceMeter`/`ResourceUsage` 的 admin/editor/viewer 辅助角色 |
+| `rbac.helpers.enabled` | `false` | 是否安装 `ResourceMeter`（ClusterRole）/`ResourceUsage` 的 admin/editor/viewer 辅助角色 |
+| `rbac.extraRules` | `[]` | 可选附加 RBAC 规则（用于多层嵌套第三方自定义 CRD 的元数据读取） |
 | `crd.enabled` / `crd.keep` | `true` / `true` | 是否随 Chart 安装 CRD 并保留 `helm.sh/resource-policy: keep` |
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | 控制器指标端点及 HTTPS authn/authz 开关 |
 | `prometheus.enabled` | `false` | 是否创建 Prometheus `ServiceMonitor` |
