@@ -30,6 +30,9 @@ spec:
     - jsonPath: .spec.retentionPeriod
       name: Retention
       type: string
+    - jsonPath: .spec.paused
+      name: Paused
+      type: boolean
     - jsonPath: .status.observedNamespaces
       name: Namespaces
       type: integer
@@ -65,15 +68,42 @@ spec:
           spec:
             description: spec defines the desired state of ResourceMeter
             properties:
+              archiveNamespace:
+                description: |-
+                  ArchiveNamespace optionally routes created ResourceUsage and ResourceUsageSummary records
+                  into a central archive Namespace instead of each source tenant Namespace.
+                type: string
               collectionInterval:
                 default: 1m
                 description: CollectionInterval is the periodic watermark advancement
                   interval for running resources.
                 type: string
+                x-kubernetes-validations:
+                - message: collectionInterval must be at least 10s
+                  rule: duration(self) >= duration('10s')
               dimensions:
-                description: Dimensions configures generic metadata label extraction
-                  from Namespace, Pod/PVC, and Node.
+                description: Dimensions configures generic metadata extraction from
+                  Namespace, Resource, Workload, and Node.
                 properties:
+                  builtinFields:
+                    description: |-
+                      BuiltinFields lists built-in Kubernetes resource fields to extract as dimensions
+                      (supported values: priorityClassName, runtimeClassName, qosClass, nodeName).
+                    items:
+                      type: string
+                    type: array
+                  keyAliases:
+                    additionalProperties:
+                      type: string
+                    description: KeyAliases renames extracted dimension keys (map[sourceKey]targetKey)
+                      before storing in status.dimensions.
+                    type: object
+                  namespaceAnnotations:
+                    description: NamespaceAnnotations lists annotation keys copied
+                      from the tenant Namespace.
+                    items:
+                      type: string
+                    type: array
                   namespaceLabels:
                     description: NamespaceLabels lists label keys copied from the
                       tenant Namespace.
@@ -82,18 +112,267 @@ spec:
                     type: array
                   nodeLabels:
                     description: |-
-                      NodeLabels lists label keys copied from the scheduled Node of a Pod
+                      NodeLabels lists label keys copied from the scheduled Node of a Pod or a metered Node
                       (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
+                    items:
+                      type: string
+                    type: array
+                  resourceAnnotations:
+                    description: ResourceAnnotations lists annotation keys copied
+                      from the metered resource.
                     items:
                       type: string
                     type: array
                   resourceLabels:
                     description: |-
-                      ResourceLabels lists label keys copied from the metered Pod or PVC
+                      ResourceLabels lists label keys copied from the metered resource
                       (overrides NamespaceLabels on key collision).
                     items:
                       type: string
                     type: array
+                  workloadAnnotations:
+                    description: WorkloadAnnotations lists annotation keys copied
+                      from the resolved root workload object.
+                    items:
+                      type: string
+                    type: array
+                  workloadLabels:
+                    description: WorkloadLabels lists label keys copied from the resolved
+                      root workload object.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              export:
+                description: Export configures external sinks and deletion hold policy
+                  for sealed usage records.
+                properties:
+                  exportMaxHoldPeriod:
+                    default: 24h
+                    description: |-
+                      ExportMaxHoldPeriod bounds how long unexported records are retained before TTL deletion proceeds
+                      (defaults to 24h when omitted or <= 0).
+                    type: string
+                  file:
+                    description: File configures a local filesystem export sink.
+                    properties:
+                      directory:
+                        description: Directory is the base filesystem path where partitioned
+                          JSONL files are written.
+                        type: string
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                    required:
+                    - directory
+                    type: object
+                  includeSummaries:
+                    description: IncludeSummaries exports ResourceUsageSummary records
+                      in addition to ResourceUsage records when true.
+                    type: boolean
+                  requireExportBeforeDelete:
+                    description: |-
+                      RequireExportBeforeDelete blocks TTL deletion of closed records until exported
+                      (defaults to true when any sink is configured).
+                    type: boolean
+                  s3:
+                    description: S3 configures an S3-compatible object storage export
+                      sink.
+                    properties:
+                      bucket:
+                        description: Bucket is the destination S3 bucket name.
+                        type: string
+                      endpoint:
+                        description: Endpoint is the optional custom S3 endpoint URL
+                          (for example MinIO or Ceph RGW).
+                        type: string
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                      prefix:
+                        description: Prefix is an optional key prefix prepended to
+                          exported object keys.
+                        type: string
+                      region:
+                        description: Region specifies the AWS/S3 region used for SigV4
+                          signing.
+                        type: string
+                      secretRef:
+                        description: SecretRef references a Secret providing accessKeyId,
+                          secretAccessKey, and optional sessionToken.
+                        properties:
+                          name:
+                            description: Name of the Secret.
+                            type: string
+                          namespace:
+                            description: Namespace of the Secret (optional; defaults
+                              to the controller pod namespace).
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the S3 HTTP PUT timeout.
+                        type: string
+                      usePathStyle:
+                        description: UsePathStyle enables path-style S3 addressing
+                          instead of virtual-hosted-style URLs.
+                        type: boolean
+                    required:
+                    - bucket
+                    type: object
+                  webhook:
+                    description: Webhook configures an HTTP webhook export sink.
+                    properties:
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                      headers:
+                        additionalProperties:
+                          type: string
+                        description: Headers specifies additional static HTTP headers
+                          sent with each request.
+                        type: object
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify skips TLS certificate verification
+                          when true.
+                        type: boolean
+                      secretRef:
+                        description: SecretRef optionally references a Secret providing
+                          bearerToken and/or hmacSecret keys.
+                        properties:
+                          name:
+                            description: Name of the Secret.
+                            type: string
+                          namespace:
+                            description: Namespace of the Secret (optional; defaults
+                              to the controller pod namespace).
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the HTTP request timeout.
+                        type: string
+                      url:
+                        description: URL is the target HTTP/HTTPS endpoint receiving
+                          exported records.
+                        type: string
+                    required:
+                    - url
+                    type: object
+                type: object
+              nodeMetering:
+                description: NodeMetering configures cluster Node metering and tenant
+                  attribution.
+                properties:
+                  nodeSelector:
+                    description: NodeSelector filters which Nodes are metered when
+                      Node metering is enabled.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  tenantNamespaceLabel:
+                    default: metering.scclabs.dev/tenant-namespace
+                    description: |-
+                      TenantNamespaceLabel specifies the Node label key whose value attributes the Node to a tenant Namespace.
+                      Defaults to "metering.scclabs.dev/tenant-namespace" when omitted.
+                    type: string
+                type: object
+              paused:
+                description: Paused suspends periodic reconciliation and metering
+                  sweeps for this ResourceMeter when true.
+                type: boolean
+              podPolicy:
+                description: PodPolicy configures Pod start trigger, resource calculation
+                  mode, overhead, and DRA claims.
+                properties:
+                  includeDRA:
+                    default: true
+                    description: IncludeDRA includes Pod ResourceClaims / Dynamic
+                      Resource Allocation devices when true (defaults to true).
+                    type: boolean
+                  includeOverhead:
+                    description: IncludeOverhead includes pod.Spec.Overhead in metered
+                      Pod resource quantities when true.
+                    type: boolean
+                  resourcePolicy:
+                    default: Requests
+                    description: |-
+                      ResourcePolicy controls how container requests/limits are evaluated:
+                      Requests (default), RequestsOrLimits, or MaxRequestsLimits.
+                    enum:
+                    - Requests
+                    - RequestsOrLimits
+                    - MaxRequestsLimits
+                    type: string
+                  startPolicy:
+                    default: Scheduled
+                    description: StartPolicy controls whether Pod metering begins
+                      when Scheduled (default) or Running.
+                    enum:
+                    - Scheduled
+                    - Running
+                    type: string
                 type: object
               retentionPeriod:
                 default: 168h
@@ -101,6 +380,53 @@ spec:
                   RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
                   Set to "0s" to disable automatic deletion.
                 type: string
+                x-kubernetes-validations:
+                - message: retentionPeriod must be non-negative
+                  rule: duration(self) >= duration('0s')
+              rollup:
+                description: Rollup configures periodic aggregation into ResourceUsageSummary
+                  records.
+                properties:
+                  compactSourceAfterRollup:
+                    description: CompactSourceAfterRollup marks source ResourceUsage
+                      records eligible for earlier compaction once rolled up.
+                    type: boolean
+                  dimensionKeys:
+                    description: DimensionKeys restricts which dimension keys are
+                      propagated into ResourceUsageSummary records.
+                    items:
+                      type: string
+                    type: array
+                  enabled:
+                    description: Enabled enables rollup aggregation into ResourceUsageSummary
+                      records.
+                    type: boolean
+                  groupBy:
+                    default:
+                    - Workload
+                    description: GroupBy defines the dimensions used to group source
+                      ResourceUsage records (defaults to ["Workload"]).
+                    items:
+                      description: RollupGroupBy defines grouping keys when aggregating
+                        ResourceUsage into ResourceUsageSummary.
+                      enum:
+                      - Namespace
+                      - Workload
+                      - ResourceKind
+                      type: string
+                    type: array
+                  retentionPeriod:
+                    default: 720h
+                    description: |-
+                      RetentionPeriod defines how long closed ResourceUsageSummary records are kept before TTL deletion
+                      (defaults to 720h; set to "0s" to disable automatic deletion).
+                    type: string
+                  windowDuration:
+                    default: 24h
+                    description: WindowDuration is the rollup UTC bucket size (defaults
+                      to 24h).
+                    type: string
+                type: object
               selector:
                 description: Selector defines which tenant namespaces and workload
                   resources to meter.
@@ -113,7 +439,8 @@ spec:
                       type: string
                     type: array
                   labelSelector:
-                    description: LabelSelector filters target Pods and PVCs by labels.
+                    description: LabelSelector filters target workload resources by
+                      labels.
                     properties:
                       matchExpressions:
                         description: matchExpressions is a list of label selector
@@ -217,11 +544,15 @@ spec:
                       ResourceTypes restricts metered resource kinds.
                       Defaults to ["Pod", "PersistentVolumeClaim"] when empty.
                     items:
-                      description: MeteredResourceKind defines supported base Kubernetes
-                        resource kinds.
+                      description: MeteredResourceKind defines supported Kubernetes
+                        resource kinds for metering.
                       enum:
                       - Pod
                       - PersistentVolumeClaim
+                      - VolumeSnapshot
+                      - Service
+                      - Node
+                      - ResourceQuota
                       type: string
                     type: array
                 type: object
@@ -230,7 +561,15 @@ spec:
                 description: WindowDuration is the deterministic UTC bucket size (for
                   example "1h", "15m").
                 type: string
+                x-kubernetes-validations:
+                - message: windowDuration must be between 1m and 24h
+                  rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
             type: object
+            x-kubernetes-validations:
+            - message: windowDuration is immutable once set
+              rule: (!has(oldSelf.windowDuration) && !has(self.windowDuration)) ||
+                (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration)
+                == duration(oldSelf.windowDuration))
           status:
             description: status defines the observed state of ResourceMeter
             properties:
@@ -304,6 +643,17 @@ spec:
                   Namespaces matched in the latest reconcile.
                 format: int32
                 type: integer
+              observedResources:
+                description: ObservedResources records the total count of metered
+                  live resources observed in the latest reconcile.
+                format: int32
+                type: integer
+              overlappingMeters:
+                description: OverlappingMeters lists names of other ResourceMeters
+                  whose selectors overlap with this policy.
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true
