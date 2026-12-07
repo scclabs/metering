@@ -38,6 +38,8 @@ import (
 	"github.com/scclabs/metering/pkg/metering"
 )
 
+const testMainContainer = "main"
+
 func buildBenchmarkFixtures(
 	podCount int,
 	closedWindowsPerPod int,
@@ -114,7 +116,7 @@ func buildBenchmarkFixtures(
 			Spec: corev1.PodSpec{
 				NodeName: "node-01",
 				Containers: []corev1.Container{{
-					Name: "main",
+					Name: testMainContainer,
 					Resources: corev1.ResourceRequirements{
 						Requests: reqs,
 					},
@@ -342,7 +344,7 @@ func BenchmarkPodPredicateHeartbeat10000(b *testing.B) {
 		Spec: corev1.PodSpec{
 			NodeName: "gpu-01",
 			Containers: []corev1.Container{{
-				Name: "main",
+				Name: testMainContainer,
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("4"),

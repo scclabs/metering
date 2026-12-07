@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -73,7 +74,7 @@ const (
 	fieldNamespace      = "namespace"
 )
 
-func ensureNamespace(ctx context.Context, name string, lbls, anns map[string]string) *corev1.Namespace {
+func ensureNamespace(ctx context.Context, name string, lbls, anns map[string]string) {
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
@@ -84,10 +85,9 @@ func ensureNamespace(ctx context.Context, name string, lbls, anns map[string]str
 	err := k8sClient.Create(ctx, ns)
 	if apierrors.IsAlreadyExists(err) {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, ns)).To(Succeed())
-		return ns
+		return
 	}
 	Expect(err).NotTo(HaveOccurred())
-	return ns
 }
 
 func newTestScheme() *runtime.Scheme {
@@ -212,9 +212,14 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 
 	It("enforces StartPolicy=Running, RequestsOrLimits, Overhead, Pod-level resources, and enhanced dimensions", func() {
 		const (
-			nsName    = "feat-podpolicy-ns"
-			meterName = "feat-podpolicy-meter"
-			nodeName  = "feat-policy-node"
+			nsName     = "feat-podpolicy-ns"
+			meterName  = "feat-podpolicy-meter"
+			nodeName   = "feat-policy-node"
+			deployName = "train-svc"
+			wlTierKey  = "wl-tier"
+			wlOwnerKey = "wl-owner"
+			jobTagKey  = "job-tag"
+			rcName     = "sandbox-rc"
 		)
 		ensureNamespace(ctx, nsName,
 			map[string]string{testFeatCostKey: "cc-ml"},
@@ -227,17 +232,27 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 			},
 		})).To(Succeed())
 
+		rc := &nodev1.RuntimeClass{
+			ObjectMeta: metav1.ObjectMeta{Name: rcName},
+			Handler:    "kata",
+			Overhead: &nodev1.Overhead{
+				PodFixed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, rc) })
+
 		deploy := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "train-svc",
+				Name:        deployName,
 				Namespace:   nsName,
-				Labels:      map[string]string{"wl-tier": "prod"},
-				Annotations: map[string]string{"wl-owner": "team-a"},
+				Labels:      map[string]string{wlTierKey: "prod"},
+				Annotations: map[string]string{wlOwnerKey: "team-a"},
 			},
 			Spec: appsv1.DeploymentSpec{
-				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testAppLabelKey: "train-svc"}},
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testAppLabelKey: deployName}},
 				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testAppLabelKey: "train-svc"}},
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testAppLabelKey: deployName}},
 					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testFeatImage}}},
 				},
 			},
@@ -253,20 +268,21 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "policy-pod",
 				Namespace:   nsName,
-				Annotations: map[string]string{"job-tag": "nightly"},
+				Annotations: map[string]string{jobTagKey: "nightly"},
 				OwnerReferences: []metav1.OwnerReference{{
 					APIVersion: testAppsV1, Kind: testKindDeployment,
 					Name: deploy.Name, UID: deploy.UID, Controller: &isCtrl,
 				}},
 			},
 			Spec: corev1.PodSpec{
-				NodeName: nodeName,
-				Overhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+				NodeName:         nodeName,
+				RuntimeClassName: new(rcName),
+				Overhead:         corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
 				Resources: &corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 				},
 				Containers: []corev1.Container{{
-					Name:  "main",
+					Name:  testMainContainer,
 					Image: testFeatImage,
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
@@ -299,10 +315,10 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 				Dimensions: meteringv1alpha1.DimensionExtractorSpec{
 					NamespaceLabels:      []string{testFeatCostKey},
 					NamespaceAnnotations: []string{testFeatOwnerAnnKey},
-					WorkloadLabels:       []string{"wl-tier"},
-					WorkloadAnnotations:  []string{"wl-owner"},
+					WorkloadLabels:       []string{wlTierKey},
+					WorkloadAnnotations:  []string{wlOwnerKey},
 					NodeLabels:           []string{testFeatNodePoolKey},
-					ResourceAnnotations:  []string{"job-tag"},
+					ResourceAnnotations:  []string{jobTagKey},
 					BuiltinFields:        []string{metering.DimensionNodeName, metering.DimensionQOSClass},
 					KeyAliases:           map[string]string{testFeatCostKey: "costCenter"},
 				},
@@ -328,7 +344,7 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 		// Transition Pod to Running at tRunning (10:15 -> 10:45 = 1800s).
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-			Name:  "main",
+			Name:  testMainContainer,
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(tRunning)}},
 		}}
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
@@ -347,10 +363,10 @@ var _ = Describe("PodPolicy, DRA, and Enhanced Dimensions", func() {
 		Expect(u.Status.Dimensions).To(Equal(map[string]string{
 			"costCenter":               "cc-ml",
 			testFeatOwnerAnnKey:        "ml@example.org",
-			"wl-tier":                  "prod",
-			"wl-owner":                 "team-a",
+			wlTierKey:                  "prod",
+			wlOwnerKey:                 "team-a",
 			testFeatNodePoolKey:        testFeatNodePoolVal,
-			"job-tag":                  "nightly",
+			jobTagKey:                  "nightly",
 			metering.DimensionNodeName: nodeName,
 			metering.DimensionQOSClass: string(corev1.PodQOSBurstable),
 		}))
@@ -555,6 +571,7 @@ var _ = Describe("WaitForFirstConsumer PVC Bound Time", func() {
 		}
 		Expect(totalActive).To(Equal(int64(15 * 60)))
 
+		const wfcPVNS = "wfc-pv"
 		testScheme := newTestScheme()
 		pvcCreated := time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)
 		pvCreated := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
@@ -562,12 +579,12 @@ var _ = Describe("WaitForFirstConsumer PVC Bound Time", func() {
 			WithScheme(testScheme).
 			WithStatusSubresource(&meteringv1alpha1.ResourceMeter{}, &meteringv1alpha1.ResourceUsage{}).
 			WithObjects(
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "wfc-pv"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: wfcPVNS}},
 				&meteringv1alpha1.ResourceMeter{
 					ObjectMeta: metav1.ObjectMeta{Name: "m-pv", CreationTimestamp: metav1.NewTime(pvcCreated)},
 					Spec: meteringv1alpha1.ResourceMeterSpec{
 						Selector: meteringv1alpha1.ResourceSelector{
-							Namespaces:    []string{"wfc-pv"},
+							Namespaces:    []string{wfcPVNS},
 							ResourceTypes: []meteringv1alpha1.MeteredResourceKind{meteringv1alpha1.MeteredKindPVC},
 						},
 					},
@@ -577,7 +594,7 @@ var _ = Describe("WaitForFirstConsumer PVC Bound Time", func() {
 				},
 				&corev1.PersistentVolumeClaim{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "pvc-wfc-pv", Namespace: "wfc-pv", UID: "uid-wfc-pv",
+						Name: "pvc-wfc-pv", Namespace: wfcPVNS, UID: "uid-wfc-pv",
 						CreationTimestamp: metav1.NewTime(pvcCreated),
 					},
 					Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-bound"},
@@ -598,7 +615,7 @@ var _ = Describe("WaitForFirstConsumer PVC Bound Time", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var pvUsages meteringv1alpha1.ResourceUsageList
-		Expect(fc.List(ctx, &pvUsages, client.InNamespace("wfc-pv"))).To(Succeed())
+		Expect(fc.List(ctx, &pvUsages, client.InNamespace(wfcPVNS))).To(Succeed())
 		Expect(pvUsages.Items).To(HaveLen(1))
 		Expect(pvUsages.Items[0].Status.ActiveSeconds).To(Equal(int64(20 * 60)))
 	})
