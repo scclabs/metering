@@ -439,7 +439,7 @@ type ResourceSelector struct {
 }
 
 // ResourceMeterSpec defines the desired cluster-wide metering policy.
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.windowDuration) && !has(self.windowDuration)) || (has(oldSelf.windowDuration) && has(self.windowDuration) && self.windowDuration == oldSelf.windowDuration)",message="windowDuration is immutable once set"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.windowDuration) && !has(self.windowDuration)) || (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration) == duration(oldSelf.windowDuration))",message="windowDuration is immutable once set"
 type ResourceMeterSpec struct {
 	// Selector defines which tenant namespaces and workload resources to meter.
 	// +optional

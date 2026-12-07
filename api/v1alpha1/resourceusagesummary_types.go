@@ -71,7 +71,6 @@ type ResourceUsageSummarySpec struct {
 }
 
 // ResourceUsageSummaryStatus defines the aggregated usage state of a ResourceUsageSummary.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsageSummaryStatus struct {
 	// RecordCount is the number of source ResourceUsage records aggregated into this summary.
 	// +optional
@@ -130,6 +129,7 @@ type ResourceUsageSummaryStatus struct {
 // +kubebuilder:printcolumn:name="CPUMilliSec",type="integer",JSONPath=".status.usage.cpuMilliCoreSeconds",priority=1
 
 // ResourceUsageSummary is the Schema for the namespaced resourceusagesummaries API.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsageSummary struct {
 	metav1.TypeMeta `json:",inline"`
 

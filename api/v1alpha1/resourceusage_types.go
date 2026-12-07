@@ -155,7 +155,6 @@ type UsageQuantities struct {
 }
 
 // ResourceUsageStatus defines the observed usage ledger state.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsageStatus struct {
 	// ActiveRange records the active lifecycle overlap and integration watermark inside this window.
 	// +optional
@@ -225,6 +224,7 @@ type ResourceUsageStatus struct {
 // +kubebuilder:printcolumn:name="Exported",type="boolean",JSONPath=".status.exported",priority=1
 
 // ResourceUsage is the Schema for the namespaced resourceusages API.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsage struct {
 	metav1.TypeMeta `json:",inline"`
 
