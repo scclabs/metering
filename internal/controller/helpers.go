@@ -218,10 +218,7 @@ func recordEventf(
 }
 
 func exportRetryBackoff(attempts int32) time.Duration {
-	shift := max(attempts-1, 0)
-	if shift > 10 {
-		shift = 10
-	}
+	shift := min(max(attempts-1, 0), 10)
 	backoff := exportBackoffBase << shift
 	return min(backoff, exportBackoffMax)
 }
