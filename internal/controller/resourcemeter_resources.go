@@ -56,6 +56,9 @@ func (r *ResourceMeterReconciler) reconcileSinglePodEvent(
 	reader client.Reader,
 	namespace, name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedPods.pop(namespace, name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -96,7 +99,7 @@ func (r *ResourceMeterReconciler) reconcileSinglePodEvent(
 			if selectors.objSel == nil || selectors.objSel.Matches(labels.Set(entry.obj.Labels)) {
 				delAt := entry.deletedAt
 				if err := r.meterPod(
-					ctx, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, nodeCache, now,
+					ctx, reader, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, nodeCache, now,
 				); err != nil {
 					return err
 				}
@@ -104,7 +107,7 @@ func (r *ResourceMeterReconciler) reconcileSinglePodEvent(
 		}
 		if hasLive && (selectors.objSel == nil || selectors.objSel.Matches(labels.Set(livePod.Labels))) {
 			if err := r.meterPod(
-				ctx, meter, sanitizedMeter, ns, &livePod, nil, nil, nil, nodeCache, now,
+				ctx, reader, meter, sanitizedMeter, ns, &livePod, nil, nil, nil, nodeCache, now,
 			); err != nil {
 				return err
 			}
@@ -118,6 +121,9 @@ func (r *ResourceMeterReconciler) reconcileSinglePVCEvent(
 	reader client.Reader,
 	namespace, name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedPVCs.pop(namespace, name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -154,7 +160,7 @@ func (r *ResourceMeterReconciler) reconcileSinglePVCEvent(
 			if selectors.objSel == nil || selectors.objSel.Matches(labels.Set(entry.obj.Labels)) {
 				delAt := entry.deletedAt
 				if err := r.meterPVC(
-					ctx, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
+					ctx, reader, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
 				); err != nil {
 					return err
 				}
@@ -162,7 +168,7 @@ func (r *ResourceMeterReconciler) reconcileSinglePVCEvent(
 		}
 		if hasLive && (selectors.objSel == nil || selectors.objSel.Matches(labels.Set(livePVC.Labels))) {
 			if err := r.meterPVC(
-				ctx, meter, sanitizedMeter, ns, &livePVC, nil, nil, nil, now,
+				ctx, reader, meter, sanitizedMeter, ns, &livePVC, nil, nil, nil, now,
 			); err != nil {
 				return err
 			}
@@ -176,6 +182,9 @@ func (r *ResourceMeterReconciler) reconcileSingleServiceEvent(
 	reader client.Reader,
 	namespace, name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedServices.pop(namespace, name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -212,7 +221,7 @@ func (r *ResourceMeterReconciler) reconcileSingleServiceEvent(
 			if selectors.objSel == nil || selectors.objSel.Matches(labels.Set(entry.obj.Labels)) {
 				delAt := entry.deletedAt
 				if err := r.meterService(
-					ctx, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
+					ctx, reader, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
 				); err != nil {
 					return err
 				}
@@ -220,7 +229,7 @@ func (r *ResourceMeterReconciler) reconcileSingleServiceEvent(
 		}
 		if hasLive && (selectors.objSel == nil || selectors.objSel.Matches(labels.Set(liveSvc.Labels))) {
 			if err := r.meterService(
-				ctx, meter, sanitizedMeter, ns, &liveSvc, nil, nil, nil, now,
+				ctx, reader, meter, sanitizedMeter, ns, &liveSvc, nil, nil, nil, now,
 			); err != nil {
 				return err
 			}
@@ -234,6 +243,9 @@ func (r *ResourceMeterReconciler) reconcileSingleVolumeSnapshotEvent(
 	reader client.Reader,
 	namespace, name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedVolumeSnapshots.pop(namespace, name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -275,7 +287,7 @@ func (r *ResourceMeterReconciler) reconcileSingleVolumeSnapshotEvent(
 			if selectors.objSel == nil || selectors.objSel.Matches(labels.Set(entry.obj.GetLabels())) {
 				delAt := entry.deletedAt
 				if err := r.meterVolumeSnapshot(
-					ctx, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
+					ctx, reader, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
 				); err != nil {
 					return err
 				}
@@ -283,7 +295,7 @@ func (r *ResourceMeterReconciler) reconcileSingleVolumeSnapshotEvent(
 		}
 		if hasLive && (selectors.objSel == nil || selectors.objSel.Matches(labels.Set(liveVS.GetLabels()))) {
 			if err := r.meterVolumeSnapshot(
-				ctx, meter, sanitizedMeter, ns, liveVS, nil, nil, nil, now,
+				ctx, reader, meter, sanitizedMeter, ns, liveVS, nil, nil, nil, now,
 			); err != nil {
 				return err
 			}
@@ -297,6 +309,9 @@ func (r *ResourceMeterReconciler) reconcileSingleResourceQuotaEvent(
 	reader client.Reader,
 	namespace, name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedResourceQuotas.pop(namespace, name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -333,7 +348,7 @@ func (r *ResourceMeterReconciler) reconcileSingleResourceQuotaEvent(
 			if selectors.objSel == nil || selectors.objSel.Matches(labels.Set(entry.obj.Labels)) {
 				delAt := entry.deletedAt
 				if err := r.meterResourceQuota(
-					ctx, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
+					ctx, reader, meter, sanitizedMeter, ns, entry.obj, &delAt, nil, nil, now,
 				); err != nil {
 					return err
 				}
@@ -341,7 +356,7 @@ func (r *ResourceMeterReconciler) reconcileSingleResourceQuotaEvent(
 		}
 		if hasLive && (selectors.objSel == nil || selectors.objSel.Matches(labels.Set(liveRQ.Labels))) {
 			if err := r.meterResourceQuota(
-				ctx, meter, sanitizedMeter, ns, &liveRQ, nil, nil, nil, now,
+				ctx, reader, meter, sanitizedMeter, ns, &liveRQ, nil, nil, nil, now,
 			); err != nil {
 				return err
 			}
@@ -355,6 +370,9 @@ func (r *ResourceMeterReconciler) reconcileSingleNodeEvent(
 	reader client.Reader,
 	name string,
 ) (retErr error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	deleted := r.deletedNodes.pop("", name)
 	defer func() {
 		if retErr != nil && len(deleted) > 0 {
@@ -437,7 +455,7 @@ func (r *ResourceMeterReconciler) processNodeForSingleMeter(
 	if isNamespaceTerminating(&ns) || !namespaceMatches(meter, nsSel, &ns) {
 		return nil
 	}
-	return r.meterNode(ctx, meter, sanitizedMeter, &ns, node, deletedAt, nil, nil, now)
+	return r.meterNode(ctx, reader, meter, sanitizedMeter, &ns, node, deletedAt, nil, nil, now)
 }
 
 func (r *ResourceMeterReconciler) prepareSingleNamespacedEvent(
@@ -555,7 +573,7 @@ func (r *ResourceMeterReconciler) reconcileNamespacePods(
 		pod := &podList.Items[i]
 		livePods[pod.Name+"/"+string(pod.UID)] = struct{}{}
 		if err := r.meterPod(
-			ctx, meter, sanitizedMeter, ns, pod, nil, openByName, tracker, nodeCache, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, pod, nil, openByName, tracker, nodeCache, now,
 		); err != nil {
 			return nil, err
 		}
@@ -582,7 +600,7 @@ func (r *ResourceMeterReconciler) reconcileNamespacePVCs(
 		pvc := &pvcList.Items[i]
 		livePVCs[pvc.Name+"/"+string(pvc.UID)] = struct{}{}
 		if err := r.meterPVC(
-			ctx, meter, sanitizedMeter, ns, pvc, nil, openByName, tracker, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, pvc, nil, openByName, tracker, now,
 		); err != nil {
 			return nil, err
 		}
@@ -611,7 +629,7 @@ func (r *ResourceMeterReconciler) reconcileNamespaceServices(
 			liveSvcs[svc.Name+"/"+string(svc.UID)] = struct{}{}
 		}
 		if err := r.meterService(
-			ctx, meter, sanitizedMeter, ns, svc, nil, openByName, tracker, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, svc, nil, openByName, tracker, now,
 		); err != nil {
 			return nil, err
 		}
@@ -642,7 +660,7 @@ func (r *ResourceMeterReconciler) reconcileNamespaceVolumeSnapshots(
 		vs := &vsList.Items[i]
 		liveVS[vs.GetName()+"/"+string(vs.GetUID())] = struct{}{}
 		if err := r.meterVolumeSnapshot(
-			ctx, meter, sanitizedMeter, ns, vs, nil, openByName, tracker, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, vs, nil, openByName, tracker, now,
 		); err != nil {
 			return nil, err
 		}
@@ -664,7 +682,7 @@ func (r *ResourceMeterReconciler) reconcileNamespaceNodes(
 	for _, node := range attributedNodes {
 		liveNodes[node.Name+"/"+string(node.UID)] = struct{}{}
 		if err := r.meterNode(
-			ctx, meter, sanitizedMeter, ns, node, nil, openByName, tracker, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, node, nil, openByName, tracker, now,
 		); err != nil {
 			return nil, err
 		}
@@ -691,7 +709,7 @@ func (r *ResourceMeterReconciler) reconcileNamespaceResourceQuotas(
 		rq := &rqList.Items[i]
 		liveRQs[rq.Name+"/"+string(rq.UID)] = struct{}{}
 		if err := r.meterResourceQuota(
-			ctx, meter, sanitizedMeter, ns, rq, nil, openByName, tracker, now,
+			ctx, r.Client, meter, sanitizedMeter, ns, rq, nil, openByName, tracker, now,
 		); err != nil {
 			return nil, err
 		}
@@ -709,6 +727,7 @@ func namespaceListOptions(namespace string, objSel labels.Selector) []client.Lis
 
 func (r *ResourceMeterReconciler) meterPod(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -720,6 +739,9 @@ func (r *ResourceMeterReconciler) meterPod(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
 	start, end, active := metering.PodLifecycleWithPolicy(
 		pod, deletedAt, meter.Spec.PodPolicy.EffectiveStartPolicy(),
@@ -737,7 +759,7 @@ func (r *ResourceMeterReconciler) meterPod(
 	if meter.Spec.PodPolicy.EffectiveIncludeDRA() &&
 		(len(pod.Spec.ResourceClaims) > 0 || len(pod.Status.ResourceClaimStatuses) > 0) {
 		var err error
-		draClaims, err = r.resolvePodDRAClaims(ctx, pod)
+		draClaims, err = r.resolvePodDRAClaimsWithReader(ctx, r.metadataReaderFor(reader), pod)
 		if err != nil {
 			return err
 		}
@@ -751,10 +773,10 @@ func (r *ResourceMeterReconciler) meterPod(
 	var nodeLabels map[string]string
 	if len(meter.Spec.Dimensions.NodeLabels) > 0 && pod.Spec.NodeName != "" {
 		if nodeCache != nil {
-			nodeLabels = nodeCache.get(ctx, r.Client, pod.Spec.NodeName)
+			nodeLabels = nodeCache.get(ctx, reader, pod.Spec.NodeName)
 		} else {
 			var node corev1.Node
-			if err := r.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err == nil {
+			if err := reader.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err == nil {
 				nodeLabels = node.Labels
 			}
 		}
@@ -766,7 +788,9 @@ func (r *ResourceMeterReconciler) meterPod(
 		Name:       pod.Name,
 		UID:        string(pod.UID),
 	}
-	resolved := r.resolveWorkloadWithEvents(ctx, meter, ns.Name, selfRef, pod.OwnerReferences, now)
+	resolved := r.resolveWorkloadWithEventsWithReader(
+		ctx, r.metadataReaderFor(reader), meter, ns.Name, selfRef, pod.OwnerReferences, now,
+	)
 	dims := metering.ExtractDimensions(meter.Spec.Dimensions, metering.DimensionSources{
 		NamespaceLabels:      ns.Labels,
 		NamespaceAnnotations: ns.Annotations,
@@ -779,7 +803,7 @@ func (r *ResourceMeterReconciler) meterPod(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindPod,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindPod,
 		selfRef, resolved.WorkloadRef, resolved.OwnerChain, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -787,6 +811,7 @@ func (r *ResourceMeterReconciler) meterPod(
 
 func (r *ResourceMeterReconciler) meterPVC(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -797,8 +822,11 @@ func (r *ResourceMeterReconciler) meterPVC(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
-	boundStart := r.resolvePVCBoundStart(ctx, pvc)
+	boundStart := r.resolvePVCBoundStartWithReader(ctx, r.metadataReaderFor(reader), pvc)
 	start, end, active := metering.PVCLifecycleWithBoundTime(pvc, deletedAt, boundStart)
 	if !active {
 		return nil
@@ -819,7 +847,9 @@ func (r *ResourceMeterReconciler) meterPVC(
 		Name:       pvc.Name,
 		UID:        string(pvc.UID),
 	}
-	resolved := r.resolveWorkloadWithEvents(ctx, meter, ns.Name, selfRef, pvc.OwnerReferences, now)
+	resolved := r.resolveWorkloadWithEventsWithReader(
+		ctx, r.metadataReaderFor(reader), meter, ns.Name, selfRef, pvc.OwnerReferences, now,
+	)
 	dims := metering.ExtractDimensions(meter.Spec.Dimensions, metering.DimensionSources{
 		NamespaceLabels:      ns.Labels,
 		NamespaceAnnotations: ns.Annotations,
@@ -831,7 +861,7 @@ func (r *ResourceMeterReconciler) meterPVC(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindPVC,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindPVC,
 		selfRef, resolved.WorkloadRef, resolved.OwnerChain, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -839,6 +869,7 @@ func (r *ResourceMeterReconciler) meterPVC(
 
 func (r *ResourceMeterReconciler) meterVolumeSnapshot(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -849,6 +880,9 @@ func (r *ResourceMeterReconciler) meterVolumeSnapshot(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
 	info := parseVolumeSnapshot(vs)
 	start, end, active := metering.VolumeSnapshotLifecycle(info.creationTimestamp, info.readyToUse, deletedAt)
@@ -877,7 +911,9 @@ func (r *ResourceMeterReconciler) meterVolumeSnapshot(
 		Name:       info.name,
 		UID:        string(info.uid),
 	}
-	resolved := r.resolveWorkloadWithEvents(ctx, meter, ns.Name, selfRef, info.ownerReferences, now)
+	resolved := r.resolveWorkloadWithEventsWithReader(
+		ctx, r.metadataReaderFor(reader), meter, ns.Name, selfRef, info.ownerReferences, now,
+	)
 	var extra map[string]string
 	if info.className != "" {
 		extra = map[string]string{metering.DimensionVolumeSnapshotClass: info.className}
@@ -893,7 +929,7 @@ func (r *ResourceMeterReconciler) meterVolumeSnapshot(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindVolumeSnapshot,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindVolumeSnapshot,
 		selfRef, resolved.WorkloadRef, resolved.OwnerChain, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -901,6 +937,7 @@ func (r *ResourceMeterReconciler) meterVolumeSnapshot(
 
 func (r *ResourceMeterReconciler) meterService(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -911,6 +948,9 @@ func (r *ResourceMeterReconciler) meterService(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
 	var readyAtPtr *time.Time
 	if t, ok := r.svcReadyTimes.get(svc.UID); ok && !t.IsZero() {
@@ -936,7 +976,9 @@ func (r *ResourceMeterReconciler) meterService(
 		Name:       svc.Name,
 		UID:        string(svc.UID),
 	}
-	resolved := r.resolveWorkloadWithEvents(ctx, meter, ns.Name, selfRef, svc.OwnerReferences, now)
+	resolved := r.resolveWorkloadWithEventsWithReader(
+		ctx, r.metadataReaderFor(reader), meter, ns.Name, selfRef, svc.OwnerReferences, now,
+	)
 	var extra map[string]string
 	if svc.Spec.LoadBalancerClass != nil {
 		if lbClass := strings.TrimSpace(*svc.Spec.LoadBalancerClass); lbClass != "" {
@@ -954,7 +996,7 @@ func (r *ResourceMeterReconciler) meterService(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindService,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindService,
 		selfRef, resolved.WorkloadRef, resolved.OwnerChain, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -962,6 +1004,7 @@ func (r *ResourceMeterReconciler) meterService(
 
 func (r *ResourceMeterReconciler) meterNode(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -972,6 +1015,9 @@ func (r *ResourceMeterReconciler) meterNode(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
 	start, end, active := metering.NodeLifecycle(node, deletedAt)
 	if !active {
@@ -1003,7 +1049,7 @@ func (r *ResourceMeterReconciler) meterNode(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindNode,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindNode,
 		selfRef, selfRef, nil, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -1011,6 +1057,7 @@ func (r *ResourceMeterReconciler) meterNode(
 
 func (r *ResourceMeterReconciler) meterResourceQuota(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter string,
 	ns *corev1.Namespace,
@@ -1021,6 +1068,9 @@ func (r *ResourceMeterReconciler) meterResourceQuota(
 	now time.Time,
 ) error {
 	r.ensureInit()
+	if reader == nil {
+		reader = r.Client
+	}
 
 	start, end, active := metering.ResourceQuotaLifecycle(rq, deletedAt)
 	if !active {
@@ -1044,7 +1094,9 @@ func (r *ResourceMeterReconciler) meterResourceQuota(
 		Name:       rq.Name,
 		UID:        string(rq.UID),
 	}
-	resolved := r.resolveWorkloadWithEvents(ctx, meter, ns.Name, selfRef, rq.OwnerReferences, now)
+	resolved := r.resolveWorkloadWithEventsWithReader(
+		ctx, r.metadataReaderFor(reader), meter, ns.Name, selfRef, rq.OwnerReferences, now,
+	)
 	dims := metering.ExtractDimensions(meter.Spec.Dimensions, metering.DimensionSources{
 		NamespaceLabels:      ns.Labels,
 		NamespaceAnnotations: ns.Annotations,
@@ -1055,7 +1107,7 @@ func (r *ResourceMeterReconciler) meterResourceQuota(
 	})
 
 	return r.upsertWindows(
-		ctx, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindResourceQuota,
+		ctx, reader, meter, sanitizedMeter, ns.Name, meteringv1alpha1.MeteredKindResourceQuota,
 		selfRef, resolved.WorkloadRef, resolved.OwnerChain, start, end, step, floor,
 		reqs, dims, openByName, tracker, now,
 	)
@@ -1084,7 +1136,19 @@ func (r *ResourceMeterReconciler) resolveWorkloadWithEvents(
 	owners []metav1.OwnerReference,
 	now time.Time,
 ) metering.ResolvedWorkload {
-	res := r.resolver.ResolveWithMetadata(ctx, r.metadataReader(), namespace, selfRef, owners)
+	return r.resolveWorkloadWithEventsWithReader(ctx, r.metadataReader(), meter, namespace, selfRef, owners, now)
+}
+
+func (r *ResourceMeterReconciler) resolveWorkloadWithEventsWithReader(
+	ctx context.Context,
+	reader client.Reader,
+	meter *meteringv1alpha1.ResourceMeter,
+	namespace string,
+	selfRef meteringv1alpha1.ObjectReference,
+	owners []metav1.OwnerReference,
+	now time.Time,
+) metering.ResolvedWorkload {
+	res := r.resolver.ResolveWithMetadata(ctx, r.metadataReaderFor(reader), namespace, selfRef, owners)
 	if res.ForbiddenOwner != nil {
 		rateKey := namespace + "/" + res.ForbiddenOwner.Kind + "/" + res.ForbiddenOwner.Name
 		lastAt, seen := r.forbiddenEventAt.get(rateKey)
@@ -1111,16 +1175,25 @@ func (r *ResourceMeterReconciler) resolvePVCBoundStart(
 	ctx context.Context,
 	pvc *corev1.PersistentVolumeClaim,
 ) *time.Time {
+	return r.resolvePVCBoundStartWithReader(ctx, r.metadataReader(), pvc)
+}
+
+func (r *ResourceMeterReconciler) resolvePVCBoundStartWithReader(
+	ctx context.Context,
+	reader client.Reader,
+	pvc *corev1.PersistentVolumeClaim,
+) *time.Time {
 	var observedBound *time.Time
 	if t, ok := r.pvcBoundTimes.get(pvc.UID); ok && !t.IsZero() {
 		observedBound = &t
 	}
-	pvCreated := r.lookupPVCreationTime(ctx, pvc.UID, pvc.Spec.VolumeName)
+	pvCreated := r.lookupPVCreationTime(ctx, reader, pvc.UID, pvc.Spec.VolumeName)
 	return metering.ResolvePVCBoundStart(pvc, pvCreated, observedBound)
 }
 
 func (r *ResourceMeterReconciler) lookupPVCreationTime(
 	ctx context.Context,
+	reader client.Reader,
 	pvcUID types.UID,
 	pvName string,
 ) *time.Time {
@@ -1138,7 +1211,7 @@ func (r *ResourceMeterReconciler) lookupPVCreationTime(
 	}
 
 	var pv corev1.PersistentVolume
-	err := r.metadataReader().Get(ctx, types.NamespacedName{Name: pvName}, &pv)
+	err := r.metadataReaderFor(reader).Get(ctx, types.NamespacedName{Name: pvName}, &pv)
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			return nil
@@ -1159,15 +1232,23 @@ func (r *ResourceMeterReconciler) resolvePodDRAClaims(
 	ctx context.Context,
 	pod *corev1.Pod,
 ) ([]metering.DRAClaimAllocation, error) {
+	return r.resolvePodDRAClaimsWithReader(ctx, r.metadataReader(), pod)
+}
+
+func (r *ResourceMeterReconciler) resolvePodDRAClaimsWithReader(
+	ctx context.Context,
+	reader client.Reader,
+	pod *corev1.Pod,
+) ([]metering.DRAClaimAllocation, error) {
 	claimNames := collectPodResourceClaimNames(pod)
 	if len(claimNames) == 0 {
 		return nil, nil
 	}
 
-	reader := r.metadataReader()
+	claimReader := r.metadataReaderFor(reader)
 	allocs := make([]metering.DRAClaimAllocation, 0, len(claimNames))
 	for _, claimName := range claimNames {
-		claimObj, err := fetchResourceClaim(ctx, reader, pod.Namespace, claimName)
+		claimObj, err := fetchResourceClaim(ctx, claimReader, pod.Namespace, claimName)
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || meta.IsNoMatchError(err) {
 				continue

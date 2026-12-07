@@ -658,7 +658,7 @@ func NodeLifecycle(node *corev1.Node, deletedAt *time.Time) (start time.Time, en
 }
 
 // EffectiveResourceQuotaRequests reads rq.Status.Hard (or fallback rq.Spec.Hard), normalizes
-// request keys, ignores pods/count/*/limits.*, and takes max on duplicate normalized keys.
+// request keys, ignores object-count/count/*/limits.* keys, and takes max on duplicate normalized keys.
 func EffectiveResourceQuotaRequests(rq *corev1.ResourceQuota) corev1.ResourceList {
 	if rq == nil {
 		return nil
@@ -691,7 +691,7 @@ func EffectiveResourceQuotaRequests(rq *corev1.ResourceQuota) corev1.ResourceLis
 
 func normalizeQuotaResourceName(raw string) (corev1.ResourceName, bool) {
 	if raw == "" ||
-		raw == string(corev1.ResourcePods) ||
+		isObjectCountQuotaResource(raw) ||
 		strings.HasPrefix(raw, quotaCountPrefix) ||
 		strings.HasPrefix(raw, quotaLimitsPrefix) {
 		return "", false
@@ -707,12 +707,29 @@ func normalizeQuotaResourceName(raw string) (corev1.ResourceName, bool) {
 		return corev1.ResourceStorage, true
 	default:
 		if ext, ok := strings.CutPrefix(raw, quotaRequestsPrefix); ok {
-			if ext == "" || ext == string(corev1.ResourcePods) {
+			if ext == "" || isObjectCountQuotaResource(ext) {
 				return "", false
 			}
 			return corev1.ResourceName(ext), true
 		}
 		return corev1.ResourceName(raw), true
+	}
+}
+
+func isObjectCountQuotaResource(name string) bool {
+	switch name {
+	case string(corev1.ResourcePods),
+		"services",
+		"services.loadbalancers",
+		"services.nodeports",
+		"persistentvolumeclaims",
+		"configmaps",
+		"secrets",
+		"replicationcontrollers",
+		"resourcequotas":
+		return true
+	default:
+		return strings.HasSuffix(name, ".storageclass.storage.k8s.io/persistentvolumeclaims")
 	}
 }
 

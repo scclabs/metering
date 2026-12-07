@@ -1556,6 +1556,7 @@ func (t *openWindowTracker) count() int {
 
 func (r *ResourceMeterReconciler) upsertWindows(
 	ctx context.Context,
+	reader client.Reader,
 	meter *meteringv1alpha1.ResourceMeter,
 	sanitizedMeter, namespace string,
 	kind meteringv1alpha1.MeteredResourceKind,
@@ -1588,8 +1589,8 @@ func (r *ResourceMeterReconciler) upsertWindows(
 		if openByName != nil {
 			existing = openByName[usageName]
 		}
-		closedNow, err := r.upsertSingleWindow(
-			ctx, meter, sanitizedMeter, namespace, usageName, kind,
+		closedNow, err := r.upsertSingleWindowWithReader(
+			ctx, reader, meter, sanitizedMeter, namespace, usageName, kind,
 			resourceRef, workloadRef, sanitizedWorkloadKind, sanitizedWorkloadName,
 			ownerChain, win, reqs, dims, existing, now,
 		)
@@ -1773,6 +1774,31 @@ func (r *ResourceMeterReconciler) upsertSingleWindow(
 	preloaded *meteringv1alpha1.ResourceUsage,
 	now time.Time,
 ) (bool, error) {
+	return r.upsertSingleWindowWithReader(
+		ctx, r.Client, meter, sanitizedMeter, namespace, usageName, kind,
+		resourceRef, workloadRef, sanitizedWorkloadKind, sanitizedWorkloadName,
+		ownerChain, win, reqs, dims, preloaded, now,
+	)
+}
+
+func (r *ResourceMeterReconciler) upsertSingleWindowWithReader(
+	ctx context.Context,
+	reader client.Reader,
+	meter *meteringv1alpha1.ResourceMeter,
+	sanitizedMeter, namespace, usageName string,
+	kind meteringv1alpha1.MeteredResourceKind,
+	resourceRef, workloadRef meteringv1alpha1.ObjectReference,
+	sanitizedWorkloadKind, sanitizedWorkloadName string,
+	ownerChain []meteringv1alpha1.ObjectReference,
+	win metering.WindowSlice,
+	reqs corev1.ResourceList,
+	dims map[string]string,
+	preloaded *meteringv1alpha1.ResourceUsage,
+	now time.Time,
+) (bool, error) {
+	if reader == nil {
+		reader = r.Client
+	}
 	var (
 		recordedDelta meteringv1alpha1.UsageQuantities
 		windowClosed  bool
@@ -1793,7 +1819,7 @@ func (r *ResourceMeterReconciler) upsertSingleWindow(
 			usage = preloaded
 		} else {
 			usage = &meteringv1alpha1.ResourceUsage{}
-			getErr = r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: usageName}, usage)
+			getErr = reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: usageName}, usage)
 			if getErr != nil && !apierrors.IsNotFound(getErr) {
 				return getErr
 			}
@@ -2117,6 +2143,16 @@ func (r *ResourceMeterReconciler) sealUsageRecord(
 func (r *ResourceMeterReconciler) metadataReader() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *ResourceMeterReconciler) metadataReaderFor(reader client.Reader) client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	if reader != nil {
+		return reader
 	}
 	return r.Client
 }

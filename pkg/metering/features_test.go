@@ -503,23 +503,45 @@ func TestResourceQuotaRequestsAndLifecycle(t *testing.T) {
 	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	tDel := t0.Add(30 * time.Minute)
 
+	excludedCounts := []struct {
+		key corev1.ResourceName
+		qty string
+	}{
+		{corev1.ResourcePods, "100"},
+		{"services", "10"},
+		{"services.loadbalancers", "2"},
+		{"services.nodeports", "5"},
+		{"persistentvolumeclaims", "30"},
+		{"configmaps", "40"},
+		{"secrets", "50"},
+		{"replicationcontrollers", "10"},
+		{"resourcequotas", "5"},
+		{"fast-ssd.storageclass.storage.k8s.io/persistentvolumeclaims", "15"},
+		{"count/deployments.apps", "20"},
+		{"limits.cpu", testQty16Gi},
+	}
+
+	const scStorageKey = corev1.ResourceName("fast-ssd.storageclass.storage.k8s.io/requests.storage")
+	hard := corev1.ResourceList{
+		"cpu":                        resource.MustParse("2"),
+		testQuotaReqCPU:              resource.MustParse("4"),
+		"requests.memory":            resource.MustParse(testQty16Gi),
+		"requests.ephemeral-storage": resource.MustParse("50Gi"),
+		"requests.storage":           resource.MustParse("200Gi"),
+		"requests.nvidia.com/gpu":    resource.MustParse("4"),
+		scStorageKey:                 resource.MustParse("300Gi"),
+	}
+	for _, item := range excludedCounts {
+		hard[item.key] = resource.MustParse(item.qty)
+	}
+
 	rq := &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{Name: testQuotaName, CreationTimestamp: metav1.NewTime(t0)},
 		Spec: corev1.ResourceQuotaSpec{
 			Hard: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 		},
 		Status: corev1.ResourceQuotaStatus{
-			Hard: corev1.ResourceList{
-				"cpu":                        resource.MustParse("2"),
-				testQuotaReqCPU:              resource.MustParse("4"),
-				"requests.memory":            resource.MustParse(testQty16Gi),
-				"requests.ephemeral-storage": resource.MustParse("50Gi"),
-				"requests.storage":           resource.MustParse("200Gi"),
-				"requests.nvidia.com/gpu":    resource.MustParse("4"),
-				"pods":                       resource.MustParse("100"),
-				"count/deployments.apps":     resource.MustParse("20"),
-				"limits.cpu":                 resource.MustParse(testQty16Gi),
-			},
+			Hard: hard,
 		},
 	}
 	rqReqs := EffectiveResourceQuotaRequests(rq)
@@ -527,11 +549,17 @@ func TestResourceQuotaRequestsAndLifecycle(t *testing.T) {
 		qtyVal(rqReqs, corev1.ResourceMemory) != 16*1024*1024*1024 ||
 		qtyVal(rqReqs, corev1.ResourceEphemeralStorage) != 50*1024*1024*1024 ||
 		qtyVal(rqReqs, corev1.ResourceStorage) != 200*1024*1024*1024 ||
-		qtyVal(rqReqs, testGPUResource) != 4 {
+		qtyVal(rqReqs, testGPUResource) != 4 ||
+		qtyVal(rqReqs, scStorageKey) != 300*1024*1024*1024 {
 		t.Fatalf("unexpected normalized ResourceQuota requests: %+v", rqReqs)
 	}
-	if len(rqReqs) != 5 {
-		t.Fatalf("expected 5 normalized quota keys (pods/count/*/limits.* ignored), got %d: %+v",
+	for _, item := range excludedCounts {
+		if _, exists := rqReqs[item.key]; exists {
+			t.Fatalf("expected quota key %q to be excluded, got %+v", item.key, rqReqs)
+		}
+	}
+	if len(rqReqs) != 6 {
+		t.Fatalf("expected 6 normalized quota keys (object counts/limits ignored), got %d: %+v",
 			len(rqReqs), rqReqs)
 	}
 	rqFallback := &corev1.ResourceQuota{
