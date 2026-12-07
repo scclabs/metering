@@ -17,9 +17,12 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -28,7 +31,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,6 +72,7 @@ func main() {
 	var kubeAPIBurst int
 	var meterConcurrency int
 	var usageConcurrency int
+	var clusterName string
 	var tlsOpts []func(*tls.Config)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -86,7 +92,9 @@ func main() {
 	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50, "Maximum queries per second to the Kubernetes API server.")
 	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle to the Kubernetes API server.")
 	flag.IntVar(&meterConcurrency, "resourcemeter-concurrency", 4, "Maximum concurrent reconciles for ResourceMeter.")
-	flag.IntVar(&usageConcurrency, "resourceusage-concurrency", 4, "Maximum concurrent reconciles for ResourceUsage TTL.")
+	flag.IntVar(&usageConcurrency, "resourceusage-concurrency", 4, "Maximum concurrent reconciles for ResourceUsage.")
+	flag.StringVar(&clusterName, "cluster-name", "",
+		"Cluster identifier stamped onto usage records, exports, and Prometheus metrics.")
 
 	opts := zap.Options{
 		Development: false,
@@ -136,6 +144,13 @@ func main() {
 		restConfig.Burst = kubeAPIBurst
 	}
 
+	defaultSecretNamespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	if defaultSecretNamespace == "" {
+		defaultSecretNamespace = "metering-system"
+	}
+
+	enableVolumeSnapshots := detectVolumeSnapshotCRD(restConfig)
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
@@ -161,6 +176,14 @@ func main() {
 					Transform:             metering.CompactNamespaceForCache,
 					UnsafeDisableDeepCopy: new(true),
 				},
+				&corev1.Service{}: {
+					Transform:             metering.CompactServiceForCache,
+					UnsafeDisableDeepCopy: new(true),
+				},
+				&corev1.ResourceQuota{}: {
+					Transform:             metering.CompactResourceQuotaForCache,
+					UnsafeDisableDeepCopy: new(true),
+				},
 			},
 		},
 	})
@@ -169,21 +192,43 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.ResourceMeterReconciler{
+	recorder := mgr.GetEventRecorder("metering-controller")
+	meterReconciler := &controller.ResourceMeterReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		MaxConcurrentReconciles: meterConcurrency,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "resourcemeter")
+		ClusterName:             clusterName,
+		Recorder:                recorder,
+		EnableVolumeSnapshots:   enableVolumeSnapshots,
+		DefaultSecretNamespace:  defaultSecretNamespace,
+	}
+	if err := meterReconciler.SetupWithManager(mgr); err != nil {
+		logSetupControllerErr(err, "resourcemeter")
 		os.Exit(1)
 	}
 	if err := (&controller.ResourceUsageReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		MaxConcurrentReconciles: usageConcurrency,
+		ClusterName:             clusterName,
+		Recorder:                recorder,
+		DefaultSecretNamespace:  defaultSecretNamespace,
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "resourceusage")
+		logSetupControllerErr(err, "resourceusage")
+		os.Exit(1)
+	}
+	if err := (&controller.ResourceUsageSummaryReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		MaxConcurrentReconciles: usageConcurrency,
+		ClusterName:             clusterName,
+		Recorder:                recorder,
+		DefaultSecretNamespace:  defaultSecretNamespace,
+	}).SetupWithManager(mgr); err != nil {
+		logSetupControllerErr(err, "resourceusagesummary")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
@@ -197,9 +242,40 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager")
+	setupLog.Info("Starting manager", "cluster", clusterName, "volumeSnapshots", enableVolumeSnapshots)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := meterReconciler.FlushPendingDeleted(shutdownCtx); err != nil {
+		setupLog.Error(err, "Failed to flush pending deleted snapshots during shutdown")
+	}
+}
+
+func logSetupControllerErr(err error, name string) {
+	setupLog.Error(err, "Failed to create controller", "controller", name)
+}
+
+func detectVolumeSnapshotCRD(cfg *rest.Config) bool {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		setupLog.Info("Discovery client unavailable; VolumeSnapshot metering disabled", "reason", err.Error())
+		return false
+	}
+	resList, err := dc.ServerResourcesForGroupVersion("snapshot.storage.k8s.io/v1")
+	if err != nil || resList == nil {
+		setupLog.Info("VolumeSnapshot API not detected; VolumeSnapshot metering disabled")
+		return false
+	}
+	for i := range resList.APIResources {
+		res := &resList.APIResources[i]
+		if res.Kind == "VolumeSnapshot" && !strings.Contains(res.Name, "/") {
+			setupLog.Info("Detected snapshot.storage.k8s.io/v1 VolumeSnapshot CRD; enabling VolumeSnapshot metering")
+			return true
+		}
+	}
+	return false
 }
