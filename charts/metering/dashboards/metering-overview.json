@@ -542,7 +542,7 @@
       "targets": [
         {
           "expr": "metering_tracked_resources",
-          "legendFormat": "{{kind}} {{meter}}",
+          "legendFormat": "{{resource_kind}} {{meter}}",
           "refId": "A"
         }
       ],
