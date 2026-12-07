@@ -1184,7 +1184,8 @@ func (r *ResourceMeterReconciler) namespaceEventHandler() handler.EventHandler {
 				q.Add(req)
 			}
 		},
-		DeleteFunc: func(_ context.Context, _ event.TypedDeleteEvent[client.Object], _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {},
+		DeleteFunc: func(_ context.Context, _ event.TypedDeleteEvent[client.Object], _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		},
 	}
 }
 

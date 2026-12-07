@@ -638,7 +638,7 @@ var _ = Describe("Service, Node, ResourceQuota, and VolumeSnapshot Metering", fu
 				Name: "feat-pool-node",
 				Labels: map[string]string{
 					meteringv1alpha1.DefaultTenantNamespaceLabel: nsTenant,
-					testFeatNodePoolKey:                         testFeatNodePoolVal,
+					testFeatNodePoolKey:                          testFeatNodePoolVal,
 				},
 			},
 			Status: corev1.NodeStatus{
@@ -653,7 +653,7 @@ var _ = Describe("Service, Node, ResourceQuota, and VolumeSnapshot Metering", fu
 				Name: "feat-other-node",
 				Labels: map[string]string{
 					meteringv1alpha1.DefaultTenantNamespaceLabel: nsOther,
-					testFeatNodePoolKey:                         testFeatNodePoolVal,
+					testFeatNodePoolKey:                          testFeatNodePoolVal,
 				},
 			},
 			Status: corev1.NodeStatus{

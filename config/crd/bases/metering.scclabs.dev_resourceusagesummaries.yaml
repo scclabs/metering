@@ -302,13 +302,13 @@ spec:
                   has elapsed and aggregation is final.
                 type: boolean
             type: object
-            x-kubernetes-validations:
-            - message: windowClosed cannot be reverted from true to false
-              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
-                && self.windowClosed)'
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: windowClosed cannot be reverted from true to false
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
+            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:

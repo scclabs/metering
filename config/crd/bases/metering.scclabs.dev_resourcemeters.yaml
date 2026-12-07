@@ -564,8 +564,8 @@ spec:
             x-kubernetes-validations:
             - message: windowDuration is immutable once set
               rule: (!has(oldSelf.windowDuration) && !has(self.windowDuration)) ||
-                (has(oldSelf.windowDuration) && has(self.windowDuration) && self.windowDuration
-                == oldSelf.windowDuration)
+                (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration)
+                == duration(oldSelf.windowDuration))
           status:
             description: status defines the observed state of ResourceMeter
             properties:
