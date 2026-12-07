@@ -43,6 +43,8 @@ const (
 	testKindInferenceService = "InferenceService"
 	testAppsV1               = "apps/v1"
 	testContainerApp         = "app"
+	testContainerTrainer     = "trainer"
+	testKindReplicaSet       = "ReplicaSet"
 	testVictimDeploy         = "victim-deploy"
 )
 
@@ -123,7 +125,7 @@ func TestEffectivePodRequestsKEP753AndInPlaceResize(t *testing.T) {
 			},
 			Containers: []corev1.Container{
 				{
-					Name: "trainer",
+					Name: testContainerTrainer,
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("2"),
@@ -139,7 +141,7 @@ func TestEffectivePodRequestsKEP753AndInPlaceResize(t *testing.T) {
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{
 				{
-					Name: "trainer",
+					Name: testContainerTrainer,
 					// Simulate KEP-753 in-place resize allocating 8 cores instead of spec's 2 cores.
 					AllocatedResources: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("8"),
@@ -300,7 +302,7 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	wRef, chain := resolver.Resolve(ctx, fakeClient, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1"},
 		[]metav1.OwnerReference{{
-			APIVersion: testAppsV1, Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+			APIVersion: testAppsV1, Kind: testKindReplicaSet, Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 		}},
 	)
 	if wRef.Kind != testKindInferenceService || wRef.Name != "qwen-72b" || len(chain) != 3 {

@@ -37,6 +37,9 @@ const (
 	overflowTypeWorkload      = "workload"
 	overflowTypeExtended      = "extended_resource"
 	metricNamespace           = "metering"
+	labelCluster              = "cluster"
+	labelMeter                = "meter"
+	labelResourceKind         = "resource_kind"
 	unitByteSeconds           = "byte_seconds"
 	unitMillicoreSeconds      = "millicore_seconds"
 	unitUnitSeconds           = "unit_seconds"
@@ -52,7 +55,7 @@ var (
 			Name:      "resource_usage_total",
 			Help:      "Cumulative requested resource-time metered per cluster, tenant namespace, and root workload.",
 		},
-		[]string{"cluster", "meter", "namespace", "workload_kind", "workload_name", "resource", "unit"},
+		[]string{labelCluster, labelMeter, "namespace", "workload_kind", "workload_name", "resource", "unit"},
 	)
 
 	// OpenWindowsGauge tracks the current number of open ResourceUsage windows per cluster and meter.
@@ -62,7 +65,7 @@ var (
 			Name:      "open_windows",
 			Help:      "Current number of open (unsealed) ResourceUsage windows.",
 		},
-		[]string{"cluster", "meter"},
+		[]string{labelCluster, labelMeter},
 	)
 
 	// WindowsSealedTotal counts sealed ResourceUsage windows per cluster, meter, and resource kind.
@@ -72,7 +75,7 @@ var (
 			Name:      "windows_sealed_total",
 			Help:      "Total number of ResourceUsage windows sealed.",
 		},
-		[]string{"cluster", "meter", "resource_kind"},
+		[]string{labelCluster, labelMeter, labelResourceKind},
 	)
 
 	// RecordsExpiredTotal counts ResourceUsage/ResourceUsageSummary records deleted by TTL cleanup.
@@ -82,7 +85,7 @@ var (
 			Name:      "records_expired_total",
 			Help:      "Total number of closed metering records deleted after TTL expiration.",
 		},
-		[]string{"cluster", "resource_kind"},
+		[]string{labelCluster, labelResourceKind},
 	)
 
 	// TrackedResourcesGauge tracks the live metered resources observed per cluster, meter, and kind.
@@ -92,7 +95,7 @@ var (
 			Name:      "tracked_resources",
 			Help:      "Number of live metered resources tracked in the latest reconcile.",
 		},
-		[]string{"cluster", "meter", "resource_kind"},
+		[]string{labelCluster, labelMeter, labelResourceKind},
 	)
 
 	// DeletedBufferEvictionsTotal counts evictions from the bounded deleted-resource snapshot buffer.
@@ -102,7 +105,7 @@ var (
 			Name:      "deleted_buffer_evictions_total",
 			Help:      "Total deleted-resource snapshots evicted from memory buffers before processing.",
 		},
-		[]string{"resource_kind"},
+		[]string{labelResourceKind},
 	)
 
 	// MetricCardinalityOverflowTotal counts Prometheus metric cardinality cap overflows by type.
@@ -133,7 +136,7 @@ var (
 			Name:      "export_total",
 			Help:      "Total metering export operations by cluster, meter, sink, and result.",
 		},
-		[]string{"cluster", "meter", "sink", "result"},
+		[]string{labelCluster, labelMeter, "sink", "result"},
 	)
 
 	// ExportDurationSeconds observes external sink export latency in seconds.
@@ -154,7 +157,7 @@ var (
 			Name:      "rollup_summaries_total",
 			Help:      "Total ResourceUsageSummary rollup windows produced or sealed.",
 		},
-		[]string{"cluster", "meter"},
+		[]string{labelCluster, labelMeter},
 	)
 
 	metricGuardMu     sync.Mutex

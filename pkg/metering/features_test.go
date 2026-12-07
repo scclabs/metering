@@ -59,6 +59,13 @@ const (
 	testTierTraining  = "training"
 	testWorkerZero    = "worker-0"
 	testQty16Gi       = "16Gi"
+	testDimOrg        = "org"
+	testDimNSNote     = "ns-note"
+	testDimWLLabel    = "wl-lbl"
+	testDimWLNote     = "wl-note"
+	testDimInstance   = "instance"
+	testDimResLabel   = "res-lbl"
+	testDimResNote    = "res-note"
 )
 
 type recordingForbiddenReader struct {
@@ -313,7 +320,8 @@ func TestPodLifecycleWithRunningPolicy(t *testing.T) {
 			},
 		},
 	}
-	if s, _, ok := PodLifecycleWithPolicy(readyFallback, nil, meteringv1alpha1.PodStartPolicyRunning); !ok || !s.Equal(tReady) {
+	s, _, ok := PodLifecycleWithPolicy(readyFallback, nil, meteringv1alpha1.PodStartPolicyRunning)
+	if !ok || !s.Equal(tReady) {
 		t.Fatalf("expected PodReady fallback %v, got %v (ok=%v)", tReady, s, ok)
 	}
 
@@ -550,7 +558,7 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 			Name:      "trainer-deploy",
 			Namespace: testNamespace,
 			UID:       types.UID("uid-deploy-meta"),
-			Labels:    map[string]string{testContainerApp: "trainer", testLabelTier: testTierTraining},
+			Labels:    map[string]string{testContainerApp: testContainerTrainer, testLabelTier: testTierTraining},
 			Annotations: map[string]string{
 				lastAppliedAnnotation:    testBigPayload,
 				"cni.cilium.io/identity": "123",
@@ -581,7 +589,7 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 
 	self := meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-meta"}
 	owners := []metav1.OwnerReference{{
-		APIVersion: testAppsV1, Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
+		APIVersion: testAppsV1, Kind: testKindReplicaSet, Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 	}}
 
 	res := resolver.ResolveWithMetadata(ctx, recReader, testNamespace, self, owners)
@@ -624,16 +632,16 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 
 func TestExtractDimensionsAllLayersAndConvenienceHelpers(t *testing.T) {
 	spec := meteringv1alpha1.DimensionExtractorSpec{
-		NamespaceLabels:      []string{"org", testSharedKey},
-		NamespaceAnnotations: []string{"ns-note", testSharedKey},
-		WorkloadLabels:       []string{"wl-lbl", testSharedKey},
-		WorkloadAnnotations:  []string{"wl-note", testSharedKey},
-		NodeLabels:           []string{"instance", testSharedKey},
-		ResourceLabels:       []string{"res-lbl", testSharedKey},
-		ResourceAnnotations:  []string{"res-note", testSharedKey},
+		NamespaceLabels:      []string{testDimOrg, testSharedKey},
+		NamespaceAnnotations: []string{testDimNSNote, testSharedKey},
+		WorkloadLabels:       []string{testDimWLLabel, testSharedKey},
+		WorkloadAnnotations:  []string{testDimWLNote, testSharedKey},
+		NodeLabels:           []string{testDimInstance, testSharedKey},
+		ResourceLabels:       []string{testDimResLabel, testSharedKey},
+		ResourceAnnotations:  []string{testDimResNote, testSharedKey},
 		BuiltinFields:        []string{DimensionPriorityClassName, DimensionQOSClass, DimensionNodeName},
 		KeyAliases: map[string]string{
-			"org":      "organization",
+			testDimOrg: "organization",
 			"qosClass": "qos",
 		},
 	}
@@ -654,25 +662,25 @@ func TestExtractDimensionsAllLayersAndConvenienceHelpers(t *testing.T) {
 	}
 
 	dims := ExtractDimensions(spec, DimensionSources{
-		NamespaceLabels:      map[string]string{"org": "acme", testSharedKey: "from-ns-lbl"},
-		NamespaceAnnotations: map[string]string{"ns-note": "n1", testSharedKey: "from-ns-ann"},
-		WorkloadLabels:       map[string]string{"wl-lbl": "w1", testSharedKey: "from-wl-lbl"},
-		WorkloadAnnotations:  map[string]string{"wl-note": "wa1", testSharedKey: "from-wl-ann"},
-		NodeLabels:           map[string]string{"instance": "a100", testSharedKey: "from-node"},
-		ResourceLabels:       map[string]string{"res-lbl": "r1", testSharedKey: "from-res-lbl"},
-		ResourceAnnotations:  map[string]string{"res-note": "ra1", testSharedKey: "from-res-ann"},
+		NamespaceLabels:      map[string]string{testDimOrg: "acme", testSharedKey: "from-ns-lbl"},
+		NamespaceAnnotations: map[string]string{testDimNSNote: "n1", testSharedKey: "from-ns-ann"},
+		WorkloadLabels:       map[string]string{testDimWLLabel: "w1", testSharedKey: "from-wl-lbl"},
+		WorkloadAnnotations:  map[string]string{testDimWLNote: "wa1", testSharedKey: "from-wl-ann"},
+		NodeLabels:           map[string]string{testDimInstance: "a100", testSharedKey: "from-node"},
+		ResourceLabels:       map[string]string{testDimResLabel: "r1", testSharedKey: "from-res-lbl"},
+		ResourceAnnotations:  map[string]string{testDimResNote: "ra1", testSharedKey: "from-res-ann"},
 		BuiltinFields:        builtins,
 		Extra:                map[string]string{"customExtra": "ex"},
 	})
 
 	want := map[string]string{
 		"organization":             "acme",
-		"ns-note":                  "n1",
-		"wl-lbl":                   "w1",
-		"wl-note":                  "wa1",
-		"instance":                 "a100",
-		"res-lbl":                  "r1",
-		"res-note":                 "ra1",
+		testDimNSNote:              "n1",
+		testDimWLLabel:             "w1",
+		testDimWLNote:              "wa1",
+		testDimInstance:            "a100",
+		testDimResLabel:            "r1",
+		testDimResNote:             "ra1",
 		testSharedKey:              "from-res-ann",
 		DimensionPriorityClassName: "high-priority",
 		"qos":                      string(corev1.PodQOSGuaranteed),
