@@ -1,0 +1,32 @@
+{{- $mgr := .Values.manager | default dict }}
+{{- $pdb := .Values.podDisruptionBudget | default dict }}
+{{- if and $pdb.enabled (or (not (hasKey $mgr "enabled")) $mgr.enabled) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+  name: {{ include "metering.resourceName" (dict "suffix" "controller-manager" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  {{- if not (kindIs "invalid" $pdb.maxUnavailable) }}
+  {{- $maxU := printf "%v" $pdb.maxUnavailable }}
+  maxUnavailable: {{ if contains "%" $maxU }}{{ $maxU | quote }}{{ else }}{{ $pdb.maxUnavailable }}{{ end }}
+  {{- else if not (kindIs "invalid" $pdb.minAvailable) }}
+  {{- $minA := printf "%v" $pdb.minAvailable }}
+  minAvailable: {{ if contains "%" $minA }}{{ $minA | quote }}{{ else }}{{ $pdb.minAvailable }}{{ end }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  {{- with $pdb.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "metering.name" . }}
+      control-plane: controller-manager
+{{- end }}

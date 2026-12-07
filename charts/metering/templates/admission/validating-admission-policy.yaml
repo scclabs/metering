@@ -1,0 +1,66 @@
+{{- $ap := .Values.admissionPolicy | default dict }}
+{{- if $ap.enabled }}
+{{- $saUser := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "metering.serviceAccountName" .) }}
+{{- $allowedUsers := list $saUser }}
+{{- range ($ap.exemptUsers | default list) }}
+{{- $allowedUsers = append $allowedUsers . }}
+{{- end }}
+{{- $exemptGroups := $ap.exemptGroups | default list }}
+{{- $policyName := include "metering.resourceName" (dict "suffix" "protect-usage-records" "context" $) }}
+{{- $celExpr := printf "(has(request.userInfo.username) && request.userInfo.username in %s)" ($allowedUsers | toJson) }}
+{{- if $exemptGroups }}
+{{- $celExpr = printf "%s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" $celExpr ($exemptGroups | toJson) }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ $policyName }}
+spec:
+  failurePolicy: {{ $ap.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - metering.scclabs.dev
+      apiVersions:
+      - v1alpha1
+      operations:
+      - CREATE
+      - UPDATE
+      - DELETE
+      resources:
+      - resourceusages
+      - resourceusages/status
+      - resourceusagesummaries
+      - resourceusagesummaries/status
+  validations:
+  - expression: |-
+      {{ $celExpr }}
+    message: "ResourceUsage and ResourceUsageSummary records are immutable metering ledgers and may only be modified by the metering controller ServiceAccount or exempt administrators."
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "metering.resourceName" (dict "suffix" "protect-usage-records-binding" "context" $) }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range ($ap.validationActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  {{- with $ap.namespaceSelector }}
+  matchResources:
+    namespaceSelector:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+{{- end }}

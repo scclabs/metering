@@ -1,0 +1,27 @@
+{{- $grafana := .Values.grafana | default dict }}
+{{- $dash := $grafana.dashboard | default dict }}
+{{- if $dash.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    grafana_dashboard: "1"
+    {{- with $dash.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "grafana_dashboard" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- with $dash.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  name: {{ include "metering.resourceName" (dict "suffix" "grafana-dashboard" "context" $) }}
+  namespace: {{ $dash.namespace | default .Release.Namespace }}
+data:
+  metering-overview.json: |-
+{{ .Files.Get "dashboards/metering-overview.json" | indent 4 }}
+{{- end }}

@@ -1,0 +1,62 @@
+apiVersion: metering.scclabs.dev/v1alpha1
+kind: ResourceMeter
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: cluster-modern
+spec:
+  selector:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - metering-system
+    resourceTypes:
+      - Pod
+      - PersistentVolumeClaim
+      - VolumeSnapshot
+      - Service
+      - Node
+      - ResourceQuota
+  windowDuration: 1h
+  collectionInterval: 1m
+  retentionPeriod: 168h
+  podPolicy:
+    startPolicy: Running
+    resourcePolicy: MaxRequestsLimits
+    includeOverhead: true
+    includeDRA: true
+  nodeMetering:
+    tenantNamespaceLabel: metering.scclabs.dev/tenant-namespace
+    nodeSelector:
+      matchLabels:
+        node-role.kubernetes.io/dedicated: "true"
+  dimensions:
+    namespaceLabels:
+      - team
+      - environment
+    namespaceAnnotations:
+      - metering.example.org/org-id
+    resourceLabels:
+      - app.kubernetes.io/part-of
+      - tier
+    resourceAnnotations:
+      - metering.example.org/owner
+    workloadLabels:
+      - app.kubernetes.io/name
+      - app.kubernetes.io/component
+    workloadAnnotations:
+      - deployment.kubernetes.io/revision
+    nodeLabels:
+      - node.kubernetes.io/instance-type
+      - nvidia.com/gpu.product
+    builtinFields:
+      - priorityClassName
+      - runtimeClassName
+      - qosClass
+      - nodeName
+    keyAliases:
+      node.kubernetes.io/instance-type: instance_type
+      nvidia.com/gpu.product: gpu_model
+      app.kubernetes.io/name: app

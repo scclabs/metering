@@ -1,0 +1,38 @@
+{{- $rbac := .Values.rbac | default dict }}
+{{- if ($rbac.helpers | default dict).enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+{{- if $rbac.namespaced }}
+kind: Role
+{{- else }}
+kind: ClusterRole
+{{- end }}
+metadata:
+{{- if $rbac.namespaced }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "metering.resourceName" (dict "suffix" "resourceusagesummary-editor-role" "context" $) }}
+rules:
+- apiGroups:
+  - metering.scclabs.dev
+  resources:
+  - resourceusagesummaries
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - metering.scclabs.dev
+  resources:
+  - resourceusagesummaries/status
+  verbs:
+  - get
+{{- end }}

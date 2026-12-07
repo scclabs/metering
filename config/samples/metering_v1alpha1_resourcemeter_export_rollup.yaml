@@ -1,0 +1,61 @@
+apiVersion: metering.scclabs.dev/v1alpha1
+kind: ResourceMeter
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: cluster-export-rollup
+spec:
+  selector:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - metering-system
+  windowDuration: 1h
+  collectionInterval: 1m
+  retentionPeriod: 168h
+  dimensions:
+    namespaceLabels:
+      - team
+      - department
+    nodeLabels:
+      - node.kubernetes.io/instance-type
+      - nvidia.com/gpu.product
+  export:
+    webhook:
+      url: https://metering-collector.example.org/v1/events
+      format: cloudevents
+      headers:
+        X-Source-Env: production
+      secretRef:
+        name: metering-webhook-secret
+        namespace: metering-system
+      timeout: 10s
+      insecureSkipVerify: false
+    s3:
+      endpoint: https://s3.us-east-1.amazonaws.com
+      region: us-east-1
+      bucket: cluster-metering-archive
+      prefix: metering/v1alpha1
+      usePathStyle: false
+      format: focus
+      secretRef:
+        name: metering-s3-credentials
+        namespace: metering-system
+      timeout: 30s
+    requireExportBeforeDelete: true
+    exportMaxHoldPeriod: 24h
+    includeSummaries: true
+  rollup:
+    enabled: true
+    windowDuration: 24h
+    groupBy:
+      - Namespace
+      - Workload
+    dimensionKeys:
+      - team
+      - node.kubernetes.io/instance-type
+      - nvidia.com/gpu.product
+    retentionPeriod: 720h
+    compactSourceAfterRollup: false
