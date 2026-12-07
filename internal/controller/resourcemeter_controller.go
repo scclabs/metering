@@ -106,6 +106,25 @@ func (b *deletedBuffer[T]) pop(namespace, name string) []deletedEntry[T] {
 	return list
 }
 
+func (b *deletedBuffer[T]) requeue(namespace, name string, items []deletedEntry[T]) {
+	if len(items) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = make(map[string][]deletedEntry[T])
+	}
+	key := namespace + "/" + name
+	merged := make([]deletedEntry[T], 0, len(items)+len(b.entries[key]))
+	merged = append(merged, items...)
+	merged = append(merged, b.entries[key]...)
+	if len(merged) > maxDeletedPerKey {
+		merged = merged[len(merged)-maxDeletedPerKey:]
+	}
+	b.entries[key] = merged
+}
+
 func (b *deletedBuffer[T]) gc(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -569,8 +588,13 @@ func (r *ResourceMeterReconciler) gcStaleDeletedSnapshots(now time.Time) {
 	r.deletedPVCs.gc(now)
 }
 
-func (r *ResourceMeterReconciler) reconcileSinglePodEvent(ctx context.Context, namespace, name string) error {
+func (r *ResourceMeterReconciler) reconcileSinglePodEvent(ctx context.Context, namespace, name string) (retErr error) {
 	deleted := r.deletedPods.pop(namespace, name)
+	defer func() {
+		if retErr != nil && len(deleted) > 0 {
+			r.deletedPods.requeue(namespace, name, deleted)
+		}
+	}()
 
 	var ns corev1.Namespace
 	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
@@ -635,8 +659,13 @@ func (r *ResourceMeterReconciler) reconcileSinglePodEvent(ctx context.Context, n
 	return nil
 }
 
-func (r *ResourceMeterReconciler) reconcileSinglePVCEvent(ctx context.Context, namespace, name string) error {
+func (r *ResourceMeterReconciler) reconcileSinglePVCEvent(ctx context.Context, namespace, name string) (retErr error) {
 	deleted := r.deletedPVCs.pop(namespace, name)
+	defer func() {
+		if retErr != nil && len(deleted) > 0 {
+			r.deletedPVCs.requeue(namespace, name, deleted)
+		}
+	}()
 
 	var ns corev1.Namespace
 	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
