@@ -19,6 +19,7 @@ package metering
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +34,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
+)
+
+const (
+	testSecMeter     = "sec-meter"
+	testSecNS        = "sec-ns"
+	testOversizedKey = "oversized"
+	testBigPayload   = "{big}"
 )
 
 func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
@@ -132,17 +140,18 @@ func TestSecurityWindowDurationAndSliceDoSProtection(t *testing.T) {
 	// 10-year backfill with 1s step and no floor must clamp step to 1m and cap slice count.
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	ancient := now.Add(-10 * 365 * 24 * time.Hour)
-	slices := SliceWindows(ancient, nil, time.Time{}, now, time.Second)
-	if len(slices) > maxWindowSlices || len(slices) == 0 {
-		t.Fatalf("SliceWindows len = %d, want 1..%d", len(slices), maxWindowSlices)
+	wins := SliceWindows(ancient, nil, time.Time{}, now, time.Second)
+	if len(wins) > maxWindowSlices || len(wins) == 0 {
+		t.Fatalf("SliceWindows len = %d, want 1..%d", len(wins), maxWindowSlices)
 	}
-	if slices[0].BucketEnd.Sub(slices[0].BucketStart) != time.Minute {
-		t.Fatalf("expected sub-minute step clamped to 1m, got %v", slices[0].BucketEnd.Sub(slices[0].BucketStart))
+	if wins[0].BucketEnd.Sub(wins[0].BucketStart) != time.Minute {
+		t.Fatalf("expected sub-minute step clamped to 1m, got %v", wins[0].BucketEnd.Sub(wins[0].BucketStart))
 	}
 }
 
 func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
 	TenantResourceUsageTotal.Reset()
+	MetricCardinalityOverflowTotal.Reset()
 	metricGuardMu.Lock()
 	clear(trackedWorkloads)
 	clear(trackedExtNames)
@@ -156,13 +165,14 @@ func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
 		maxMetricWorkload = origMax
 		metricGuardMu.Unlock()
 		TenantResourceUsageTotal.Reset()
+		MetricCardinalityOverflowTotal.Reset()
 	}()
 
 	delta := meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 1000}
 	for i := range 200 {
 		// Distinct forged workload_kind + workload_name pairs must both fold into _overflow once capped.
 		RecordUsageDelta(
-			"sec-meter", "sec-ns",
+			testSecMeter, testSecNS,
 			fmt.Sprintf("ForgedKind-%d", i),
 			fmt.Sprintf("ephemeral-pod-%d", i),
 			delta,
@@ -179,10 +189,30 @@ func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
 		t.Fatalf("Prometheus series count = %d, expected <= 51 (50 tracked + 1 _overflow)", totalSeries)
 	}
 	overflowVal := testutil.ToFloat64(TenantResourceUsageTotal.WithLabelValues(
-		"sec-meter", "sec-ns", overflowWorkloadLabel, overflowWorkloadLabel, "cpu", "millicore_seconds",
+		"", testSecMeter, testSecNS, overflowWorkloadLabel, overflowWorkloadLabel, "cpu", unitMillicoreSeconds,
 	))
 	if overflowVal != float64(150*1000) {
 		t.Fatalf("overflow counter = %v, want %v", overflowVal, float64(150*1000))
+	}
+	if wfOverflow := testutil.ToFloat64(
+		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeWorkload),
+	); wfOverflow != 150 {
+		t.Fatalf("MetricCardinalityOverflowTotal[workload] = %v, want 150", wfOverflow)
+	}
+
+	// Extended resource names beyond maxExtendedResourceKeys must fold into extended_overflow
+	// and increment MetricCardinalityOverflowTotal[extended_resource].
+	extMap := make(map[string]int64, 40)
+	for i := range 40 {
+		extMap[fmt.Sprintf("example.io/gpu-%02d", i)] = 10
+	}
+	RecordUsageDelta(testSecMeter, testSecNS, "ForgedKind-0", "ephemeral-pod-0",
+		meteringv1alpha1.UsageQuantities{ExtendedSeconds: extMap})
+	if extOverflow := testutil.ToFloat64(
+		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended),
+	); extOverflow != float64(40-maxExtendedResourceKeys) {
+		t.Fatalf("MetricCardinalityOverflowTotal[extended_resource] = %v, want %d",
+			extOverflow, 40-maxExtendedResourceKeys)
 	}
 }
 
@@ -201,13 +231,27 @@ func TestSecurityDimensionKeyCountBounded(t *testing.T) {
 }
 
 func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
+	oversized := strings.Repeat("x", maxAnnotationBytes+10)
+	assertPodCacheTransform(t, oversized)
+	assertNodeCacheTransform(t, oversized)
+	assertNamespaceCacheTransform(t, oversized)
+}
+
+func assertPodCacheTransform(t *testing.T, oversized string) {
+	t.Helper()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "app-0",
 			Namespace:       "tenant-a",
 			UID:             "pod-uid",
 			ResourceVersion: "101",
-			Annotations:     map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{big}", "other": "val"},
+			Annotations: map[string]string{
+				lastAppliedAnnotation:               testBigPayload,
+				"cni.projectcalico.org/podIP":       "10.0.0.5",
+				"k8s.v1.cni.cncf.io/network-status": "huge",
+				testOversizedKey:                    oversized,
+				"other":                             "note-val",
+			},
 			ManagedFields: []metav1.ManagedFieldsEntry{{
 				Manager: "kube-controller-manager",
 			}},
@@ -222,6 +266,7 @@ func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
 				Env:   []corev1.EnvVar{{Name: "API_SECRET", Value: "supersecret"}},
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+					Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 				},
 			}},
 		},
@@ -229,7 +274,8 @@ func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
 			Phase:  corev1.PodRunning,
 			PodIPs: []corev1.PodIP{{IP: "10.0.0.5"}},
 			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()},
 				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()},
 			},
 			ContainerStatuses: []corev1.ContainerStatus{{
@@ -250,30 +296,51 @@ func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
 	if tp.ResourceVersion != "101" {
 		t.Fatalf("expected Pod ResourceVersion preserved, got %q", tp.ResourceVersion)
 	}
-	if len(tp.ManagedFields) != 0 || tp.Annotations != nil || len(tp.Finalizers) != 0 {
-		t.Fatalf("expected pod metadata stripped, got managedFields=%v ann=%v fin=%v",
-			tp.ManagedFields, tp.Annotations, tp.Finalizers)
+	if len(tp.ManagedFields) != 0 || len(tp.Finalizers) != 0 {
+		t.Fatalf("expected pod metadata stripped, got managedFields=%v fin=%v",
+			tp.ManagedFields, tp.Finalizers)
+	}
+	if len(tp.Annotations) != 1 || tp.Annotations["other"] != "note-val" {
+		t.Fatalf("expected only compact non-sensitive annotation retained, got %v", tp.Annotations)
 	}
 	if len(tp.Spec.Volumes) != 0 || len(tp.Spec.Containers[0].Env) != 0 || tp.Spec.Containers[0].Image != "" {
 		t.Fatalf("expected sensitive/heavy pod spec fields stripped")
 	}
-	if len(tp.Status.PodIPs) != 0 || len(tp.Status.Conditions) != 1 ||
-		tp.Status.Conditions[0].Type != corev1.PodScheduled {
-		t.Fatalf("expected only PodScheduled condition retained, got %+v", tp.Status.Conditions)
+	if len(tp.Status.PodIPs) != 0 || len(tp.Status.Conditions) != 2 ||
+		tp.Status.Conditions[0].Type != corev1.PodReady ||
+		tp.Status.Conditions[1].Type != corev1.PodScheduled {
+		t.Fatalf("expected PodReady + PodScheduled retained and Initialized stripped, got %+v", tp.Status.Conditions)
 	}
 	if got := EffectivePodRequests(tp)[corev1.ResourceCPU]; got.MilliValue() != 4000 {
 		t.Fatalf("EffectivePodRequests after cache transform = %dm, want 4000m", got.MilliValue())
 	}
+}
 
+func assertNodeCacheTransform(t *testing.T, oversized string) {
+	t.Helper()
+	nowMeta := metav1.Now()
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "node-1",
-			ResourceVersion: "202",
-			Labels:          map[string]string{"node.kubernetes.io/instance-type": "g5.xlarge"},
-			ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+			Name:              "node-1",
+			ResourceVersion:   "202",
+			CreationTimestamp: nowMeta,
+			Labels:            map[string]string{"node.kubernetes.io/instance-type": "g5.xlarge"},
+			Annotations: map[string]string{
+				"kubectl.kubernetes.io/ttl": "0",
+				testOversizedKey:            oversized,
+				"node-pool":                 "gpu-pool",
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
 		},
+		Spec: corev1.NodeSpec{PodCIDR: "10.244.0.0/24"},
 		Status: corev1.NodeStatus{
-			Images: []corev1.ContainerImage{{Names: []string{"huge-image:latest"}, SizeBytes: 1024}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")},
+			Addresses:   []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}},
+			Images:      []corev1.ContainerImage{{Names: []string{"huge-image:latest"}, SizeBytes: 1024}},
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse},
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 	tNodeObj, err := CompactNodeForCache(node)
@@ -281,21 +348,32 @@ func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
 		t.Fatalf("CompactNodeForCache error: %v", err)
 	}
 	tNode := tNodeObj.(*corev1.Node)
-	if tNode.ResourceVersion != "202" {
-		t.Fatalf("expected Node ResourceVersion preserved, got %q", tNode.ResourceVersion)
+	if tNode.ResourceVersion != "202" || tNode.CreationTimestamp.IsZero() {
+		t.Fatalf("expected Node ResourceVersion and CreationTimestamp preserved, got %+v", tNode.ObjectMeta)
 	}
-	if len(tNode.Status.Images) != 0 || len(tNode.ManagedFields) != 0 ||
-		tNode.Labels["node.kubernetes.io/instance-type"] != "g5.xlarge" {
+	if len(tNode.Status.Images) != 0 || len(tNode.Status.Addresses) != 0 ||
+		tNode.Spec.PodCIDR != "" || len(tNode.ManagedFields) != 0 ||
+		tNode.Labels["node.kubernetes.io/instance-type"] != "g5.xlarge" ||
+		tNode.Status.Allocatable[corev1.ResourceCPU].Value() != 16 ||
+		len(tNode.Status.Conditions) != 1 || tNode.Status.Conditions[0].Type != corev1.NodeReady ||
+		len(tNode.Annotations) != 1 || tNode.Annotations["node-pool"] != "gpu-pool" {
 		t.Fatalf("CompactNodeForCache did not strip/preserve expected fields: %+v", tNode)
 	}
+}
 
+func assertNamespaceCacheTransform(t *testing.T, oversized string) {
+	t.Helper()
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "tenant-a",
 			ResourceVersion: "303",
 			Labels:          map[string]string{"team": "ai"},
-			Annotations:     map[string]string{"extra": "drop"},
-			ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+			Annotations: map[string]string{
+				lastAppliedAnnotation: testBigPayload,
+				testOversizedKey:      oversized,
+				"extra":               "retain",
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
 		},
 		Spec: corev1.NamespaceSpec{Finalizers: []corev1.FinalizerName{"kubernetes"}},
 		Status: corev1.NamespaceStatus{
@@ -311,8 +389,9 @@ func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
 	if tNS.ResourceVersion != "303" || tNS.Labels["team"] != "ai" || tNS.Status.Phase != corev1.NamespaceActive {
 		t.Fatalf("CompactNamespaceForCache did not preserve required fields: %+v", tNS)
 	}
-	if len(tNS.ManagedFields) != 0 || tNS.Annotations != nil || len(tNS.Spec.Finalizers) != 0 ||
-		len(tNS.Status.Conditions) != 0 {
-		t.Fatalf("CompactNamespaceForCache did not strip unused fields: %+v", tNS)
+	if len(tNS.ManagedFields) != 0 || len(tNS.Spec.Finalizers) != 0 ||
+		len(tNS.Status.Conditions) != 0 ||
+		len(tNS.Annotations) != 1 || tNS.Annotations["extra"] != "retain" {
+		t.Fatalf("CompactNamespaceForCache did not strip/retain expected fields: %+v", tNS)
 	}
 }

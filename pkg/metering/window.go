@@ -107,9 +107,9 @@ func SliceWindows(
 	}
 
 	est := min(int(effectiveEnd.Sub(startUTC)/step)+2, maxWindowSlices)
-	slices := make([]WindowSlice, 0, est)
+	windows := make([]WindowSlice, 0, est)
 	cur := startUTC
-	for cur.Before(effectiveEnd) && len(slices) < maxWindowSlices {
+	for cur.Before(effectiveEnd) && len(windows) < maxWindowSlices {
 		bStart := cur.Truncate(step)
 		bEnd := bStart.Add(step)
 
@@ -122,7 +122,7 @@ func SliceWindows(
 		if aEnd.Before(cur) {
 			break
 		}
-		slices = append(slices, WindowSlice{
+		windows = append(windows, WindowSlice{
 			BucketStart: bStart,
 			BucketEnd:   bEnd,
 			ActiveStart: cur,
@@ -131,7 +131,7 @@ func SliceWindows(
 		})
 		cur = bEnd
 	}
-	return slices
+	return windows
 }
 
 // WindowStamp formats a UTC bucket boundary as YYYYMMDDHHMM for labels and object names.
@@ -141,7 +141,7 @@ func WindowStamp(bucketStart time.Time) string {
 }
 
 // WindowRecordName returns a deterministic <=63 char DNS-1123 name for one resource window slice.
-// Incorporating a short UID prefix prevents collisions when identically named Pods/PVCs
+// Incorporating a short UID prefix prevents collisions when identically named resources
 // are deleted and recreated within the same UTC window.
 func WindowRecordName(
 	meterName string,
@@ -150,12 +150,7 @@ func WindowRecordName(
 	bucketStart time.Time,
 ) string {
 	stamp := WindowStamp(bucketStart)
-	kindShort := "pod"
-	if kind == meteringv1alpha1.MeteredKindPVC {
-		kindShort = "pvc"
-	} else if kind != meteringv1alpha1.MeteredKindPod {
-		kindShort = string(kind)
-	}
+	kindShort := shortKindPrefix(kind)
 
 	var b strings.Builder
 	b.Grow(len(meterName) + len(kindShort) + len(resourceName) + 24)
@@ -173,16 +168,57 @@ func WindowRecordName(
 		return b.String()
 	}
 
-	prefix := b.String()
+	return buildHashedName(b.String(), "ru", stamp, meterName, string(kind), resourceName, uid)
+}
+
+// SummaryRecordName returns a deterministic <=63 char DNS-1123 name for one ResourceUsageSummary bucket.
+func SummaryRecordName(meterName string, bucketStart time.Time, groupKeyHash string) string {
+	stamp := WindowStamp(bucketStart)
+
+	var b strings.Builder
+	b.Grow(len(meterName) + len(groupKeyHash) + 20)
+	appendSanitizedDNS(&b, meterName)
+	appendSanitizedPart(&b, "sum")
+	if groupKeyHash != "" {
+		appendSanitizedPart(&b, groupKeyHash)
+	}
+
+	prefixLen := b.Len()
+	if prefixLen > 0 && prefixLen+1+len(stamp) <= maxK8sNameLength &&
+		isCleanDNSSegment(meterName) && (groupKeyHash == "" || isCleanDNSSegment(groupKeyHash)) {
+		b.WriteByte('-')
+		b.WriteString(stamp)
+		return b.String()
+	}
+
+	return buildHashedName(b.String(), "sum", stamp, meterName, "summary", groupKeyHash)
+}
+
+func shortKindPrefix(kind meteringv1alpha1.MeteredResourceKind) string {
+	switch kind {
+	case meteringv1alpha1.MeteredKindPod:
+		return "pod"
+	case meteringv1alpha1.MeteredKindPVC:
+		return "pvc"
+	case meteringv1alpha1.MeteredKindVolumeSnapshot:
+		return "vs"
+	case meteringv1alpha1.MeteredKindService:
+		return "svc"
+	case meteringv1alpha1.MeteredKindNode:
+		return "node"
+	case meteringv1alpha1.MeteredKindResourceQuota:
+		return "quota"
+	default:
+		return string(kind)
+	}
+}
+
+func buildHashedName(prefix, fallback, stamp string, hashParts ...string) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(meterName))
-	_, _ = h.Write([]byte{'/'})
-	_, _ = h.Write([]byte(kind))
-	_, _ = h.Write([]byte{'/'})
-	_, _ = h.Write([]byte(resourceName))
-	_, _ = h.Write([]byte{'/'})
-	_, _ = h.Write([]byte(uid))
-	_, _ = h.Write([]byte{'/'})
+	for _, part := range hashParts {
+		_, _ = h.Write([]byte(part))
+		_, _ = h.Write([]byte{'/'})
+	}
 	_, _ = h.Write([]byte(stamp))
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
@@ -195,9 +231,22 @@ func WindowRecordName(
 		prefix = strings.Trim(prefix[:maxPrefix], "-")
 	}
 	if prefix == "" {
-		return "ru" + suffix
+		return fallback + suffix
 	}
 	return prefix + suffix
+}
+
+func isCleanDNSSegment(s string) bool {
+	if s == "" || s[0] == '-' || s[len(s)-1] == '-' || strings.Contains(s, "--") {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func appendSanitizedPart(b *strings.Builder, s string) {
@@ -296,7 +345,7 @@ func isCleanLabelValue(val string) bool {
 	if !isASCIIAlnumByte(val[0]) || !isASCIIAlnumByte(val[len(val)-1]) {
 		return false
 	}
-	for i := 0; i < len(val); i++ {
+	for i := range len(val) {
 		c := val[i]
 		if !isASCIIAlnumByte(c) && c != '-' && c != '_' && c != '.' {
 			return false
@@ -394,9 +443,12 @@ func MultiplyRequestsBySeconds(
 		case corev1.ResourceEphemeralStorage:
 			u.EphemeralStorageByteSeconds += q.Value() * secs
 		case corev1.ResourceStorage:
-			if kind == meteringv1alpha1.MeteredKindPVC {
+			switch kind {
+			case meteringv1alpha1.MeteredKindPVC, meteringv1alpha1.MeteredKindResourceQuota:
 				u.StorageByteSeconds += q.Value() * secs
-			} else {
+			case meteringv1alpha1.MeteredKindVolumeSnapshot:
+				u.SnapshotStorageByteSeconds += q.Value() * secs
+			default:
 				u.EphemeralStorageByteSeconds += q.Value() * secs
 			}
 		default:
@@ -417,6 +469,7 @@ func AddUsage(dst *meteringv1alpha1.UsageQuantities, src meteringv1alpha1.UsageQ
 	dst.MemoryByteSeconds += src.MemoryByteSeconds
 	dst.EphemeralStorageByteSeconds += src.EphemeralStorageByteSeconds
 	dst.StorageByteSeconds += src.StorageByteSeconds
+	dst.SnapshotStorageByteSeconds += src.SnapshotStorageByteSeconds
 	for k, v := range src.ExtendedSeconds {
 		if v <= 0 {
 			continue

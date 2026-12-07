@@ -17,7 +17,9 @@ limitations under the License.
 package metering
 
 import (
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -26,24 +28,133 @@ import (
 )
 
 const (
-	// defaultMaxMetricWorkloads bounds distinct (meter, namespace, workload_kind, workload_name)
+	// defaultMaxMetricWorkloads bounds distinct (cluster, meter, namespace, workload_kind, workload_name)
 	// tuples exported to Prometheus to prevent unbounded label cardinality OOM DoS.
 	defaultMaxMetricWorkloads = 10000
 	maxExtendedResourceKeys   = 32
 	overflowWorkloadLabel     = "_overflow"
+	overflowExtendedLabel     = "extended_overflow"
+	overflowTypeWorkload      = "workload"
+	overflowTypeExtended      = "extended_resource"
+	metricNamespace           = "metering"
+	unitByteSeconds           = "byte_seconds"
+	unitMillicoreSeconds      = "millicore_seconds"
+	unitUnitSeconds           = "unit_seconds"
 )
 
 var (
 	// TenantResourceUsageTotal exports tenant-level metered resource-time deltas
-	// aggregated by (meter, namespace, workload_kind, workload_name, resource, unit).
+	// aggregated by (cluster, meter, namespace, workload_kind, workload_name, resource, unit).
 	TenantResourceUsageTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
-			Namespace: "metering",
+			Namespace: metricNamespace,
 			Subsystem: "tenant",
 			Name:      "resource_usage_total",
-			Help:      "Cumulative requested resource-time metered per tenant namespace and root workload.",
+			Help:      "Cumulative requested resource-time metered per cluster, tenant namespace, and root workload.",
 		},
-		[]string{"meter", "namespace", "workload_kind", "workload_name", "resource", "unit"},
+		[]string{"cluster", "meter", "namespace", "workload_kind", "workload_name", "resource", "unit"},
+	)
+
+	// OpenWindowsGauge tracks the current number of open ResourceUsage windows per cluster and meter.
+	OpenWindowsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "open_windows",
+			Help:      "Current number of open (unsealed) ResourceUsage windows.",
+		},
+		[]string{"cluster", "meter"},
+	)
+
+	// WindowsSealedTotal counts sealed ResourceUsage windows per cluster, meter, and resource kind.
+	WindowsSealedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "windows_sealed_total",
+			Help:      "Total number of ResourceUsage windows sealed.",
+		},
+		[]string{"cluster", "meter", "resource_kind"},
+	)
+
+	// RecordsExpiredTotal counts ResourceUsage/ResourceUsageSummary records deleted by TTL cleanup.
+	RecordsExpiredTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "records_expired_total",
+			Help:      "Total number of closed metering records deleted after TTL expiration.",
+		},
+		[]string{"cluster", "resource_kind"},
+	)
+
+	// TrackedResourcesGauge tracks the live metered resources observed per cluster, meter, and kind.
+	TrackedResourcesGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "tracked_resources",
+			Help:      "Number of live metered resources tracked in the latest reconcile.",
+		},
+		[]string{"cluster", "meter", "resource_kind"},
+	)
+
+	// DeletedBufferEvictionsTotal counts evictions from the bounded deleted-resource snapshot buffer.
+	DeletedBufferEvictionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "deleted_buffer_evictions_total",
+			Help:      "Total deleted-resource snapshots evicted from memory buffers before processing.",
+		},
+		[]string{"resource_kind"},
+	)
+
+	// MetricCardinalityOverflowTotal counts Prometheus metric cardinality cap overflows by type.
+	MetricCardinalityOverflowTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "metric_cardinality_overflow_total",
+			Help:      "Total Prometheus label cardinality cap overflows by label dimension type.",
+		},
+		[]string{"type"},
+	)
+
+	// ReconcileDurationSeconds observes controller reconcile latency by controller and outcome.
+	ReconcileDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: metricNamespace,
+			Name:      "reconcile_duration_seconds",
+			Help:      "Duration of metering controller reconciliations in seconds.",
+			Buckets:   prometheus.DefBuckets,
+		},
+		[]string{"controller", "result"},
+	)
+
+	// ExportTotal counts sealed record export attempts per cluster, meter, sink, and outcome.
+	ExportTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "export_total",
+			Help:      "Total metering export operations by cluster, meter, sink, and result.",
+		},
+		[]string{"cluster", "meter", "sink", "result"},
+	)
+
+	// ExportDurationSeconds observes external sink export latency in seconds.
+	ExportDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: metricNamespace,
+			Name:      "export_duration_seconds",
+			Help:      "Duration of metering sink export requests in seconds.",
+			Buckets:   prometheus.DefBuckets,
+		},
+		[]string{"sink"},
+	)
+
+	// RollupSummariesTotal counts ResourceUsageSummary windows produced or updated per cluster and meter.
+	RollupSummariesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "rollup_summaries_total",
+			Help:      "Total ResourceUsageSummary rollup windows produced or sealed.",
+		},
+		[]string{"cluster", "meter"},
 	)
 
 	metricGuardMu     sync.Mutex
@@ -53,73 +164,192 @@ var (
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(TenantResourceUsageTotal)
+	ctrlmetrics.Registry.MustRegister(
+		TenantResourceUsageTotal,
+		OpenWindowsGauge,
+		WindowsSealedTotal,
+		RecordsExpiredTotal,
+		TrackedResourcesGauge,
+		DeletedBufferEvictionsTotal,
+		MetricCardinalityOverflowTotal,
+		ReconcileDurationSeconds,
+		ExportTotal,
+		ExportDurationSeconds,
+		RollupSummariesTotal,
+	)
+}
+
+func sanitizeClusterLabel(cluster string) string {
+	c := strings.TrimSpace(cluster)
+	if c == "" {
+		return ""
+	}
+	return SanitizeLabelValue(c)
 }
 
 // boundMetricLabels enforces cardinality bounds on Prometheus labels to protect controller memory.
-func boundMetricLabels(meterName, namespace, workloadKind, workloadName string) (string, string, string, string) {
+func boundMetricLabels(
+	cluster, meterName, namespace, workloadKind, workloadName string,
+) (string, string, string, string, string) {
+	c := sanitizeClusterLabel(cluster)
 	m := SanitizeLabelValue(meterName)
 	ns := SanitizeLabelValue(namespace)
 	wk := SanitizeLabelValue(workloadKind)
 	wn := SanitizeLabelValue(workloadName)
 
-	key := m + "|" + ns + "|" + wk + "|" + wn
+	key := c + "|" + m + "|" + ns + "|" + wk + "|" + wn
 	metricGuardMu.Lock()
-	defer metricGuardMu.Unlock()
 	if _, ok := trackedWorkloads[key]; ok {
-		return m, ns, wk, wn
+		metricGuardMu.Unlock()
+		return c, m, ns, wk, wn
 	}
 	if len(trackedWorkloads) < maxMetricWorkload {
 		trackedWorkloads[key] = struct{}{}
-		return m, ns, wk, wn
+		metricGuardMu.Unlock()
+		return c, m, ns, wk, wn
 	}
-	return m, ns, overflowWorkloadLabel, overflowWorkloadLabel
+	metricGuardMu.Unlock()
+
+	MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeWorkload).Inc()
+	return c, m, ns, overflowWorkloadLabel, overflowWorkloadLabel
 }
 
 func boundExtendedResourceLabel(extName string) string {
 	metricGuardMu.Lock()
-	defer metricGuardMu.Unlock()
 	if _, ok := trackedExtNames[extName]; ok {
+		metricGuardMu.Unlock()
 		return extName
 	}
 	if len(trackedExtNames) < maxExtendedResourceKeys {
 		trackedExtNames[extName] = struct{}{}
+		metricGuardMu.Unlock()
 		return extName
 	}
-	return "extended_overflow"
+	metricGuardMu.Unlock()
+
+	MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
+	return overflowExtendedLabel
 }
 
-// RecordUsageDelta increments Prometheus counters for a newly integrated UsageQuantities delta.
+// RecordUsageDelta increments Prometheus counters for a newly integrated UsageQuantities delta
+// using an empty cluster label.
 func RecordUsageDelta(
 	meterName, namespace, workloadKind, workloadName string,
 	delta meteringv1alpha1.UsageQuantities,
 ) {
-	m, ns, wk, wn := boundMetricLabels(meterName, namespace, workloadKind, workloadName)
+	RecordUsageDeltaWithCluster("", meterName, namespace, workloadKind, workloadName, delta)
+}
+
+// RecordUsageDeltaWithCluster increments Prometheus counters for a newly integrated UsageQuantities delta.
+func RecordUsageDeltaWithCluster(
+	cluster, meterName, namespace, workloadKind, workloadName string,
+	delta meteringv1alpha1.UsageQuantities,
+) {
+	if !hasPositiveUsage(delta) {
+		return
+	}
+	c, m, ns, wk, wn := boundMetricLabels(cluster, meterName, namespace, workloadKind, workloadName)
 	if delta.CPUMilliCoreSeconds > 0 {
 		TenantResourceUsageTotal.WithLabelValues(
-			m, ns, wk, wn, "cpu", "millicore_seconds",
+			c, m, ns, wk, wn, "cpu", unitMillicoreSeconds,
 		).Add(float64(delta.CPUMilliCoreSeconds))
 	}
 	if delta.MemoryByteSeconds > 0 {
 		TenantResourceUsageTotal.WithLabelValues(
-			m, ns, wk, wn, "memory", "byte_seconds",
+			c, m, ns, wk, wn, "memory", unitByteSeconds,
 		).Add(float64(delta.MemoryByteSeconds))
 	}
 	if delta.EphemeralStorageByteSeconds > 0 {
 		TenantResourceUsageTotal.WithLabelValues(
-			m, ns, wk, wn, "ephemeral-storage", "byte_seconds",
+			c, m, ns, wk, wn, "ephemeral-storage", unitByteSeconds,
 		).Add(float64(delta.EphemeralStorageByteSeconds))
 	}
 	if delta.StorageByteSeconds > 0 {
 		TenantResourceUsageTotal.WithLabelValues(
-			m, ns, wk, wn, "storage", "byte_seconds",
+			c, m, ns, wk, wn, "storage", unitByteSeconds,
 		).Add(float64(delta.StorageByteSeconds))
+	}
+	if delta.SnapshotStorageByteSeconds > 0 {
+		TenantResourceUsageTotal.WithLabelValues(
+			c, m, ns, wk, wn, "snapshot-storage", unitByteSeconds,
+		).Add(float64(delta.SnapshotStorageByteSeconds))
 	}
 	for extName, sec := range delta.ExtendedSeconds {
 		if sec > 0 {
 			TenantResourceUsageTotal.WithLabelValues(
-				m, ns, wk, wn, boundExtendedResourceLabel(extName), "unit_seconds",
+				c, m, ns, wk, wn, boundExtendedResourceLabel(extName), unitUnitSeconds,
 			).Add(float64(sec))
 		}
 	}
+}
+
+func hasPositiveUsage(d meteringv1alpha1.UsageQuantities) bool {
+	if d.CPUMilliCoreSeconds > 0 ||
+		d.MemoryByteSeconds > 0 ||
+		d.EphemeralStorageByteSeconds > 0 ||
+		d.StorageByteSeconds > 0 ||
+		d.SnapshotStorageByteSeconds > 0 {
+		return true
+	}
+	for _, sec := range d.ExtendedSeconds {
+		if sec > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SetOpenWindows sets the current open window gauge for cluster and meter.
+func SetOpenWindows(cluster, meter string, count float64) {
+	OpenWindowsGauge.WithLabelValues(sanitizeClusterLabel(cluster), SanitizeLabelValue(meter)).Set(count)
+}
+
+// RecordWindowSealed increments WindowsSealedTotal for cluster, meter, and resource kind.
+func RecordWindowSealed(cluster, meter, kind string) {
+	WindowsSealedTotal.WithLabelValues(
+		sanitizeClusterLabel(cluster), SanitizeLabelValue(meter), SanitizeLabelValue(kind),
+	).Inc()
+}
+
+// RecordExpired increments RecordsExpiredTotal for cluster and resource kind.
+func RecordExpired(cluster, kind string) {
+	RecordsExpiredTotal.WithLabelValues(sanitizeClusterLabel(cluster), SanitizeLabelValue(kind)).Inc()
+}
+
+// SetTrackedResources sets the tracked resource gauge for cluster, meter, and resource kind.
+func SetTrackedResources(cluster, meter, kind string, count float64) {
+	TrackedResourcesGauge.WithLabelValues(
+		sanitizeClusterLabel(cluster), SanitizeLabelValue(meter), SanitizeLabelValue(kind),
+	).Set(count)
+}
+
+// RecordDeletedBufferEviction increments DeletedBufferEvictionsTotal for resource kind.
+func RecordDeletedBufferEviction(kind string) {
+	DeletedBufferEvictionsTotal.WithLabelValues(SanitizeLabelValue(kind)).Inc()
+}
+
+// ObserveReconcileDuration observes controller reconcile duration in seconds.
+func ObserveReconcileDuration(controller, result string, d time.Duration) {
+	ReconcileDurationSeconds.WithLabelValues(SanitizeLabelValue(controller), SanitizeLabelValue(result)).
+		Observe(d.Seconds())
+}
+
+// RecordExport increments ExportTotal for cluster, meter, sink, and result.
+func RecordExport(cluster, meter, sink, result string) {
+	ExportTotal.WithLabelValues(
+		sanitizeClusterLabel(cluster),
+		SanitizeLabelValue(meter),
+		SanitizeLabelValue(sink),
+		SanitizeLabelValue(result),
+	).Inc()
+}
+
+// ObserveExportDuration observes external sink export latency in seconds.
+func ObserveExportDuration(sink string, d time.Duration) {
+	ExportDurationSeconds.WithLabelValues(SanitizeLabelValue(sink)).Observe(d.Seconds())
+}
+
+// RecordRollupSummary increments RollupSummariesTotal for cluster and meter.
+func RecordRollupSummary(cluster, meter string) {
+	RollupSummariesTotal.WithLabelValues(sanitizeClusterLabel(cluster), SanitizeLabelValue(meter)).Inc()
 }
