@@ -34,6 +34,9 @@ spec:
     - jsonPath: .spec.retentionPeriod
       name: Retention
       type: string
+    - jsonPath: .spec.paused
+      name: Paused
+      type: boolean
     - jsonPath: .status.observedNamespaces
       name: Namespaces
       type: integer
@@ -69,15 +72,42 @@ spec:
           spec:
             description: spec defines the desired state of ResourceMeter
             properties:
+              archiveNamespace:
+                description: |-
+                  ArchiveNamespace optionally routes created ResourceUsage and ResourceUsageSummary records
+                  into a central archive Namespace instead of each source tenant Namespace.
+                type: string
               collectionInterval:
                 default: 1m
                 description: CollectionInterval is the periodic watermark advancement
                   interval for running resources.
                 type: string
+                x-kubernetes-validations:
+                - message: collectionInterval must be at least 10s
+                  rule: duration(self) >= duration('10s')
               dimensions:
-                description: Dimensions configures generic metadata label extraction
-                  from Namespace, Pod/PVC, and Node.
+                description: Dimensions configures generic metadata extraction from
+                  Namespace, Resource, Workload, and Node.
                 properties:
+                  builtinFields:
+                    description: |-
+                      BuiltinFields lists built-in Kubernetes resource fields to extract as dimensions
+                      (supported values: priorityClassName, runtimeClassName, qosClass, nodeName).
+                    items:
+                      type: string
+                    type: array
+                  keyAliases:
+                    additionalProperties:
+                      type: string
+                    description: KeyAliases renames extracted dimension keys (map[sourceKey]targetKey)
+                      before storing in status.dimensions.
+                    type: object
+                  namespaceAnnotations:
+                    description: NamespaceAnnotations lists annotation keys copied
+                      from the tenant Namespace.
+                    items:
+                      type: string
+                    type: array
                   namespaceLabels:
                     description: NamespaceLabels lists label keys copied from the
                       tenant Namespace.
@@ -86,18 +116,267 @@ spec:
                     type: array
                   nodeLabels:
                     description: |-
-                      NodeLabels lists label keys copied from the scheduled Node of a Pod
+                      NodeLabels lists label keys copied from the scheduled Node of a Pod or a metered Node
                       (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
+                    items:
+                      type: string
+                    type: array
+                  resourceAnnotations:
+                    description: ResourceAnnotations lists annotation keys copied
+                      from the metered resource.
                     items:
                       type: string
                     type: array
                   resourceLabels:
                     description: |-
-                      ResourceLabels lists label keys copied from the metered Pod or PVC
+                      ResourceLabels lists label keys copied from the metered resource
                       (overrides NamespaceLabels on key collision).
                     items:
                       type: string
                     type: array
+                  workloadAnnotations:
+                    description: WorkloadAnnotations lists annotation keys copied
+                      from the resolved root workload object.
+                    items:
+                      type: string
+                    type: array
+                  workloadLabels:
+                    description: WorkloadLabels lists label keys copied from the resolved
+                      root workload object.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              export:
+                description: Export configures external sinks and deletion hold policy
+                  for sealed usage records.
+                properties:
+                  exportMaxHoldPeriod:
+                    default: 24h
+                    description: |-
+                      ExportMaxHoldPeriod bounds how long unexported records are retained before TTL deletion proceeds
+                      (defaults to 24h when omitted or <= 0).
+                    type: string
+                  file:
+                    description: File configures a local filesystem export sink.
+                    properties:
+                      directory:
+                        description: Directory is the base filesystem path where partitioned
+                          JSONL files are written.
+                        type: string
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                    required:
+                    - directory
+                    type: object
+                  includeSummaries:
+                    description: IncludeSummaries exports ResourceUsageSummary records
+                      in addition to ResourceUsage records when true.
+                    type: boolean
+                  requireExportBeforeDelete:
+                    description: |-
+                      RequireExportBeforeDelete blocks TTL deletion of closed records until exported
+                      (defaults to true when any sink is configured).
+                    type: boolean
+                  s3:
+                    description: S3 configures an S3-compatible object storage export
+                      sink.
+                    properties:
+                      bucket:
+                        description: Bucket is the destination S3 bucket name.
+                        type: string
+                      endpoint:
+                        description: Endpoint is the optional custom S3 endpoint URL
+                          (for example MinIO or Ceph RGW).
+                        type: string
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                      prefix:
+                        description: Prefix is an optional key prefix prepended to
+                          exported object keys.
+                        type: string
+                      region:
+                        description: Region specifies the AWS/S3 region used for SigV4
+                          signing.
+                        type: string
+                      secretRef:
+                        description: SecretRef references a Secret providing accessKeyId,
+                          secretAccessKey, and optional sessionToken.
+                        properties:
+                          name:
+                            description: Name of the Secret.
+                            type: string
+                          namespace:
+                            description: Namespace of the Secret (optional; defaults
+                              to the controller pod namespace).
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the S3 HTTP PUT timeout.
+                        type: string
+                      usePathStyle:
+                        description: UsePathStyle enables path-style S3 addressing
+                          instead of virtual-hosted-style URLs.
+                        type: boolean
+                    required:
+                    - bucket
+                    type: object
+                  webhook:
+                    description: Webhook configures an HTTP webhook export sink.
+                    properties:
+                      format:
+                        default: json
+                        description: Format selects the payload serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        type: string
+                      headers:
+                        additionalProperties:
+                          type: string
+                        description: Headers specifies additional static HTTP headers
+                          sent with each request.
+                        type: object
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify skips TLS certificate verification
+                          when true.
+                        type: boolean
+                      secretRef:
+                        description: SecretRef optionally references a Secret providing
+                          bearerToken and/or hmacSecret keys.
+                        properties:
+                          name:
+                            description: Name of the Secret.
+                            type: string
+                          namespace:
+                            description: Namespace of the Secret (optional; defaults
+                              to the controller pod namespace).
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the HTTP request timeout.
+                        type: string
+                      url:
+                        description: URL is the target HTTP/HTTPS endpoint receiving
+                          exported records.
+                        type: string
+                    required:
+                    - url
+                    type: object
+                type: object
+              nodeMetering:
+                description: NodeMetering configures cluster Node metering and tenant
+                  attribution.
+                properties:
+                  nodeSelector:
+                    description: NodeSelector filters which Nodes are metered when
+                      Node metering is enabled.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  tenantNamespaceLabel:
+                    default: metering.scclabs.dev/tenant-namespace
+                    description: |-
+                      TenantNamespaceLabel specifies the Node label key whose value attributes the Node to a tenant Namespace.
+                      Defaults to "metering.scclabs.dev/tenant-namespace" when omitted.
+                    type: string
+                type: object
+              paused:
+                description: Paused suspends periodic reconciliation and metering
+                  sweeps for this ResourceMeter when true.
+                type: boolean
+              podPolicy:
+                description: PodPolicy configures Pod start trigger, resource calculation
+                  mode, overhead, and DRA claims.
+                properties:
+                  includeDRA:
+                    default: true
+                    description: IncludeDRA includes Pod ResourceClaims / Dynamic
+                      Resource Allocation devices when true (defaults to true).
+                    type: boolean
+                  includeOverhead:
+                    description: IncludeOverhead includes pod.Spec.Overhead in metered
+                      Pod resource quantities when true.
+                    type: boolean
+                  resourcePolicy:
+                    default: Requests
+                    description: |-
+                      ResourcePolicy controls how container requests/limits are evaluated:
+                      Requests (default), RequestsOrLimits, or MaxRequestsLimits.
+                    enum:
+                    - Requests
+                    - RequestsOrLimits
+                    - MaxRequestsLimits
+                    type: string
+                  startPolicy:
+                    default: Scheduled
+                    description: StartPolicy controls whether Pod metering begins
+                      when Scheduled (default) or Running.
+                    enum:
+                    - Scheduled
+                    - Running
+                    type: string
                 type: object
               retentionPeriod:
                 default: 168h
@@ -105,6 +384,53 @@ spec:
                   RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
                   Set to "0s" to disable automatic deletion.
                 type: string
+                x-kubernetes-validations:
+                - message: retentionPeriod must be non-negative
+                  rule: duration(self) >= duration('0s')
+              rollup:
+                description: Rollup configures periodic aggregation into ResourceUsageSummary
+                  records.
+                properties:
+                  compactSourceAfterRollup:
+                    description: CompactSourceAfterRollup marks source ResourceUsage
+                      records eligible for earlier compaction once rolled up.
+                    type: boolean
+                  dimensionKeys:
+                    description: DimensionKeys restricts which dimension keys are
+                      propagated into ResourceUsageSummary records.
+                    items:
+                      type: string
+                    type: array
+                  enabled:
+                    description: Enabled enables rollup aggregation into ResourceUsageSummary
+                      records.
+                    type: boolean
+                  groupBy:
+                    default:
+                    - Workload
+                    description: GroupBy defines the dimensions used to group source
+                      ResourceUsage records (defaults to ["Workload"]).
+                    items:
+                      description: RollupGroupBy defines grouping keys when aggregating
+                        ResourceUsage into ResourceUsageSummary.
+                      enum:
+                      - Namespace
+                      - Workload
+                      - ResourceKind
+                      type: string
+                    type: array
+                  retentionPeriod:
+                    default: 720h
+                    description: |-
+                      RetentionPeriod defines how long closed ResourceUsageSummary records are kept before TTL deletion
+                      (defaults to 720h; set to "0s" to disable automatic deletion).
+                    type: string
+                  windowDuration:
+                    default: 24h
+                    description: WindowDuration is the rollup UTC bucket size (defaults
+                      to 24h).
+                    type: string
+                type: object
               selector:
                 description: Selector defines which tenant namespaces and workload
                   resources to meter.
@@ -117,7 +443,8 @@ spec:
                       type: string
                     type: array
                   labelSelector:
-                    description: LabelSelector filters target Pods and PVCs by labels.
+                    description: LabelSelector filters target workload resources by
+                      labels.
                     properties:
                       matchExpressions:
                         description: matchExpressions is a list of label selector
@@ -221,11 +548,15 @@ spec:
                       ResourceTypes restricts metered resource kinds.
                       Defaults to ["Pod", "PersistentVolumeClaim"] when empty.
                     items:
-                      description: MeteredResourceKind defines supported base Kubernetes
-                        resource kinds.
+                      description: MeteredResourceKind defines supported Kubernetes
+                        resource kinds for metering.
                       enum:
                       - Pod
                       - PersistentVolumeClaim
+                      - VolumeSnapshot
+                      - Service
+                      - Node
+                      - ResourceQuota
                       type: string
                     type: array
                 type: object
@@ -234,7 +565,15 @@ spec:
                 description: WindowDuration is the deterministic UTC bucket size (for
                   example "1h", "15m").
                 type: string
+                x-kubernetes-validations:
+                - message: windowDuration must be between 1m and 24h
+                  rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
             type: object
+            x-kubernetes-validations:
+            - message: windowDuration is immutable once set
+              rule: (!has(oldSelf.windowDuration) && !has(self.windowDuration)) ||
+                (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration)
+                == duration(oldSelf.windowDuration))
           status:
             description: status defines the observed state of ResourceMeter
             properties:
@@ -308,6 +647,17 @@ spec:
                   Namespaces matched in the latest reconcile.
                 format: int32
                 type: integer
+              observedResources:
+                description: ObservedResources records the total count of metered
+                  live resources observed in the latest reconcile.
+                format: int32
+                type: integer
+              overlappingMeters:
+                description: OverlappingMeters lists names of other ResourceMeters
+                  whose selectors overlap with this policy.
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true
@@ -354,10 +704,26 @@ spec:
     - jsonPath: .status.windowClosed
       name: Closed
       type: boolean
+    - jsonPath: .spec.meterRef
+      name: Meter
+      priority: 1
+      type: string
     - jsonPath: .status.usage.cpuMilliCoreSeconds
       name: CPUMilliSec
       priority: 1
       type: integer
+    - jsonPath: .status.usage.memoryByteSeconds
+      name: MemByteSec
+      priority: 1
+      type: integer
+    - jsonPath: .status.usage.storageByteSeconds
+      name: StorageByteSec
+      priority: 1
+      type: integer
+    - jsonPath: .status.exported
+      name: Exported
+      priority: 1
+      type: boolean
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -384,6 +750,18 @@ spec:
           spec:
             description: spec defines the immutable identity and window of ResourceUsage
             properties:
+              clusterName:
+                description: ClusterName identifies the source cluster producing this
+                  usage record.
+                type: string
+              exportMaxHoldPeriod:
+                description: ExportMaxHoldPeriod bounds how long an unexported record
+                  is held past TTL expiration.
+                type: string
+              exportRequired:
+                description: ExportRequired indicates whether this record must be
+                  exported before TTL deletion (subject to ExportMaxHoldPeriod).
+                type: boolean
               meterRef:
                 description: MeterRef is the name of the cluster-scoped ResourceMeter
                   policy.
@@ -415,7 +793,7 @@ spec:
                   type: object
                 type: array
               resourceRef:
-                description: ResourceRef identifies the metered Pod or PersistentVolumeClaim
+                description: ResourceRef identifies the metered Kubernetes resource
                   in this Namespace.
                 properties:
                   apiVersion:
@@ -439,6 +817,10 @@ spec:
               retentionPeriod:
                 description: RetentionPeriod snapshots the TTL duration applied once
                   WindowClosed becomes true.
+                type: string
+              sourceNamespace:
+                description: SourceNamespace records the originating tenant Namespace
+                  (especially when archived centrally).
                 type: string
               windowEnd:
                 description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
@@ -478,6 +860,12 @@ spec:
             - windowStart
             - workloadRef
             type: object
+            x-kubernetes-validations:
+            - message: meterRef, resourceRef, windowStart, and windowEnd are immutable
+              rule: self.meterRef == oldSelf.meterRef && self.resourceRef == oldSelf.resourceRef
+                && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd
+            - message: windowEnd must be after windowStart
+              rule: self.windowEnd > self.windowStart
           status:
             description: status defines the observed state of ResourceUsage
             properties:
@@ -575,6 +963,23 @@ spec:
                 description: Dimensions holds extracted metadata labels (from Namespace,
                   Resource, Node, or PVC StorageClass/VolumeMode).
                 type: object
+              exportAttempts:
+                description: ExportAttempts tracks the number of export attempts performed
+                  for this record.
+                format: int32
+                type: integer
+              exported:
+                description: Exported marks whether this sealed record has been successfully
+                  exported to all configured sinks.
+                type: boolean
+              exportedAt:
+                description: ExportedAt records when export completed.
+                format: date-time
+                type: string
+              lastExportError:
+                description: LastExportError records the most recent export error
+                  message, if any.
+                type: string
               lastUpdateTime:
                 description: LastUpdateTime is the wall-clock timestamp of the latest
                   status update.
@@ -617,6 +1022,11 @@ spec:
                       byte-seconds.
                     format: int64
                     type: integer
+                  snapshotStorageByteSeconds:
+                    description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
+                      restore size in byte-seconds.
+                    format: int64
+                    type: integer
                   storageByteSeconds:
                     description: StorageByteSeconds accumulates bound PVC storage
                       in byte-seconds.
@@ -631,6 +1041,325 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: windowClosed cannot be reverted from true to false
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
+            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: resourceusagesummaries.metering.scclabs.dev
+spec:
+  group: metering.scclabs.dev
+  names:
+    kind: ResourceUsageSummary
+    listKind: ResourceUsageSummaryList
+    plural: resourceusagesummaries
+    shortNames:
+    - rusummary
+    singular: resourceusagesummary
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.meterRef
+      name: Meter
+      type: string
+    - jsonPath: .spec.workloadRef.kind
+      name: WorkloadKind
+      type: string
+    - jsonPath: .spec.workloadRef.name
+      name: Workload
+      type: string
+    - jsonPath: .spec.windowStart
+      name: WindowStart
+      type: string
+    - jsonPath: .status.recordCount
+      name: Records
+      type: integer
+    - jsonPath: .status.activeSeconds
+      name: ActiveSec
+      type: integer
+    - jsonPath: .status.windowClosed
+      name: Closed
+      type: boolean
+    - jsonPath: .status.exported
+      name: Exported
+      type: boolean
+    - jsonPath: .status.usage.cpuMilliCoreSeconds
+      name: CPUMilliSec
+      priority: 1
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ResourceUsageSummary is the Schema for the namespaced resourceusagesummaries
+          API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the immutable window identity and rollup grouping
+              of ResourceUsageSummary
+            properties:
+              clusterName:
+                description: ClusterName identifies the source cluster producing this
+                  summary record.
+                type: string
+              dimensions:
+                additionalProperties:
+                  type: string
+                description: Dimensions holds preserved metadata dimensions shared
+                  across the grouped records.
+                type: object
+              exportMaxHoldPeriod:
+                description: ExportMaxHoldPeriod bounds how long an unexported summary
+                  is held past TTL expiration.
+                type: string
+              exportRequired:
+                description: ExportRequired indicates whether this summary must be
+                  exported before TTL deletion.
+                type: boolean
+              groupBy:
+                description: GroupBy records the rollup grouping keys applied to produce
+                  this summary.
+                items:
+                  description: RollupGroupBy defines grouping keys when aggregating
+                    ResourceUsage into ResourceUsageSummary.
+                  enum:
+                  - Namespace
+                  - Workload
+                  - ResourceKind
+                  type: string
+                type: array
+              meterRef:
+                description: MeterRef is the name of the cluster-scoped ResourceMeter
+                  policy.
+                type: string
+              resourceKind:
+                description: ResourceKind identifies the grouped resource kind when
+                  grouped by ResourceKind.
+                enum:
+                - Pod
+                - PersistentVolumeClaim
+                - VolumeSnapshot
+                - Service
+                - Node
+                - ResourceQuota
+                type: string
+              retentionPeriod:
+                description: RetentionPeriod snapshots the TTL duration applied once
+                  WindowClosed becomes true.
+                type: string
+              windowEnd:
+                description: WindowEnd is the aligned rollup UTC bucket end boundary
+                  (exclusive).
+                format: date-time
+                type: string
+              windowStart:
+                description: WindowStart is the aligned rollup UTC bucket start boundary
+                  (inclusive).
+                format: date-time
+                type: string
+              workloadRef:
+                description: WorkloadRef identifies the grouped root workload when
+                  grouped by Workload.
+                properties:
+                  apiVersion:
+                    description: APIVersion of the object (for example "v1", "apps/v1",
+                      "kubeflow.org/v1").
+                    type: string
+                  kind:
+                    description: Kind of the object (for example "Pod", "Deployment",
+                      "PyTorchJob", "PersistentVolumeClaim").
+                    type: string
+                  name:
+                    description: Name of the object.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - kind
+                - name
+                type: object
+            required:
+            - meterRef
+            - windowEnd
+            - windowStart
+            type: object
+            x-kubernetes-validations:
+            - message: meterRef, windowStart, and windowEnd are immutable
+              rule: self.meterRef == oldSelf.meterRef && self.windowStart == oldSelf.windowStart
+                && self.windowEnd == oldSelf.windowEnd
+            - message: windowEnd must be after windowStart
+              rule: self.windowEnd > self.windowStart
+          status:
+            description: status defines the observed rollup usage state
+            properties:
+              activeSeconds:
+                description: ActiveSeconds is the sum of activeSeconds across aggregated
+                  source ResourceUsage records.
+                format: int64
+                type: integer
+              conditions:
+                description: Conditions represent standard Kubernetes status conditions.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              exportAttempts:
+                description: ExportAttempts tracks the number of export attempts performed
+                  for this summary.
+                format: int32
+                type: integer
+              exported:
+                description: Exported marks whether this sealed summary has been successfully
+                  exported to configured sinks.
+                type: boolean
+              exportedAt:
+                description: ExportedAt records when export completed.
+                format: date-time
+                type: string
+              lastExportError:
+                description: LastExportError records the most recent export error
+                  message, if any.
+                type: string
+              lastUpdateTime:
+                description: LastUpdateTime is the wall-clock timestamp of the latest
+                  status update.
+                format: date-time
+                type: string
+              recordCount:
+                description: RecordCount is the number of source ResourceUsage records
+                  aggregated into this summary.
+                format: int32
+                type: integer
+              usage:
+                description: Usage holds the summed lossless resource-seconds across
+                  aggregated source records.
+                properties:
+                  cpuMilliCoreSeconds:
+                    description: CPUMilliCoreSeconds accumulates requested CPU in
+                      millicore-seconds (1 core * 1s = 1000).
+                    format: int64
+                    type: integer
+                  ephemeralStorageByteSeconds:
+                    description: EphemeralStorageByteSeconds accumulates requested
+                      pod ephemeral-storage in byte-seconds.
+                    format: int64
+                    type: integer
+                  extendedSeconds:
+                    additionalProperties:
+                      format: int64
+                      type: integer
+                    description: |-
+                      ExtendedSeconds accumulates any extended/device-plugin resources
+                      (for example "nvidia.com/gpu", "amd.com/gpu", "rdma/hca") in unit-seconds.
+                    type: object
+                  memoryByteSeconds:
+                    description: MemoryByteSeconds accumulates requested memory in
+                      byte-seconds.
+                    format: int64
+                    type: integer
+                  snapshotStorageByteSeconds:
+                    description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
+                      restore size in byte-seconds.
+                    format: int64
+                    type: integer
+                  storageByteSeconds:
+                    description: StorageByteSeconds accumulates bound PVC storage
+                      in byte-seconds.
+                    format: int64
+                    type: integer
+                type: object
+              windowClosed:
+                description: WindowClosed locks this summary once the rollup UTC window
+                  has elapsed and aggregation is final.
+                type: boolean
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: windowClosed cannot be reverted from true to false
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
+            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:
@@ -698,10 +1427,27 @@ rules:
   - nodes
   - persistentvolumeclaims
   - pods
+  - resourcequotas
+  - services
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  - secrets
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 - apiGroups:
   - apps
   resources:
@@ -731,6 +1477,7 @@ rules:
   resources:
   - resourcemeters/status
   - resourceusages/status
+  - resourceusagesummaries/status
   verbs:
   - get
   - patch
@@ -739,6 +1486,7 @@ rules:
   - metering.scclabs.dev
   resources:
   - resourceusages
+  - resourceusagesummaries
   verbs:
   - create
   - delete
@@ -746,6 +1494,20 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - resource.k8s.io
+  resources:
+  - resourceclaims
+  verbs:
+  - get
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshots
+  verbs:
+  - get
+  - list
   - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
