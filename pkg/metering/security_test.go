@@ -351,10 +351,11 @@ func assertNodeCacheTransform(t *testing.T, oversized string) {
 	if tNode.ResourceVersion != "202" || tNode.CreationTimestamp.IsZero() {
 		t.Fatalf("expected Node ResourceVersion and CreationTimestamp preserved, got %+v", tNode.ObjectMeta)
 	}
+	nodeCPU := tNode.Status.Allocatable[corev1.ResourceCPU]
 	if len(tNode.Status.Images) != 0 || len(tNode.Status.Addresses) != 0 ||
 		tNode.Spec.PodCIDR != "" || len(tNode.ManagedFields) != 0 ||
 		tNode.Labels["node.kubernetes.io/instance-type"] != "g5.xlarge" ||
-		tNode.Status.Allocatable[corev1.ResourceCPU].Value() != 16 ||
+		nodeCPU.Value() != 16 ||
 		len(tNode.Status.Conditions) != 1 || tNode.Status.Conditions[0].Type != corev1.NodeReady ||
 		len(tNode.Annotations) != 1 || tNode.Annotations["node-pool"] != "gpu-pool" {
 		t.Fatalf("CompactNodeForCache did not strip/preserve expected fields: %+v", tNode)

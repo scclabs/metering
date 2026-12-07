@@ -394,6 +394,16 @@ func TestWaitForFirstConsumerPVCBoundTimeFix(t *testing.T) {
 	}
 }
 
+func qtyVal(rl corev1.ResourceList, name corev1.ResourceName) int64 {
+	q := rl[name]
+	return q.Value()
+}
+
+func qtyMilli(rl corev1.ResourceList, name corev1.ResourceName) int64 {
+	q := rl[name]
+	return q.MilliValue()
+}
+
 func TestVolumeSnapshotRequestsAndLifecycle(t *testing.T) {
 	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	tDel := t0.Add(30 * time.Minute)
@@ -403,7 +413,7 @@ func TestVolumeSnapshotRequestsAndLifecycle(t *testing.T) {
 	}
 	snapSize := resource.MustParse("20Gi")
 	vsReqs := EffectiveVolumeSnapshotRequests(&snapSize)
-	if vsReqs[corev1.ResourceStorage].Value() != 20*1024*1024*1024 {
+	if qtyVal(vsReqs, corev1.ResourceStorage) != 20*1024*1024*1024 {
 		t.Fatalf("VolumeSnapshot storage = %v, want 20Gi", vsReqs)
 	}
 	if _, _, ok := VolumeSnapshotLifecycle(t0, false, nil); ok {
@@ -444,7 +454,7 @@ func TestLoadBalancerServiceRequestsAndLifecycle(t *testing.T) {
 		},
 	}
 	lbReqs := EffectiveLoadBalancerServiceRequests(readyLB)
-	if lbReqs[ResourceLoadBalancer].Value() != 1 {
+	if qtyVal(lbReqs, ResourceLoadBalancer) != 1 {
 		t.Fatalf("LoadBalancer units = %v, want 1", lbReqs)
 	}
 	lbStart, lbEnd, lbActive := ServiceLifecycle(readyLB, &tDel, &tReady)
@@ -469,7 +479,7 @@ func TestNodeRequestsAndLifecycle(t *testing.T) {
 		},
 	}
 	nodeReqs := EffectiveNodeRequests(node)
-	if nodeReqs[corev1.ResourceCPU].MilliValue() != 32000 || nodeReqs[testGPUResource].Value() != 8 {
+	if qtyMilli(nodeReqs, corev1.ResourceCPU) != 32000 || qtyVal(nodeReqs, testGPUResource) != 8 {
 		t.Fatalf("unexpected Node requests: %+v", nodeReqs)
 	}
 	if _, exists := nodeReqs["zero.io/dev"]; exists {
@@ -505,11 +515,11 @@ func TestResourceQuotaRequestsAndLifecycle(t *testing.T) {
 		},
 	}
 	rqReqs := EffectiveResourceQuotaRequests(rq)
-	if rqReqs[corev1.ResourceCPU].MilliValue() != 4000 ||
-		rqReqs[corev1.ResourceMemory].Value() != 16*1024*1024*1024 ||
-		rqReqs[corev1.ResourceEphemeralStorage].Value() != 50*1024*1024*1024 ||
-		rqReqs[corev1.ResourceStorage].Value() != 200*1024*1024*1024 ||
-		rqReqs[testGPUResource].Value() != 4 {
+	if qtyMilli(rqReqs, corev1.ResourceCPU) != 4000 ||
+		qtyVal(rqReqs, corev1.ResourceMemory) != 16*1024*1024*1024 ||
+		qtyVal(rqReqs, corev1.ResourceEphemeralStorage) != 50*1024*1024*1024 ||
+		qtyVal(rqReqs, corev1.ResourceStorage) != 200*1024*1024*1024 ||
+		qtyVal(rqReqs, testGPUResource) != 4 {
 		t.Fatalf("unexpected normalized ResourceQuota requests: %+v", rqReqs)
 	}
 	if len(rqReqs) != 5 {
@@ -521,8 +531,8 @@ func TestResourceQuotaRequestsAndLifecycle(t *testing.T) {
 			Hard: corev1.ResourceList{testQuotaReqCPU: resource.MustParse("2")},
 		},
 	}
-	if got := EffectiveResourceQuotaRequests(rqFallback); got[corev1.ResourceCPU].MilliValue() != 2000 {
-		t.Fatalf("ResourceQuota spec.hard fallback = %v, want 2000m", got)
+	if got := qtyMilli(EffectiveResourceQuotaRequests(rqFallback), corev1.ResourceCPU); got != 2000 {
+		t.Fatalf("ResourceQuota spec.hard fallback = %dm, want 2000m", got)
 	}
 	qStart, qEnd, qActive := ResourceQuotaLifecycle(rq, &tDel)
 	if !qActive || !qStart.Equal(t0) || qEnd == nil || !qEnd.Equal(tDel) {
@@ -829,11 +839,11 @@ func TestCacheCompactionNewFieldsAndKinds(t *testing.T) {
 	if snap.Spec.PriorityClassName != "critical" ||
 		*snap.Spec.RuntimeClassName != "kata" ||
 		snap.Spec.Resources == nil ||
-		snap.Spec.Overhead[corev1.ResourceCPU].MilliValue() != 100 ||
+		qtyMilli(snap.Spec.Overhead, corev1.ResourceCPU) != 100 ||
 		len(snap.Spec.ResourceClaims) != 1 ||
 		len(snap.Status.ResourceClaimStatuses) != 1 ||
 		snap.Status.QOSClass != corev1.PodQOSBurstable ||
-		snap.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU].MilliValue() != 2000 ||
+		qtyMilli(snap.Spec.Containers[0].Resources.Limits, corev1.ResourceCPU) != 2000 ||
 		!snap.Status.ContainerStatuses[0].State.Running.StartedAt.Equal(&t0) {
 		t.Fatalf("CompactPodSnapshot dropped required metering fields: %+v", snap)
 	}
@@ -887,7 +897,7 @@ func TestCacheCompactionNewFieldsAndKinds(t *testing.T) {
 	rqCached := rqCachedObj.(*corev1.ResourceQuota)
 	if len(rqSnap.Spec.Scopes) != 0 || len(rqSnap.Status.Used) != 0 ||
 		len(rqCached.Status.Used) != 0 ||
-		rqCached.Status.Hard[testQuotaReqCPU].MilliValue() != 4000 {
+		qtyMilli(rqCached.Status.Hard, testQuotaReqCPU) != 4000 {
 		t.Fatalf("unexpected compacted ResourceQuota: snap=%+v cached=%+v", rqSnap, rqCached)
 	}
 }
