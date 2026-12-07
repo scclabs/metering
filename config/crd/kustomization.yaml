@@ -4,6 +4,7 @@
 resources:
 - bases/metering.scclabs.dev_resourcemeters.yaml
 - bases/metering.scclabs.dev_resourceusages.yaml
+- bases/metering.scclabs.dev_resourceusagesummaries.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

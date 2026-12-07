@@ -18,10 +18,27 @@ rules:
   - nodes
   - persistentvolumeclaims
   - pods
+  - resourcequotas
+  - services
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  - secrets
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 - apiGroups:
   - apps
   resources:
@@ -51,6 +68,7 @@ rules:
   resources:
   - resourcemeters/status
   - resourceusages/status
+  - resourceusagesummaries/status
   verbs:
   - get
   - patch
@@ -59,6 +77,7 @@ rules:
   - metering.scclabs.dev
   resources:
   - resourceusages
+  - resourceusagesummaries
   verbs:
   - create
   - delete
@@ -66,6 +85,20 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - resource.k8s.io
+  resources:
+  - resourceclaims
+  verbs:
+  - get
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshots
+  verbs:
+  - get
+  - list
   - watch
 {{- with ($rbac.extraRules | default list) }}
 {{ toYaml . }}

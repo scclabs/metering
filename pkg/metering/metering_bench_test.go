@@ -166,7 +166,7 @@ func benchmarkWorkloadResolverScale(b *testing.B, count int) {
 		rsIdx := i % numRS
 		owners[i] = []metav1.OwnerReference{{
 			APIVersion: testAppsV1,
-			Kind:       "ReplicaSet",
+			Kind:       testKindReplicaSet,
 			Name:       fmt.Sprintf("dep-%d-rs", rsIdx),
 			UID:        types.UID(fmt.Sprintf("uid-rs-%d", rsIdx)),
 			Controller: &isCtrl,

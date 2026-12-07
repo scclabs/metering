@@ -190,26 +190,44 @@ var _ = Describe("Security Hardening & Isolation", func() {
 		var role rbacv1.ClusterRole
 		Expect(yaml.Unmarshal(roleBytes, &role)).To(Succeed())
 
+		const verbGet = "get"
 		for _, rule := range role.Rules {
-			Expect(rule.Resources).NotTo(ContainElement("secrets"))
 			Expect(rule.Resources).NotTo(ContainElement("resourcemeters/finalizers"))
-			Expect(rule.APIGroups).NotTo(ContainElement("events.k8s.io"))
+			Expect(rule.Resources).NotTo(ContainElement("*"))
+			Expect(rule.APIGroups).NotTo(ContainElement("*"))
+			Expect(rule.Verbs).NotTo(ContainElement("*"))
 
+			if slices.Contains(rule.Resources, "secrets") ||
+				slices.Contains(rule.Resources, "persistentvolumes") ||
+				slices.Contains(rule.Resources, "resourceclaims") {
+				Expect(rule.Verbs).To(ConsistOf(verbGet))
+			}
+			if slices.Contains(rule.APIGroups, "events.k8s.io") {
+				Expect(rule.Resources).To(ConsistOf("events"))
+				Expect(rule.Verbs).To(ConsistOf("create", "patch"))
+			}
+			if slices.Contains(rule.Resources, "pods") ||
+				slices.Contains(rule.Resources, "persistentvolumeclaims") ||
+				slices.Contains(rule.Resources, "namespaces") ||
+				slices.Contains(rule.Resources, "nodes") ||
+				slices.Contains(rule.Resources, "services") ||
+				slices.Contains(rule.Resources, "resourcequotas") {
+				Expect(rule.Verbs).To(ConsistOf(verbGet, "list", "watch"))
+			}
 			if slices.Contains(rule.Resources, "resourcemeters") {
-				Expect(rule.Verbs).To(ConsistOf("get", "list", "watch"))
+				Expect(rule.Verbs).To(ConsistOf(verbGet, "list", "watch"))
 			}
 			if slices.Contains(rule.APIGroups, "apps") || slices.Contains(rule.APIGroups, "batch") {
-				Expect(rule.Verbs).To(ConsistOf("get"))
+				Expect(rule.Verbs).To(ConsistOf(verbGet))
 			}
 		}
 
-		// Verify Helm chart manager-role template rules stay aligned with least-privilege RBAC.
+		// Verify Helm chart manager-role template never grants finalizer or wildcard permissions.
 		helmRoleBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "metering", "templates", "rbac", "manager-role.yaml"))
 		Expect(err).NotTo(HaveOccurred())
 		helmRoleText := string(helmRoleBytes)
-		Expect(helmRoleText).NotTo(ContainSubstring("secrets"))
 		Expect(helmRoleText).NotTo(ContainSubstring("resourcemeters/finalizers"))
-		Expect(helmRoleText).NotTo(ContainSubstring("events.k8s.io"))
+		Expect(helmRoleText).NotTo(ContainSubstring("pods/finalizers"))
 
 		// Verify manager deployment & Helm values enforce restricted Pod SecurityContext.
 		mgrBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "manager", "manager.yaml"))

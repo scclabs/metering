@@ -25,6 +25,9 @@ resources:
 - resourceusage_admin_role.yaml
 - resourceusage_editor_role.yaml
 - resourceusage_viewer_role.yaml
+- resourceusagesummary_admin_role.yaml
+- resourceusagesummary_editor_role.yaml
+- resourceusagesummary_viewer_role.yaml
 - resourcemeter_admin_role.yaml
 - resourcemeter_editor_role.yaml
 - resourcemeter_viewer_role.yaml

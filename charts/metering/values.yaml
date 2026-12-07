@@ -22,10 +22,18 @@ manager:
     # tag: ""
     pullPolicy: IfNotPresent
 
+  ## Cluster identifier propagated to usage records and exports (--cluster-name)
+  ##
+  clusterName: ""
+
   ## Arguments
   ##
   args:
     - --leader-elect
+
+  ## Extra environment variables for the manager container
+  ##
+  # extraEnv: []
 
   ## Health probes.
   ## The manager serves the liveness (/healthz) and readiness (/readyz) endpoints on this port.
@@ -98,7 +106,7 @@ manager:
 
   ## Termination grace period seconds
   ##
-  terminationGracePeriodSeconds: 10
+  terminationGracePeriodSeconds: 30
 
   ## Custom Deployment labels
   ##
@@ -192,6 +200,43 @@ prometheus:
   ## Custom ServiceMonitor annotations
   ##
   # annotations: {}
+
+  ## PrometheusRule alerting rules for metering health and export monitoring
+  ##
+  rules:
+    enabled: false
+    # namespace: ""
+    # labels: {}
+    # annotations: {}
+    # additionalRules: []
+
+## PodDisruptionBudget for the controller manager
+##
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  # maxUnavailable: 1
+
+## Kubernetes ValidatingAdmissionPolicy protecting ResourceUsage and ResourceUsageSummary ledgers (K8s 1.30+)
+##
+admissionPolicy:
+  enabled: false
+  failurePolicy: Fail
+  validationActions:
+    - Deny
+  exemptUsers: []
+  exemptGroups:
+    - system:masters
+  namespaceSelector: {}
+
+## Grafana dashboard ConfigMap (for Grafana sidecar discovery)
+##
+grafana:
+  dashboard:
+    enabled: false
+    # namespace: ""
+    labels: {}
+    annotations: {}
 
 ## Network policies for controlling traffic flow.
 ## Enable to restrict ingress to the controller manager.

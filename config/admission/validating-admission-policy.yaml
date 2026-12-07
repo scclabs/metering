@@ -1,0 +1,46 @@
+# ValidatingAdmissionPolicy protecting ResourceUsage and ResourceUsageSummary ledgers
+# from unauthorized tenant mutations (requires Kubernetes 1.30+ with admissionregistration.k8s.io/v1).
+#
+# Adjust the controller ServiceAccount username below if deploying into a namespace
+# other than "metering-system" or using a ServiceAccount name other than "metering-controller-manager".
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: metering-protect-usage-records
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - metering.scclabs.dev
+      apiVersions:
+      - v1alpha1
+      operations:
+      - CREATE
+      - UPDATE
+      - DELETE
+      resources:
+      - resourceusages
+      - resourceusages/status
+      - resourceusagesummaries
+      - resourceusagesummaries/status
+  validations:
+  - expression: |-
+      (has(request.userInfo.username) && request.userInfo.username in ["system:serviceaccount:metering-system:metering-controller-manager"]) || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in ["system:masters"])) || (request.operation == 'DELETE' && has(request.userInfo.username) && request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller', 'system:kube-controller-manager'])
+    message: "ResourceUsage and ResourceUsageSummary records are immutable metering ledgers and may only be modified by the metering controller ServiceAccount or exempt administrators."
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: metering-protect-usage-records-binding
+spec:
+  policyName: metering-protect-usage-records
+  validationActions:
+  - Deny

@@ -1,0 +1,71 @@
+{{- $prom := .Values.prometheus | default dict }}
+{{- $rules := $prom.rules | default dict }}
+{{- if $rules.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "metering.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+    {{- with $rules.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- with $rules.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  name: {{ include "metering.resourceName" (dict "suffix" "rules" "context" $) }}
+  namespace: {{ $rules.namespace | default .Release.Namespace }}
+spec:
+  groups:
+  - name: metering.rules
+    rules:
+    - alert: MeteringSyncStalled
+      expr: 'absent(metering_reconcile_duration_seconds_count) or sum(increase(metering_reconcile_duration_seconds_count[15m])) == 0'
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering reconciliation appears stalled"
+        description: "No metering controller reconciliations have been recorded over the past 15 minutes (or metrics are missing)."
+    - alert: MeteringDeletedBufferEvictions
+      expr: 'increase(metering_deleted_buffer_evictions_total[10m]) > 0'
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering deleted-resource snapshot buffer evictions detected"
+        description: "The in-memory deleted resource buffer evicted {{ "{{ $value }}" }} snapshots in the last 10 minutes before final accounting could complete."
+    - alert: MeteringMetricCardinalityOverflow
+      expr: 'increase(metering_metric_cardinality_overflow_total[15m]) > 0'
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering Prometheus metric cardinality limit reached"
+        description: "Metering Prometheus workload/resource label cardinality exceeded its bound in the last 15 minutes; overflow series are aggregated under _overflow."
+    - alert: MeteringExportFailures
+      expr: 'rate(metering_export_total{result="error"}[10m]) > 0'
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Metering export sink failures detected"
+        description: "Metering export attempts to sink {{ "{{ $labels.sink }}" }} are failing over the last 10 minutes."
+    - alert: MeteringHighReconcileErrors
+      expr: 'rate(controller_runtime_reconcile_errors_total{controller=~"resource.*"}[10m]) > 0'
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "High controller reconcile error rate for metering"
+        description: "Controller {{ "{{ $labels.controller }}" }} is experiencing sustained reconciliation errors."
+    {{- with $rules.additionalRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

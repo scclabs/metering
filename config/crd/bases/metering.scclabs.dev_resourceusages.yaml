@@ -38,10 +38,26 @@ spec:
     - jsonPath: .status.windowClosed
       name: Closed
       type: boolean
+    - jsonPath: .spec.meterRef
+      name: Meter
+      priority: 1
+      type: string
     - jsonPath: .status.usage.cpuMilliCoreSeconds
       name: CPUMilliSec
       priority: 1
       type: integer
+    - jsonPath: .status.usage.memoryByteSeconds
+      name: MemByteSec
+      priority: 1
+      type: integer
+    - jsonPath: .status.usage.storageByteSeconds
+      name: StorageByteSec
+      priority: 1
+      type: integer
+    - jsonPath: .status.exported
+      name: Exported
+      priority: 1
+      type: boolean
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -68,6 +84,18 @@ spec:
           spec:
             description: spec defines the immutable identity and window of ResourceUsage
             properties:
+              clusterName:
+                description: ClusterName identifies the source cluster producing this
+                  usage record.
+                type: string
+              exportMaxHoldPeriod:
+                description: ExportMaxHoldPeriod bounds how long an unexported record
+                  is held past TTL expiration.
+                type: string
+              exportRequired:
+                description: ExportRequired indicates whether this record must be
+                  exported before TTL deletion (subject to ExportMaxHoldPeriod).
+                type: boolean
               meterRef:
                 description: MeterRef is the name of the cluster-scoped ResourceMeter
                   policy.
@@ -99,7 +127,7 @@ spec:
                   type: object
                 type: array
               resourceRef:
-                description: ResourceRef identifies the metered Pod or PersistentVolumeClaim
+                description: ResourceRef identifies the metered Kubernetes resource
                   in this Namespace.
                 properties:
                   apiVersion:
@@ -123,6 +151,10 @@ spec:
               retentionPeriod:
                 description: RetentionPeriod snapshots the TTL duration applied once
                   WindowClosed becomes true.
+                type: string
+              sourceNamespace:
+                description: SourceNamespace records the originating tenant Namespace
+                  (especially when archived centrally).
                 type: string
               windowEnd:
                 description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
@@ -162,6 +194,12 @@ spec:
             - windowStart
             - workloadRef
             type: object
+            x-kubernetes-validations:
+            - message: meterRef, resourceRef, windowStart, and windowEnd are immutable
+              rule: self.meterRef == oldSelf.meterRef && self.resourceRef == oldSelf.resourceRef
+                && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd
+            - message: windowEnd must be after windowStart
+              rule: self.windowEnd > self.windowStart
           status:
             description: status defines the observed state of ResourceUsage
             properties:
@@ -259,6 +297,23 @@ spec:
                 description: Dimensions holds extracted metadata labels (from Namespace,
                   Resource, Node, or PVC StorageClass/VolumeMode).
                 type: object
+              exportAttempts:
+                description: ExportAttempts tracks the number of export attempts performed
+                  for this record.
+                format: int32
+                type: integer
+              exported:
+                description: Exported marks whether this sealed record has been successfully
+                  exported to all configured sinks.
+                type: boolean
+              exportedAt:
+                description: ExportedAt records when export completed.
+                format: date-time
+                type: string
+              lastExportError:
+                description: LastExportError records the most recent export error
+                  message, if any.
+                type: string
               lastUpdateTime:
                 description: LastUpdateTime is the wall-clock timestamp of the latest
                   status update.
@@ -301,6 +356,11 @@ spec:
                       byte-seconds.
                     format: int64
                     type: integer
+                  snapshotStorageByteSeconds:
+                    description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
+                      restore size in byte-seconds.
+                    format: int64
+                    type: integer
                   storageByteSeconds:
                     description: StorageByteSeconds accumulates bound PVC storage
                       in byte-seconds.
@@ -315,6 +375,10 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: windowClosed cannot be reverted from true to false
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
+            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:

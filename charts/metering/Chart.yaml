@@ -3,8 +3,8 @@ name: metering
 description: Kubernetes 资源计量算子，基于请求配额统计 CPU、内存、GPU、RDMA 与存储用量并按窗口切片产出账单记录
 type: application
 
-version: 0.2.1
-appVersion: "0.2.1"
+version: 0.4.0
+appVersion: "0.4.0"
 
 home: https://github.com/scclabs/metering
 sources:

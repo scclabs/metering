@@ -67,7 +67,7 @@ func TestDeletedSnapshotRequeuedOnTransientError(t *testing.T) {
 		Spec: corev1.PodSpec{
 			NodeName: "node-1",
 			Containers: []corev1.Container{{
-				Name: "c", Image: "busybox",
+				Name: "c", Image: testFeatImage,
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 				},
@@ -98,13 +98,13 @@ func TestDeletedSnapshotRequeuedOnTransientError(t *testing.T) {
 	}
 	rec.recordDeletedPod(deletedPod, delAt)
 
-	if err := rec.reconcileSinglePodEvent(context.Background(), nsName, deletedPod.Name); err == nil {
+	if err := rec.reconcileSinglePodEvent(context.Background(), cl, nsName, deletedPod.Name); err == nil {
 		t.Fatal("expected transient list error")
 	}
 
 	// Retry after transient error clears must still have the deleted snapshot and seal the window.
 	failList = false
-	if err := rec.reconcileSinglePodEvent(context.Background(), nsName, deletedPod.Name); err != nil {
+	if err := rec.reconcileSinglePodEvent(context.Background(), cl, nsName, deletedPod.Name); err != nil {
 		t.Fatalf("retry reconcileSinglePodEvent failed: %v", err)
 	}
 
