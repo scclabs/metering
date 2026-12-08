@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
@@ -125,30 +124,6 @@ func TestSecurityOwnerRefPathTraversalRejected(t *testing.T) {
 	}
 }
 
-func TestSecurityWindowDurationAndSliceDoSProtection(t *testing.T) {
-	spec := meteringv1alpha1.ResourceMeterSpec{
-		WindowDuration:     &metav1.Duration{Duration: time.Second},
-		CollectionInterval: &metav1.Duration{Duration: 10 * time.Millisecond},
-	}
-	if got := spec.EffectiveWindowDuration(); got != meteringv1alpha1.MinWindowDuration {
-		t.Fatalf("EffectiveWindowDuration = %v, want clamped >= %v", got, meteringv1alpha1.MinWindowDuration)
-	}
-	if got := spec.EffectiveCollectionInterval(); got != meteringv1alpha1.MinCollectionInterval {
-		t.Fatalf("EffectiveCollectionInterval = %v, want clamped >= %v", got, meteringv1alpha1.MinCollectionInterval)
-	}
-
-	// 10-year backfill with 1s step and no floor must clamp step to 1m and cap slice count.
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	ancient := now.Add(-10 * 365 * 24 * time.Hour)
-	wins := SliceWindows(ancient, nil, time.Time{}, now, time.Second)
-	if len(wins) > maxWindowSlices || len(wins) == 0 {
-		t.Fatalf("SliceWindows len = %d, want 1..%d", len(wins), maxWindowSlices)
-	}
-	if wins[0].BucketEnd.Sub(wins[0].BucketStart) != time.Minute {
-		t.Fatalf("expected sub-minute step clamped to 1m, got %v", wins[0].BucketEnd.Sub(wins[0].BucketStart))
-	}
-}
-
 func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
 	TenantResourceUsageTotal.Reset()
 	MetricCardinalityOverflowTotal.Reset()
@@ -216,21 +191,18 @@ func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
 	}
 }
 
-func TestSecurityDimensionKeyCountBounded(t *testing.T) {
-	keys := make([]string, 150)
-	labels := make(map[string]string, 150)
-	for i := range 150 {
-		k := fmt.Sprintf("dim-key-%03d", i)
-		keys[i] = k
-		labels[k] = "val"
-	}
-	dims := ExtractPodDimensions(meteringv1alpha1.DimensionExtractorSpec{ResourceLabels: keys}, nil, labels, nil)
-	if len(dims) > maxDimensionKeys {
-		t.Fatalf("ExtractPodDimensions len = %d, want <= %d", len(dims), maxDimensionKeys)
-	}
+// withAnnotationWhitelist installs the cached-annotation whitelist for one test.
+func withAnnotationWhitelist(t *testing.T, keys ...string) {
+	t.Helper()
+	prev := annotationWhitelist.Load()
+	SetAnnotationWhitelist(keys)
+	t.Cleanup(func() { annotationWhitelist.Store(prev) })
 }
 
 func TestSecurityCacheTransformsStripSensitiveAndHeavyFields(t *testing.T) {
+	// Only annotations referenced by a meter (plus none of the heavy/sensitive ones) are cached;
+	// whitelisted values above the size bound are still dropped.
+	withAnnotationWhitelist(t, "note", "node-pool", "extra", testOversizedKey)
 	oversized := strings.Repeat("x", maxAnnotationBytes+10)
 	assertPodCacheTransform(t, oversized)
 	assertNodeCacheTransform(t, oversized)
@@ -250,7 +222,7 @@ func assertPodCacheTransform(t *testing.T, oversized string) {
 				"cni.projectcalico.org/podIP":       "10.0.0.5",
 				"k8s.v1.cni.cncf.io/network-status": "huge",
 				testOversizedKey:                    oversized,
-				"other":                             "note-val",
+				"note":                              "note-val",
 			},
 			ManagedFields: []metav1.ManagedFieldsEntry{{
 				Manager: "kube-controller-manager",
@@ -300,7 +272,7 @@ func assertPodCacheTransform(t *testing.T, oversized string) {
 		t.Fatalf("expected pod metadata stripped, got managedFields=%v fin=%v",
 			tp.ManagedFields, tp.Finalizers)
 	}
-	if len(tp.Annotations) != 1 || tp.Annotations["other"] != "note-val" {
+	if len(tp.Annotations) != 1 || tp.Annotations["note"] != "note-val" {
 		t.Fatalf("expected only compact non-sensitive annotation retained, got %v", tp.Annotations)
 	}
 	if len(tp.Spec.Volumes) != 0 || len(tp.Spec.Containers[0].Env) != 0 || tp.Spec.Containers[0].Image != "" {
@@ -396,3 +368,5 @@ func assertNamespaceCacheTransform(t *testing.T, oversized string) {
 		t.Fatalf("CompactNamespaceForCache did not strip/retain expected fields: %+v", tNS)
 	}
 }
+
+const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"

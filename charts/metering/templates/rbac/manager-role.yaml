@@ -22,7 +22,6 @@ rules:
   - ""
   resources:
   - persistentvolumes
-  - secrets
   verbs:
   - get
 - apiGroups:
@@ -79,7 +78,6 @@ rules:
   - list
   - patch
   - update
-  - watch
 {{- if dig "nodes" true $features }}
 - apiGroups:
   - ""
@@ -131,3 +129,34 @@ rules:
 {{- with ($rbac.extraRules | default list) }}
 {{ toYaml . }}
 {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+  name: {{ include "metering.resourceName" (dict "suffix" "manager-role" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+  name: {{ include "metering.resourceName" (dict "suffix" "manager-rolebinding" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "metering.resourceName" (dict "suffix" "manager-role" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "metering.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}

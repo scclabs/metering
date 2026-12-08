@@ -371,8 +371,9 @@ spec:
                 type: object
               paused:
                 description: |-
-                  Paused suspends metering for this ResourceMeter when true. Open windows are sealed at the
-                  pause time and no new usage accrues until the meter is resumed.
+                  Paused suspends metering for this ResourceMeter when true. Accrual stops at the pause time,
+                  while already open windows are still sealed at their normal UTC boundary. Accrual resumes at the
+                  time the meter is unpaused.
                 type: boolean
               podPolicy:
                 description: PodPolicy configures Pod start trigger, resource calculation

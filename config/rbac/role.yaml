@@ -21,7 +21,6 @@ rules:
   - ""
   resources:
   - persistentvolumes
-  - secrets
   verbs:
   - get
 - apiGroups:
@@ -78,7 +77,6 @@ rules:
   - list
   - patch
   - update
-  - watch
 - apiGroups:
   - resource.k8s.io
   resources:
@@ -93,3 +91,16 @@ rules:
   - get
   - list
   - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-role
+  namespace: metering-system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get

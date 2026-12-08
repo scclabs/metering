@@ -186,7 +186,8 @@ func syncRBAC(roleFile, dst string) error {
 	b.WriteString("{{- $features := $rbac.features | default dict }}\n")
 	b.WriteString("apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  labels:\n")
 	b.WriteString("    {{- include \"metering.labels\" . | nindent 4 }}\n")
-	fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n", clusterRole.Metadata.Name)
+	fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n",
+		clusterRole.Metadata.Name)
 	b.WriteString("rules:\n")
 	if err := writeRules(&b, base); err != nil {
 		return err
@@ -212,18 +213,22 @@ func syncRBAC(roleFile, dst string) error {
 		// Namespaced Roles (e.g. `secrets get`) are always scoped to the release (controller) namespace.
 		b.WriteString("---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  labels:\n")
 		b.WriteString("    {{- include \"metering.labels\" . | nindent 4 }}\n")
-		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n", r.Metadata.Name)
+		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n",
+			r.Metadata.Name)
 		b.WriteString("  namespace: {{ .Release.Namespace }}\nrules:\n")
 		if err := writeRules(&b, r.Rules); err != nil {
 			return err
 		}
 		b.WriteString("---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  labels:\n")
 		b.WriteString("    {{- include \"metering.labels\" . | nindent 4 }}\n")
-		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n", r.Metadata.Name+"binding")
+		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n",
+			r.Metadata.Name+"binding")
 		b.WriteString("  namespace: {{ .Release.Namespace }}\n")
 		b.WriteString("roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n")
-		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n", r.Metadata.Name)
-		b.WriteString("subjects:\n- kind: ServiceAccount\n  name: {{ include \"metering.serviceAccountName\" . }}\n  namespace: {{ .Release.Namespace }}\n")
+		fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n",
+			r.Metadata.Name)
+		b.WriteString("subjects:\n- kind: ServiceAccount\n")
+		b.WriteString("  name: {{ include \"metering.serviceAccountName\" . }}\n  namespace: {{ .Release.Namespace }}\n")
 	}
 	return writeIfChanged(dst, b.Bytes())
 }
@@ -242,7 +247,9 @@ func splitFeatureRules(rules []rbacv1.PolicyRule) ([]rbacv1.PolicyRule, map[stri
 				for _, f := range features {
 					if f.group == g && f.resource == res {
 						if len(r.APIGroups) != 1 {
-							return nil, nil, fmt.Errorf("feature resource %q appears in a multi-group rule %v; split the +kubebuilder:rbac marker", res, r.APIGroups)
+							return nil, nil, fmt.Errorf(
+								"feature resource %q appears in a multi-group rule %v; split the +kubebuilder:rbac marker",
+								res, r.APIGroups)
 						}
 						name = f.name
 					}

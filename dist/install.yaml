@@ -375,8 +375,9 @@ spec:
                 type: object
               paused:
                 description: |-
-                  Paused suspends metering for this ResourceMeter when true. Open windows are sealed at the
-                  pause time and no new usage accrues until the meter is resumed.
+                  Paused suspends metering for this ResourceMeter when true. Accrual stops at the pause time,
+                  while already open windows are still sealed at their normal UTC boundary. Accrual resumes at the
+                  time the meter is unpaused.
                 type: boolean
               podPolicy:
                 description: PodPolicy configures Pod start trigger, resource calculation
@@ -1562,6 +1563,19 @@ rules:
   - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: metering-manager-role
+  namespace: metering-system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: metering-manager-role
@@ -1583,7 +1597,6 @@ rules:
   - ""
   resources:
   - persistentvolumes
-  - secrets
   verbs:
   - get
 - apiGroups:
@@ -1640,7 +1653,6 @@ rules:
   - list
   - patch
   - update
-  - watch
 - apiGroups:
   - resource.k8s.io
   resources:
@@ -1892,7 +1904,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: manager-role
+  name: metering-manager-role
 subjects:
 - kind: ServiceAccount
   name: metering-controller-manager

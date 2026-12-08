@@ -456,7 +456,15 @@ func podEndTime(pod *corev1.Pod, start time.Time, deletedAt *time.Time, isTermin
 			t := pod.DeletionTimestamp.UTC()
 			end = &t
 		default:
+			// Evicted/Failed Pods without terminated container states: use the observed failure
+			// transition (Ready=False / DisruptionTarget) instead of collapsing usage to zero.
 			t := start
+			for i := range pod.Status.Conditions {
+				c := &pod.Status.Conditions[i]
+				if (c.Type == corev1.PodReady || c.Type == corev1.DisruptionTarget) && c.LastTransitionTime.UTC().After(t) {
+					t = c.LastTransitionTime.UTC()
+				}
+			}
 			end = &t
 		}
 		if end.Before(start) {

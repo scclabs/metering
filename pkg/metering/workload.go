@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,9 @@ import (
 const (
 	maxOwnerClimbDepth = 5
 	maxOwnerCacheSize  = 16384
+	// negativeOwnerTTL bounds how long Forbidden/NotFound owner lookups are cached, so RBAC
+	// grants or late-created owners are picked up without a restart.
+	negativeOwnerTTL = 10 * time.Minute
 )
 
 type ownerCacheKey struct {
@@ -53,6 +57,7 @@ type visitKey struct {
 }
 
 type parentEntry struct {
+	exp            time.Time
 	parent         *metav1.OwnerReference
 	labels         map[string]string
 	annotations    map[string]string
@@ -60,6 +65,7 @@ type parentEntry struct {
 }
 
 type resolvedChainEntry struct {
+	exp            time.Time
 	workloadRef    meteringv1alpha1.ObjectReference
 	chain          []meteringv1alpha1.ObjectReference
 	labels         map[string]string
@@ -145,6 +151,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 	cacheable := canCache
 	var rootLabels, rootAnnotations map[string]string
 	var forbiddenOwner *metav1.OwnerReference
+	var negativeExp time.Time
 
 	for depth := 0; cur != nil && depth < maxOwnerClimbDepth; depth++ {
 		if isInvalidOwnerRef(cur) {
@@ -178,6 +185,9 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		if entry.forbiddenOwner != nil {
 			forbiddenOwner = entry.forbiddenOwner
 		}
+		if !entry.exp.IsZero() && (negativeExp.IsZero() || entry.exp.Before(negativeExp)) {
+			negativeExp = entry.exp
+		}
 		cur = entry.parent
 	}
 
@@ -187,6 +197,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 	workloadRef := chain[len(chain)-1]
 	if cacheable {
 		r.storeResolved(rootKey, resolvedChainEntry{
+			exp:            negativeExp,
 			workloadRef:    workloadRef,
 			chain:          slices.Clone(chain),
 			labels:         maps.Clone(rootLabels),
@@ -228,14 +239,14 @@ func (r *WorkloadResolver) lookupParentOwner(
 		// When the parent is a custom CRD outside RBAC scope (Forbidden/NoMatch) or already deleted (NotFound),
 		// gracefully treat the current owner as the resolved top-level root and cache that terminal decision.
 		if apierrors.IsForbidden(err) {
-			entry := parentEntry{forbiddenOwner: cloneOwnerRef(owner)}
+			entry := parentEntry{forbiddenOwner: cloneOwnerRef(owner), exp: time.Now().Add(negativeOwnerTTL)}
 			if owner.UID != "" {
 				r.storeParent(cacheKey, entry)
 			}
 			return entry, true
 		}
 		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
-			entry := parentEntry{}
+			entry := parentEntry{exp: time.Now().Add(negativeOwnerTTL)}
 			if owner.UID != "" {
 				r.storeParent(cacheKey, entry)
 			}
@@ -256,7 +267,7 @@ func (r *WorkloadResolver) lookupParentOwner(
 	entry := parentEntry{
 		parent:      cloneOwnerRef(pickControllerOwner(metaObj.OwnerReferences)),
 		labels:      sanitizeLabels(metaObj.Labels),
-		annotations: compactAnnotations(metaObj.Annotations),
+		annotations: projectAnnotations(metaObj.Annotations),
 	}
 	if owner.UID != "" {
 		r.storeParent(cacheKey, entry)
@@ -267,14 +278,14 @@ func (r *WorkloadResolver) lookupParentOwner(
 func (r *WorkloadResolver) lookupParent(key ownerCacheKey) (parentEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if v, ok := r.parentCurr[key]; ok {
-		return v, true
+	v, ok := r.parentCurr[key]
+	if !ok && r.parentPrev != nil {
+		v, ok = r.parentPrev[key]
 	}
-	if r.parentPrev != nil {
-		v, ok := r.parentPrev[key]
-		return v, ok
+	if ok && !v.exp.IsZero() && time.Now().After(v.exp) {
+		return parentEntry{}, false
 	}
-	return parentEntry{}, false
+	return v, ok
 }
 
 func (r *WorkloadResolver) storeParent(key ownerCacheKey, entry parentEntry) {
@@ -293,14 +304,14 @@ func (r *WorkloadResolver) storeParent(key ownerCacheKey, entry parentEntry) {
 func (r *WorkloadResolver) lookupResolved(key ownerCacheKey) (resolvedChainEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if v, ok := r.resolvedCurr[key]; ok {
-		return v, true
+	v, ok := r.resolvedCurr[key]
+	if !ok && r.resolvedPrev != nil {
+		v, ok = r.resolvedPrev[key]
 	}
-	if r.resolvedPrev != nil {
-		v, ok := r.resolvedPrev[key]
-		return v, ok
+	if ok && !v.exp.IsZero() && time.Now().After(v.exp) {
+		return resolvedChainEntry{}, false
 	}
-	return resolvedChainEntry{}, false
+	return v, ok
 }
 
 func (r *WorkloadResolver) storeResolved(key ownerCacheKey, entry resolvedChainEntry) {

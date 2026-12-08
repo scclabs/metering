@@ -27,7 +27,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,7 +91,7 @@ func section(t *testing.T, doc, title string) string {
 func tableKeys(text string) map[string]string {
 	re := regexp.MustCompile("^\\|\\s*`([^`]+)`\\s*\\|([^|]*)\\|")
 	out := map[string]string{}
-	for _, l := range strings.Split(text, "\n") {
+	for l := range strings.SplitSeq(text, "\n") {
 		if m := re.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
 			out[m[1]] = strings.TrimSpace(m[2])
 		}
@@ -108,7 +107,7 @@ func diff(t *testing.T, what string, want, got map[string]bool) {
 			missing = append(missing, k)
 		}
 	}
-	sort.Strings(missing)
+	slices.Sort(missing)
 	if len(missing) > 0 {
 		t.Errorf("%s:\n  %s", what, strings.Join(missing, "\n  "))
 	}
@@ -219,8 +218,8 @@ func TestManagerFlagsDocumented(t *testing.T) {
 	rows := tableKeys(doc)
 	docFlags := map[string]bool{}
 	for k := range rows {
-		if strings.HasPrefix(k, "--") {
-			docFlags[strings.TrimPrefix(k, "--")] = true
+		if name, ok := strings.CutPrefix(k, "--"); ok {
+			docFlags[name] = true
 		}
 	}
 	flags := codeFlags(t)

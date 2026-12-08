@@ -39,6 +39,7 @@ const (
 	metricNamespace           = "metering"
 	labelCluster              = "cluster"
 	labelMeter                = "meter"
+	labelResult               = "result"
 	labelResourceKind         = "resource_kind"
 	unitByteSeconds           = "byte_seconds"
 	unitMillicoreSeconds      = "millicore_seconds"
@@ -126,7 +127,7 @@ var (
 			Help:      "Duration of metering controller reconciliations in seconds.",
 			Buckets:   prometheus.DefBuckets,
 		},
-		[]string{"controller", "result"},
+		[]string{"controller", labelResult},
 	)
 
 	// ExportTotal counts sealed record export attempts per cluster, meter, sink, and outcome.
@@ -136,7 +137,7 @@ var (
 			Name:      "export_total",
 			Help:      "Total metering export operations by cluster, meter, sink, and result.",
 		},
-		[]string{labelCluster, labelMeter, "sink", "result"},
+		[]string{labelCluster, labelMeter, "sink", labelResult},
 	)
 
 	// ExportDurationSeconds observes external sink export latency in seconds.
@@ -160,11 +161,60 @@ var (
 		[]string{labelCluster, labelMeter},
 	)
 
+	// EngineSealDurationSeconds observes the latency of boundary seal passes.
+	EngineSealDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: metricNamespace,
+			Name:      "engine_seal_duration_seconds",
+			Help:      "Duration of in-memory engine window boundary seal passes in seconds.",
+			Buckets:   prometheus.DefBuckets,
+		},
+		[]string{labelMeter},
+	)
+
+	// LedgerWritesTotal counts API writes performed by the ledger writer by object type and result.
+	LedgerWritesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "ledger_writes_total",
+			Help:      "Total ledger API writes by record type, operation, and result.",
+		},
+		[]string{"type", "op", labelResult},
+	)
+
+	// ExportQueueDepth reports the number of sealed records waiting for export.
+	ExportQueueDepth = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace,
+		Name:      "export_queue_depth",
+		Help:      "Number of sealed records queued for export.",
+	})
+
+	// ExportDroppedTotal counts records dropped because the export queue was full or retries were exhausted.
+	ExportDroppedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "export_dropped_total",
+			Help:      "Total records dropped from the in-memory export queue.",
+		},
+		[]string{labelMeter, "reason"},
+	)
+
+	// UsageSaturatedTotal counts usage arithmetic clamped at the int64 maximum.
+	UsageSaturatedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricNamespace,
+		Name:      "usage_saturated_total",
+		Help:      "Total usage arithmetic operations clamped at the int64 maximum instead of wrapping.",
+	})
+
 	metricGuardMu     sync.Mutex
 	trackedWorkloads  = make(map[string]struct{})
 	trackedExtNames   = make(map[string]struct{})
 	maxMetricWorkload = defaultMaxMetricWorkloads
+	guardResetAt      = time.Now()
 )
+
+// metricGuardRecycle is the minimum interval between cardinality guard resets once the cap is hit.
+const metricGuardRecycle = time.Hour
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
@@ -179,6 +229,11 @@ func init() {
 		ExportTotal,
 		ExportDurationSeconds,
 		RollupSummariesTotal,
+		EngineSealDurationSeconds,
+		LedgerWritesTotal,
+		ExportQueueDepth,
+		ExportDroppedTotal,
+		UsageSaturatedTotal,
 	)
 }
 
@@ -205,6 +260,13 @@ func boundMetricLabels(
 	if _, ok := trackedWorkloads[key]; ok {
 		metricGuardMu.Unlock()
 		return c, m, ns, wk, wn
+	}
+	if len(trackedWorkloads) >= maxMetricWorkload && time.Since(guardResetAt) >= metricGuardRecycle {
+		// Recycle the guard (dropping its series, i.e. a counter reset) instead of locking new
+		// workloads out of their own series forever; the series count stays bounded by the cap.
+		clear(trackedWorkloads)
+		TenantResourceUsageTotal.Reset()
+		guardResetAt = time.Now()
 	}
 	if len(trackedWorkloads) < maxMetricWorkload {
 		trackedWorkloads[key] = struct{}{}
@@ -355,4 +417,33 @@ func ObserveExportDuration(sink string, d time.Duration) {
 // RecordRollupSummary increments RollupSummariesTotal for cluster and meter.
 func RecordRollupSummary(cluster, meter string) {
 	RollupSummariesTotal.WithLabelValues(sanitizeClusterLabel(cluster), SanitizeLabelValue(meter)).Inc()
+}
+
+// DeleteMeterMetrics removes every per-meter series of a paused or deleted meter.
+func DeleteMeterMetrics(meter string) {
+	m := prometheus.Labels{labelMeter: SanitizeLabelValue(meter)}
+	TenantResourceUsageTotal.DeletePartialMatch(m)
+	OpenWindowsGauge.DeletePartialMatch(m)
+	TrackedResourcesGauge.DeletePartialMatch(m)
+	WindowsSealedTotal.DeletePartialMatch(m)
+	ExportTotal.DeletePartialMatch(m)
+	RollupSummariesTotal.DeletePartialMatch(m)
+	EngineSealDurationSeconds.DeletePartialMatch(m)
+	ExportDroppedTotal.DeletePartialMatch(m)
+	prefix := "|" + m[labelMeter] + "|"
+	metricGuardMu.Lock()
+	for k := range trackedWorkloads {
+		if strings.Contains(k, prefix) {
+			delete(trackedWorkloads, k)
+		}
+	}
+	metricGuardMu.Unlock()
+}
+
+// Result maps an error to the "success"/"error" metric label value.
+func Result(err error) string {
+	if err != nil {
+		return "error"
+	}
+	return "success"
 }

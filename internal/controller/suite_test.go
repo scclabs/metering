@@ -39,20 +39,6 @@ import (
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
-const (
-	testMeterName      = "cluster-default"
-	testKindPod        = "Pod"
-	testKindDeployment = "Deployment"
-	testAppsV1         = "apps/v1"
-	testAppLabelKey    = "app"
-	testFalseStr       = "false"
-	testGPUResource    = "nvidia.com/gpu"
-	testInstTypeVal    = "gpu.h100.8x"
-	testGPUProdVal     = "NVIDIA-H100-80GB"
-	testVLLMLabel      = "vllm"
-	testTeamLabel      = "team"
-)
-
 var (
 	ctx       context.Context
 	cancel    context.CancelFunc

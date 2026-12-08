@@ -393,7 +393,7 @@ type RollupSpec struct {
 // or DefaultRollupWindowDuration (24h).
 func (r *RollupSpec) EffectiveWindowDuration() time.Duration {
 	if r != nil && r.WindowDuration != nil && r.WindowDuration.Duration > 0 {
-		return min(max(r.WindowDuration.Duration.Truncate(time.Second), MinWindowDuration), MaxRollupWindowDuration)
+		return min(max(r.WindowDuration.Truncate(time.Second), MinWindowDuration), MaxRollupWindowDuration)
 	}
 	return DefaultRollupWindowDuration
 }
@@ -501,8 +501,9 @@ type ResourceMeterSpec struct {
 	// +optional
 	Selector ResourceSelector `json:"selector,omitempty"`
 
-	// Paused suspends metering for this ResourceMeter when true. Open windows are sealed at the
-	// pause time and no new usage accrues until the meter is resumed.
+	// Paused suspends metering for this ResourceMeter when true. Accrual stops at the pause time,
+	// while already open windows are still sealed at their normal UTC boundary. Accrual resumes at the
+	// time the meter is unpaused.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
@@ -554,7 +555,7 @@ type ResourceMeterSpec struct {
 // in-memory callers deterministic.
 func (s *ResourceMeterSpec) EffectiveWindowDuration() time.Duration {
 	if s.WindowDuration != nil {
-		d := s.WindowDuration.Duration.Truncate(time.Second)
+		d := s.WindowDuration.Truncate(time.Second)
 		if d >= MinWindowDuration && d <= MaxWindowDuration && MaxWindowDuration%d == 0 {
 			return d
 		}

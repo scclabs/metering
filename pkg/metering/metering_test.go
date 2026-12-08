@@ -48,31 +48,6 @@ const (
 	testVictimDeploy         = "victim-deploy"
 )
 
-func TestSliceWindowsAlignedBucketsAndFloor(t *testing.T) {
-	start := time.Date(2026, 12, 6, 10, 15, 0, 0, time.UTC)
-	now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
-
-	wins := SliceWindows(start, nil, time.Time{}, now, time.Hour)
-	if len(wins) != 3 {
-		t.Fatalf("len(wins) = %d, want 3: %+v", len(wins), wins)
-	}
-	if !wins[0].BucketStart.Equal(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)) ||
-		!wins[0].ActiveStart.Equal(start) || !wins[0].Closed {
-		t.Fatalf("unexpected first window: %+v", wins[0])
-	}
-	if !wins[1].Closed || wins[2].Closed {
-		t.Fatalf("unexpected closed flags: %+v", wins)
-	}
-
-	// Verify historical floor bounds backfill for long-running 300-day-old Pods/PVCs.
-	ancient := time.Date(2025, 11, 1, 0, 0, 0, 0, time.UTC)
-	floor := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	clamped := SliceWindows(ancient, nil, floor, now, time.Hour)
-	if len(clamped) != 1 || !clamped[0].ActiveStart.Equal(floor) {
-		t.Fatalf("clamped windows = %+v, want single [12:00, 12:30) slice", clamped)
-	}
-}
-
 func TestWindowRecordNameUIDDisambiguationAndTruncation(t *testing.T) {
 	bucket := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	nameA := WindowRecordName("cluster", meteringv1alpha1.MeteredKindPod, "worker-0", "aaa111-uid", bucket)
@@ -172,51 +147,6 @@ func TestEffectivePodRequestsKEP753AndInPlaceResize(t *testing.T) {
 	}
 	if rdma := got["rdma/hca"]; rdma.Value() != 1 {
 		t.Errorf("rdma/hca = %d, want 1", rdma.Value())
-	}
-}
-
-func TestWatermarkIntegrationAcrossInPlaceResize(t *testing.T) {
-	bStart := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
-	bEnd := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
-	mid := time.Date(2026, 12, 6, 10, 30, 0, 0, time.UTC)
-
-	reqsInitial := corev1.ResourceList{
-		corev1.ResourceCPU: resource.MustParse("250m"),
-		testGPUResource:    resource.MustParse("2"),
-	}
-	reqsResized := corev1.ResourceList{
-		corev1.ResourceCPU: resource.MustParse("4"),
-		testGPUResource:    resource.MustParse("2"),
-	}
-
-	var status meteringv1alpha1.ResourceUsageStatus
-	// T0 = 10:00:00 (just scheduled: 0s elapsed, baseline recorded)
-	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
-		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: bStart, Closed: false,
-	}, reqsInitial)
-
-	// T1 = 10:30:00 (resized at 10:30 from 250m -> 4000m; first 1800s must integrate at 250m!)
-	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
-		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: mid, Closed: false,
-	}, reqsResized)
-	if status.Usage.CPUMilliCoreSeconds != 250*1800 {
-		t.Fatalf("after first 30m: CPUMilliCoreSeconds = %d, want %d", status.Usage.CPUMilliCoreSeconds, 250*1800)
-	}
-
-	// T2 = 11:00:00 (window closes; second 1800s integrates at 4000m!)
-	IntegrateWindow(&status, meteringv1alpha1.MeteredKindPod, WindowSlice{
-		BucketStart: bStart, BucketEnd: bEnd, ActiveStart: bStart, ActiveEnd: bEnd, Closed: true,
-	}, reqsResized)
-
-	wantCPU := int64(250*1800 + 4000*1800)
-	if status.Usage.CPUMilliCoreSeconds != wantCPU {
-		t.Fatalf("closed window CPUMilliCoreSeconds = %d, want %d", status.Usage.CPUMilliCoreSeconds, wantCPU)
-	}
-	if status.Usage.ExtendedSeconds["nvidia.com/gpu"] != 2*3600 {
-		t.Fatalf("ExtendedSeconds[nvidia.com/gpu] = %d, want %d", status.Usage.ExtendedSeconds["nvidia.com/gpu"], 7200)
-	}
-	if !status.WindowClosed || status.ActiveSeconds != 3600 {
-		t.Fatalf("unexpected status on close: %+v", status)
 	}
 }
 

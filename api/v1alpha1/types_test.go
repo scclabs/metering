@@ -202,14 +202,14 @@ func TestRollupSpecHelpers(t *testing.T) {
 	custom := &RollupSpec{
 		Enabled:         true,
 		WindowDuration:  &smallWin,
-		GroupBy:         []RollupGroupBy{RollupGroupByNamespace, RollupGroupByResourceKind},
+		GroupBy:         []RollupGroupBy{RollupGroupByResourceKind, RollupGroupByResourceKind},
 		RetentionPeriod: &zeroTTL,
 	}
 	if got := custom.EffectiveWindowDuration(); got != MinWindowDuration {
 		t.Fatalf("clamped EffectiveWindowDuration() = %v, want %v", got, MinWindowDuration)
 	}
-	if got := custom.EffectiveGroupBy(); !slices.Equal(got, []RollupGroupBy{RollupGroupByNamespace, RollupGroupByResourceKind}) {
-		t.Fatalf("custom EffectiveGroupBy() = %v, want [Namespace ResourceKind]", got)
+	if got := custom.EffectiveGroupBy(); !slices.Equal(got, []RollupGroupBy{RollupGroupByResourceKind}) {
+		t.Fatalf("custom EffectiveGroupBy() = %v, want [ResourceKind]", got)
 	}
 	if got := custom.EffectiveRetentionPeriod(); got != 0 {
 		t.Fatalf("zero EffectiveRetentionPeriod() = %v, want 0", got)
