@@ -55,6 +55,7 @@ make build-cli
 | [docs/crd.md](docs/crd.md) | `ResourceMeter`、`ResourceUsage` 与 `ResourceUsageSummary` 字段参考、CEL 校验保证、标准标签与 TTL 导出保持语义 |
 | [docs/deployment.md](docs/deployment.md) | Helm / Kustomize 安装、Chart 参数、命令行参数、`kubectl-metering` CLI 与 Prometheus 自监控指标参考 |
 | [docs/development.md](docs/development.md) | 项目结构、开发测试与 CLI 构建命令、生成物与 Helm Chart 同步约束及发布流程 |
+| [docs/implementation-plan.md](docs/implementation-plan.md) | 极简解耦、万倍级性能/降耗/规模引擎演进、接口文档一致性治理与零缺陷零信任安全实施方案 |
 
 ## 许可证
 

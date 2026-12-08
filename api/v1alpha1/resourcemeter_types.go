@@ -39,8 +39,8 @@ const (
 
 	DefaultWindowDuration        = time.Hour
 	MinWindowDuration            = time.Minute
-	DefaultCollectionInterval    = time.Minute
-	MinCollectionInterval        = 10 * time.Second
+	MaxWindowDuration            = 24 * time.Hour
+	MaxRollupWindowDuration      = 720 * time.Hour
 	DefaultRetentionPeriod       = 168 * time.Hour
 	DefaultTenantNamespaceLabel  = "metering.scclabs.dev/tenant-namespace"
 	DefaultExportMaxHoldPeriod   = 24 * time.Hour
@@ -48,13 +48,29 @@ const (
 	DefaultRollupRetentionPeriod = 720 * time.Hour
 )
 
-// DefaultExcludedNamespaces lists system namespaces skipped when ExcludeNamespaces is nil.
-var DefaultExcludedNamespaces = []string{
+// ProtectedSystemNamespaces are never metered, even when listed explicitly in Selector.Namespaces.
+// The controller additionally protects its own Namespace (POD_NAMESPACE) at runtime.
+var ProtectedSystemNamespaces = []string{
 	"kube-system",
 	"kube-public",
 	"kube-node-lease",
 	"metering-system",
 }
+
+// LedgerMode selects which ledger objects are persisted into etcd when windows are sealed.
+// +kubebuilder:validation:Enum=PerResourceOnSeal;SummaryOnly;StreamOnly
+type LedgerMode string
+
+const (
+	// LedgerModePerResourceOnSeal persists one sealed ResourceUsage per resource and window (default).
+	// Mid-window integration happens in memory with zero etcd writes.
+	LedgerModePerResourceOnSeal LedgerMode = "PerResourceOnSeal"
+	// LedgerModeSummaryOnly persists only ResourceUsageSummary records; per-resource
+	// windows are streamed to export sinks.
+	LedgerModeSummaryOnly LedgerMode = "SummaryOnly"
+	// LedgerModeStreamOnly persists no ledger objects; sealed windows are streamed to export sinks only.
+	LedgerModeStreamOnly LedgerMode = "StreamOnly"
+)
 
 // PodStartPolicy defines when a Pod begins accruing metered usage.
 // +kubebuilder:validation:Enum=Scheduled;Running
@@ -157,21 +173,24 @@ const (
 	ExportFormatFOCUS       ExportFormat = "focus"
 )
 
-// SecretRef references a Kubernetes Secret containing sink credentials.
+// SecretRef references a Kubernetes Secret in the controller's own Namespace.
+// Cross-namespace references are intentionally unsupported: the controller can only read
+// Secrets in its own Namespace through a Namespaced Role.
 type SecretRef struct {
-	// Name of the Secret.
+	// Name of the Secret in the controller Namespace.
 	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
-
-	// Namespace of the Secret (optional; defaults to the controller pod namespace).
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
 }
 
 // WebhookSinkSpec configures HTTP webhook export for sealed usage records.
 type WebhookSinkSpec struct {
-	// URL is the target HTTP/HTTPS endpoint receiving exported records.
+	// URL is the target HTTPS endpoint receiving exported records. Plain http:// URLs are
+	// rejected at runtime unless the controller runs with --export-allow-insecure-http.
 	// +required
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self.startsWith('https://') || self.startsWith('http://')",message="url must use the https:// (or explicitly allowed http://) scheme"
 	URL string `json:"url"`
 
 	// Format selects the payload serialization format (json, cloudevents, or focus).
@@ -179,11 +198,16 @@ type WebhookSinkSpec struct {
 	// +kubebuilder:default="json"
 	Format ExportFormat `json:"format,omitempty"`
 
-	// Headers specifies additional static HTTP headers sent with each request.
+	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
+	// Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
+	// Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
 	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host']) && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, routing, or cloud metadata headers"
 	Headers map[string]string `json:"headers,omitempty"`
 
-	// SecretRef optionally references a Secret providing bearerToken and/or hmacSecret keys.
+	// SecretRef optionally references a Secret (in the controller Namespace) providing
+	// the bearerToken and/or hmacSecret keys.
 	// +optional
 	SecretRef *SecretRef `json:"secretRef,omitempty"`
 
@@ -223,9 +247,10 @@ type S3SinkSpec struct {
 	// +kubebuilder:default="json"
 	Format ExportFormat `json:"format,omitempty"`
 
-	// SecretRef references a Secret providing accessKeyId, secretAccessKey, and optional sessionToken.
-	// +optional
-	SecretRef SecretRef `json:"secretRef,omitzero"`
+	// SecretRef references a Secret (in the controller Namespace) providing the
+	// accessKeyId, secretAccessKey, and optional sessionToken keys.
+	// +required
+	SecretRef SecretRef `json:"secretRef"`
 
 	// Timeout overrides the S3 HTTP PUT timeout.
 	// +optional
@@ -233,9 +258,13 @@ type S3SinkSpec struct {
 }
 
 // FileSinkSpec configures local directory JSONL export for sealed usage records.
+// The sink is disabled unless the controller runs with --export-file-root; Directory is
+// resolved inside that root through an os.Root sandbox.
 type FileSinkSpec struct {
-	// Directory is the base filesystem path where partitioned JSONL files are written.
+	// Directory is the relative sub-directory under --export-file-root where partitioned JSONL files are written.
 	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
 	Directory string `json:"directory"`
 
 	// Format selects the payload serialization format (json, cloudevents, or focus).
@@ -267,6 +296,7 @@ type ExportSpec struct {
 	// (defaults to 24h when omitted or <= 0).
 	// +optional
 	// +kubebuilder:default="24h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="exportMaxHoldPeriod must be non-negative"
 	ExportMaxHoldPeriod *metav1.Duration `json:"exportMaxHoldPeriod,omitempty"`
 
 	// IncludeSummaries exports ResourceUsageSummary records in addition to ResourceUsage records when true.
@@ -302,12 +332,12 @@ func (e *ExportSpec) EffectiveExportMaxHoldPeriod() time.Duration {
 	return e.ExportMaxHoldPeriod.Duration
 }
 
-// RollupGroupBy defines grouping keys when aggregating ResourceUsage into ResourceUsageSummary.
-// +kubebuilder:validation:Enum=Namespace;Workload;ResourceKind
+// RollupGroupBy defines grouping keys when aggregating sealed windows into ResourceUsageSummary.
+// Summaries are always scoped to the tenant Namespace; an empty list yields one summary per Namespace.
+// +kubebuilder:validation:Enum=Workload;ResourceKind
 type RollupGroupBy string
 
 const (
-	RollupGroupByNamespace    RollupGroupBy = "Namespace"
 	RollupGroupByWorkload     RollupGroupBy = "Workload"
 	RollupGroupByResourceKind RollupGroupBy = "ResourceKind"
 )
@@ -318,15 +348,19 @@ type RollupSpec struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 
-	// WindowDuration is the rollup UTC bucket size (defaults to 24h).
+	// WindowDuration is the rollup UTC bucket size (defaults to 24h). It must be a whole multiple of
+	// the ResourceMeter windowDuration and between 1m and 720h.
 	// +optional
 	// +kubebuilder:default="24h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('720h')",message="rollup.windowDuration must be between 1m and 720h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 
-	// GroupBy defines the dimensions used to group source ResourceUsage records (defaults to ["Workload"]).
+	// GroupBy defines the keys used to group sealed windows inside each tenant Namespace
+	// (defaults to ["Workload"]; an explicit empty list produces one summary per Namespace).
 	// +optional
 	// +kubebuilder:default={"Workload"}
-	GroupBy []RollupGroupBy `json:"groupBy,omitempty"`
+	// +listType=set
+	GroupBy []RollupGroupBy `json:"groupBy"`
 
 	// DimensionKeys restricts which dimension keys are propagated into ResourceUsageSummary records.
 	// +optional
@@ -336,30 +370,32 @@ type RollupSpec struct {
 	// (defaults to 720h; set to "0s" to disable automatic deletion).
 	// +optional
 	// +kubebuilder:default="720h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="rollup.retentionPeriod must be non-negative"
 	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
-
-	// CompactSourceAfterRollup marks source ResourceUsage records eligible for earlier compaction once rolled up.
-	// +optional
-	CompactSourceAfterRollup bool `json:"compactSourceAfterRollup,omitempty"`
 }
 
-// EffectiveWindowDuration returns WindowDuration (clamped to >= MinWindowDuration) or DefaultRollupWindowDuration (24h).
+// EffectiveWindowDuration returns WindowDuration clamped to [MinWindowDuration, MaxRollupWindowDuration]
+// or DefaultRollupWindowDuration (24h).
 func (r *RollupSpec) EffectiveWindowDuration() time.Duration {
 	if r != nil && r.WindowDuration != nil && r.WindowDuration.Duration > 0 {
-		if r.WindowDuration.Duration < MinWindowDuration {
-			return MinWindowDuration
-		}
-		return r.WindowDuration.Duration
+		return min(max(r.WindowDuration.Duration.Truncate(time.Second), MinWindowDuration), MaxRollupWindowDuration)
 	}
 	return DefaultRollupWindowDuration
 }
 
-// EffectiveGroupBy returns GroupBy or defaults to [RollupGroupByWorkload].
+// EffectiveGroupBy returns GroupBy; nil defaults to [RollupGroupByWorkload] while an explicit
+// empty list means Namespace-level summaries. Unknown values are dropped and duplicates removed.
 func (r *RollupSpec) EffectiveGroupBy() []RollupGroupBy {
-	if r == nil || len(r.GroupBy) == 0 {
+	if r == nil || r.GroupBy == nil {
 		return []RollupGroupBy{RollupGroupByWorkload}
 	}
-	return slices.Clone(r.GroupBy)
+	out := make([]RollupGroupBy, 0, 2)
+	for _, g := range []RollupGroupBy{RollupGroupByWorkload, RollupGroupByResourceKind} {
+		if slices.Contains(r.GroupBy, g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 // EffectiveRetentionPeriod returns RetentionPeriod; nil defaults to 720h, while explicit <= 0 disables TTL cleanup.
@@ -420,11 +456,13 @@ type ResourceSelector struct {
 	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
 
 	// Namespaces restricts metering to an explicit allowlist of Namespace names when non-empty.
+	// ProtectedSystemNamespaces and the controller Namespace are never metered, even if listed here.
 	// +optional
 	Namespaces []string `json:"namespaces,omitempty"`
 
-	// ExcludeNamespaces skips system or unmanaged Namespaces.
-	// Defaults to ["kube-system", "kube-public", "kube-node-lease", "metering-system"] when omitted.
+	// ExcludeNamespaces skips additional unmanaged Namespaces. The protected system Namespaces
+	// (kube-system, kube-public, kube-node-lease, metering-system and the controller Namespace)
+	// are always excluded regardless of this list.
 	// +optional
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
 
@@ -440,34 +478,35 @@ type ResourceSelector struct {
 
 // ResourceMeterSpec defines the desired cluster-wide metering policy.
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.windowDuration) && !has(self.windowDuration)) || (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration) == duration(oldSelf.windowDuration))",message="windowDuration is immutable once set"
+// +kubebuilder:validation:XValidation:rule="!has(self.rollup) || !has(self.rollup.windowDuration) || duration(self.rollup.windowDuration).getSeconds() % (has(self.windowDuration) ? duration(self.windowDuration).getSeconds() : 3600) == 0",message="rollup.windowDuration must be a whole multiple of windowDuration"
+// +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'SummaryOnly' || (has(self.rollup) && has(self.rollup.enabled) && self.rollup.enabled)",message="ledgerMode SummaryOnly requires rollup.enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'StreamOnly' || (has(self.export) && (has(self.export.webhook) || has(self.export.s3) || has(self.export.file)))",message="ledgerMode StreamOnly requires at least one export sink"
 type ResourceMeterSpec struct {
 	// Selector defines which tenant namespaces and workload resources to meter.
 	// +optional
 	Selector ResourceSelector `json:"selector,omitempty"`
 
-	// Paused suspends periodic reconciliation and metering sweeps for this ResourceMeter when true.
+	// Paused suspends metering for this ResourceMeter when true. Open windows are sealed at the
+	// pause time and no new usage accrues until the meter is resumed.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
-	// ArchiveNamespace optionally routes created ResourceUsage and ResourceUsageSummary records
-	// into a central archive Namespace instead of each source tenant Namespace.
-	// +optional
-	ArchiveNamespace string `json:"archiveNamespace,omitempty"`
-
-	// WindowDuration is the deterministic UTC bucket size (for example "1h", "15m").
+	// WindowDuration is the deterministic UTC bucket size (for example "1h", "15m"). It must divide
+	// 24h evenly so bucket boundaries are globally aligned to UTC midnight.
 	// +optional
 	// +kubebuilder:default="1h"
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h')",message="windowDuration must be between 1m and 24h"
+	// +kubebuilder:validation:XValidation:rule="duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds() == 0",message="windowDuration must evenly divide 24h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 
-	// CollectionInterval is the periodic watermark advancement interval for running resources.
+	// LedgerMode selects which ledger objects are persisted into etcd when windows are sealed:
+	// PerResourceOnSeal (default), SummaryOnly (requires rollup), or StreamOnly (requires export sinks).
 	// +optional
-	// +kubebuilder:default="1m"
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('10s')",message="collectionInterval must be at least 10s"
-	CollectionInterval *metav1.Duration `json:"collectionInterval,omitempty"`
+	// +kubebuilder:default="PerResourceOnSeal"
+	LedgerMode LedgerMode `json:"ledgerMode,omitempty"`
 
 	// RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
-	// Set to "0s" to disable automatic deletion.
+	// Set to "0s" to disable automatic deletion. Changes apply to existing records immediately.
 	// +optional
 	// +kubebuilder:default="168h"
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="retentionPeriod must be non-negative"
@@ -482,6 +521,7 @@ type ResourceMeterSpec struct {
 	NodeMetering *NodeMeteringPolicy `json:"nodeMetering,omitempty"`
 
 	// Dimensions configures generic metadata extraction from Namespace, Resource, Workload, and Node.
+	// Only the label/annotation keys listed here are retained in the controller's informer caches.
 	// +optional
 	Dimensions DimensionExtractorSpec `json:"dimensions,omitempty"`
 
@@ -489,31 +529,47 @@ type ResourceMeterSpec struct {
 	// +optional
 	Export *ExportSpec `json:"export,omitempty"`
 
-	// Rollup configures periodic aggregation into ResourceUsageSummary records.
+	// Rollup configures aggregation of sealed windows into ResourceUsageSummary records.
 	// +optional
 	Rollup *RollupSpec `json:"rollup,omitempty"`
 }
 
-// EffectiveWindowDuration returns WindowDuration (clamped to >= MinWindowDuration) or DefaultWindowDuration (1h).
+// EffectiveWindowDuration returns WindowDuration when it is within [1m, 24h] and divides 24h evenly,
+// otherwise DefaultWindowDuration (1h). CRD validation rejects invalid values up front; this guard keeps
+// in-memory callers deterministic.
 func (s *ResourceMeterSpec) EffectiveWindowDuration() time.Duration {
-	if s.WindowDuration != nil && s.WindowDuration.Duration > 0 {
-		if s.WindowDuration.Duration < MinWindowDuration {
-			return MinWindowDuration
+	if s.WindowDuration != nil {
+		d := s.WindowDuration.Duration.Truncate(time.Second)
+		if d >= MinWindowDuration && d <= MaxWindowDuration && MaxWindowDuration%d == 0 {
+			return d
 		}
-		return s.WindowDuration.Duration
 	}
 	return DefaultWindowDuration
 }
 
-// EffectiveCollectionInterval returns CollectionInterval (clamped to >= MinCollectionInterval) or DefaultCollectionInterval (1m).
-func (s *ResourceMeterSpec) EffectiveCollectionInterval() time.Duration {
-	if s.CollectionInterval != nil && s.CollectionInterval.Duration > 0 {
-		if s.CollectionInterval.Duration < MinCollectionInterval {
-			return MinCollectionInterval
-		}
-		return s.CollectionInterval.Duration
+// EffectiveLedgerMode returns LedgerMode or defaults to LedgerModePerResourceOnSeal.
+func (s *ResourceMeterSpec) EffectiveLedgerMode() LedgerMode {
+	switch s.LedgerMode {
+	case LedgerModeSummaryOnly, LedgerModeStreamOnly:
+		return s.LedgerMode
+	default:
+		return LedgerModePerResourceOnSeal
 	}
-	return DefaultCollectionInterval
+}
+
+// RollupEnabled reports whether rollup summaries are enabled.
+func (s *ResourceMeterSpec) RollupEnabled() bool {
+	return s.Rollup != nil && s.Rollup.Enabled
+}
+
+// PersistsResourceUsage reports whether sealed per-resource windows are persisted as ResourceUsage objects.
+func (s *ResourceMeterSpec) PersistsResourceUsage() bool {
+	return s.EffectiveLedgerMode() == LedgerModePerResourceOnSeal
+}
+
+// PersistsSummaries reports whether ResourceUsageSummary objects are persisted.
+func (s *ResourceMeterSpec) PersistsSummaries() bool {
+	return s.RollupEnabled() && s.EffectiveLedgerMode() != LedgerModeStreamOnly
 }
 
 // EffectiveRetentionPeriod returns RetentionPeriod; nil defaults to 168h, while explicit <=0 disables TTL cleanup.
@@ -533,21 +589,56 @@ func (s *ResourceMeterSpec) MetersKind(kind MeteredResourceKind) bool {
 	return slices.Contains(s.Selector.ResourceTypes, kind)
 }
 
-// ResourceMeterStatus defines the observed state of ResourceMeter.
-type ResourceMeterStatus struct {
-	// ObservedNamespaces records the count of active tenant Namespaces matched in the latest reconcile.
+// ShardStatus reports the progress of one controller shard for a ResourceMeter.
+type ShardStatus struct {
+	// Index is the shard index (0-based) that owns this entry.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	Index int32 `json:"index"`
+
+	// SettledWindowEnd is the monotonic watermark up to which every window has been sealed by this shard.
+	// Windows ending at or before this time are never rebuilt after a restart.
+	// +optional
+	SettledWindowEnd *metav1.Time `json:"settledWindowEnd,omitempty"`
+
+	// ObservedNamespaces records the count of tenant Namespaces matched by this shard.
 	// +optional
 	ObservedNamespaces int32 `json:"observedNamespaces,omitempty"`
 
-	// ObservedResources records the total count of metered live resources observed in the latest reconcile.
+	// ObservedResources records the count of resources currently tracked in memory by this shard.
 	// +optional
 	ObservedResources int32 `json:"observedResources,omitempty"`
+
+	// LastSyncTime is when this shard last sealed windows or resynchronized the policy.
+	// +optional
+	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
+}
+
+// ResourceMeterStatus defines the observed state of ResourceMeter.
+type ResourceMeterStatus struct {
+	// ObservedGeneration is the most recent metadata.generation processed by the controller.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// ObservedNamespaces records the total count of tenant Namespaces matched across all shards.
+	// +optional
+	ObservedNamespaces int32 `json:"observedNamespaces,omitempty"`
+
+	// ObservedResources records the total count of tracked resources across all shards.
+	// +optional
+	ObservedResources int32 `json:"observedResources,omitempty"`
+
+	// Shards reports per-shard progress and settled watermarks.
+	// +listType=map
+	// +listMapKey=index
+	// +optional
+	Shards []ShardStatus `json:"shards,omitempty"`
 
 	// OverlappingMeters lists names of other ResourceMeters whose selectors overlap with this policy.
 	// +optional
 	OverlappingMeters []string `json:"overlappingMeters,omitempty"`
 
-	// LastSyncTime is when periodic reconciliation last completed.
+	// LastSyncTime is when any shard last updated this status.
 	// +optional
 	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
 
@@ -562,10 +653,11 @@ type ResourceMeterStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=rmeter
 // +kubebuilder:printcolumn:name="Window",type="string",JSONPath=".spec.windowDuration"
-// +kubebuilder:printcolumn:name="Interval",type="string",JSONPath=".spec.collectionInterval"
+// +kubebuilder:printcolumn:name="Ledger",type="string",JSONPath=".spec.ledgerMode"
 // +kubebuilder:printcolumn:name="Retention",type="string",JSONPath=".spec.retentionPeriod"
 // +kubebuilder:printcolumn:name="Paused",type="boolean",JSONPath=".spec.paused"
 // +kubebuilder:printcolumn:name="Namespaces",type="integer",JSONPath=".status.observedNamespaces"
+// +kubebuilder:printcolumn:name="Resources",type="integer",JSONPath=".status.observedResources"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
