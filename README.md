@@ -4,14 +4,13 @@
 
 ## 核心能力
 
-- **以 Namespace 为租户边界与防篡改账本**：`ResourceMeter` 全局声明计量策略（支持 `spec.paused` 暂停与多策略重叠检测 `OverlapDetected`），`ResourceUsage` 与 `ResourceUsageSummary` 就地落盘在各租户自身 `Namespace` 中；支持在 Namespace 进入 `Terminating` 时自动封账、立即推送导出，并可选将最终副本归档至 `spec.archiveNamespace`（标注 `spec.sourceNamespace`）。通过 CRD CEL 校验规则与可选 `ValidatingAdmissionPolicy`（K8s 1.30+）防止账本被篡改或误删。
-- **面向通用 Workload 溯源与多维元数据提取**：基于 `metadata.ownerReferences` 与 `PartialObjectMetadata` 缓存链自动识别顶层根负载（`Deployment`、`StatefulSet`、`CronJob`、`PyTorchJob`、`RayCluster`、`InferenceService` 及任意自定义 CRD），并支持 9 层声明式维度提取（Namespace / Workload / Node / Resource 标签与注解、内置字段与键别名重命名）。
-- **无损多资源计量与灵活策略**：
-  - **Pod 计算与设备资源**：支持 KEP-753 原地扩缩容（`AllocatedResources`）、KEP-2837 Pod 级资源（`spec.resources`）、`spec.overhead`、动态资源分配 DRA（`resource.k8s.io/v1` 与 `v1beta1` `ResourceClaim` 按 `dra.resource.k8s.io/<deviceClass>` 计量），以及可配置 `podPolicy`（`startPolicy`: `Scheduled`/`Running`；`resourcePolicy`: `Requests`/`RequestsOrLimits`/`MaxRequestsLimits`）。
-  - **存储与扩展计量类型**：支持已绑定 PVC（修正 `WaitForFirstConsumer` 延迟绑定起始时间，排除 Pending 排队时长）、`VolumeSnapshot`（`snapshot.storage.k8s.io/v1` 自动探测开启）、`LoadBalancer` `Service`（`service.k8s.io/loadbalancer`）、租户池化 `Node` 与 `ResourceQuota`；无损计量 CPU（毫核·秒）、内存（字节·秒）、临时存储（字节·秒）、PVC 持久存储（字节·秒）、Snapshot 存储（字节·秒）及任意扩展设备（`nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca`、`dra.resource.k8s.io/*` 等单位·秒）。
-- **事件驱动 + 对齐 UTC 窗口与 Rollup 汇总**：监听生命周期与删除事件，按对齐的 UTC 时间桶（默认 `1h`）水位线增量积分，支持算子优雅关闭时刷盘未处理删除快照；支持 `spec.rollup` 按周期桶（默认 `24h`）聚合生成 `ResourceUsageSummary` 并可选在封账及导出完成后压缩清理源明细。
-- **外部导出管道与导出确认保持**：支持 HTTP Webhook（Bearer / HMAC-SHA256）、S3 兼容对象存储（原生 AWS SigV4）与本地原子 JSONL File 三类 Sink，支持 `json`、`cloudevents`（v1.0）与纯用量无定价 FinOps `focus` 格式；通过 `status.exported` 与 `exportMaxHoldPeriod` 确保记录在成功导出前不被 TTL 过早回收。
-- **CLI 工具与自监控可观测性**：提供 `kubectl-metering` 插件（`query`/`summary`、`export`），并暴露完整的 Prometheus 租户与算子自监控指标、告警规则（`PrometheusRule`）及 Grafana Dashboard。
+- **以 Namespace 为租户边界的防篡改账本**：`ResourceMeter` 全局声明计量策略（支持 `spec.paused` 与多策略重叠检测 `OverlapDetected`），`ResourceUsage` 与 `ResourceUsageSummary` 就地落盘在各租户自身 `Namespace` 中；受保护系统 Namespace 始终排除。CRD CEL 保证账本 `spec` 不可变、用量单调且封账后冻结，默认开启的 `ValidatingAdmissionPolicy`（K8s 1.30+）阻止租户篡改或删除账本。
+- **事件驱动的内存计量引擎**：基于无指针槽位的分段常量积分，窗口内零 etcd 写入；在 UTC 窗口边界、资源删除/终止、Namespace `Terminating` 与策略暂停时封账；重启从检查点与 `settledWindowEnd` 接续，绝不回补历史窗口；支持按 Namespace 一致性哈希水平分片。
+- **三种账本模式**：`PerResourceOnSeal`（逐资源明细）、`SummaryOnly`（仅租户汇总）、`StreamOnly`（全部流式导出、etcd 零账本），适配从中小集群到超大规模集群。
+- **通用 Workload 溯源与维度提取**：基于 `ownerReferences` 与 `PartialObjectMetadata` 识别顶层根负载（原生控制器、`PyTorchJob`、`RayCluster`、`InferenceService` 及任意自定义 CRD），并按白名单从 Namespace / Workload / Node / 资源标签与注解、内置字段中提取维度。
+- **无损多资源计量**：Pod（KEP-753 原地扩缩容、KEP-2837 Pod 级资源、`overhead`、DRA `ResourceClaim`，可配置 `podPolicy`）、已绑定 PVC（修正 `WaitForFirstConsumer` 起点）、`VolumeSnapshot`、LoadBalancer `Service`、租户 `Node` 与 `ResourceQuota`；CPU 毫核·秒、内存/存储字节·秒与任意扩展设备单位·秒，饱和算术杜绝溢出。
+- **安全导出管道**：异步有界微批队列推送至 Webhook（Bearer / HMAC）、S3 兼容对象存储（原生 SigV4，可选 gzip）与沙箱化 File Sink，支持 `json`、`cloudevents` 与 `focus`（纯用量，无单价）格式；SSRF 出口防护，凭据只从控制器 Namespace 读取；`requireExportBeforeDelete` 保证导出前不被 TTL 回收。
+- **CLI 与可观测性**：`kubectl-metering` 插件（`query`/`summary`、`export`），实时 Prometheus 用量与自监控指标、`PrometheusRule` 告警及 Grafana 看板。
 
 ## CRD 概览
 
@@ -19,7 +18,7 @@
 |---|---|---|---|---|
 | `ResourceMeter` | `metering.scclabs.dev/v1alpha1` | `Cluster` | `rmeter` | 声明目标租户 Namespace 选择器、UTC 窗口时长、Pod/Node 计量策略、外部导出 Sink、Rollup 汇总与维度提取规则 |
 | `ResourceUsage` | `metering.scclabs.dev/v1alpha1` | `Namespaced` | `rusage` | 就地记录单个资源在单个对齐 UTC 窗口内的有效请求快照、无损累计资源·秒、导出状态与顶层 Workload 归属 |
-| `ResourceUsageSummary` | `metering.scclabs.dev/v1alpha1` | `Namespaced` | `rusummary` | 按 `rollup.windowDuration` 与 `groupBy` 聚合已封账 `ResourceUsage` 的周期汇总账本，支持长期留存与汇总导出 |
+| `ResourceUsageSummary` | `metering.scclabs.dev/v1alpha1` | `Namespaced` | `rusummary` | 按 Namespace、`groupBy` 与 `rollup.windowDuration` 聚合的周期汇总账本（`SummaryOnly` 模式下的唯一落盘账本），支持长期留存与汇总导出 |
 
 ## 快速开始
 
@@ -44,17 +43,17 @@ kubectl get rusummary -A
 ```bash
 make build-cli
 ./bin/kubectl-metering query -A --from 24h
-./bin/kubectl-metering export -A --closed-only --format focus > metering-focus.jsonl
+./bin/kubectl-metering export -A --closed-only --format jsonl > metering.jsonl
 ```
 
 ## 文档索引
 
 | 文档 | 内容 |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | 多租户与 Terminating 刷盘归档、防篡改机制、DRA/PodPolicy/新资源计量、外部导出、Rollup 与自监控架构 |
-| [docs/crd.md](docs/crd.md) | `ResourceMeter`、`ResourceUsage` 与 `ResourceUsageSummary` 字段参考、CEL 校验保证、标准标签与 TTL 导出保持语义 |
-| [docs/deployment.md](docs/deployment.md) | Helm / Kustomize 安装、Chart 参数、命令行参数、`kubectl-metering` CLI 与 Prometheus 自监控指标参考 |
-| [docs/development.md](docs/development.md) | 项目结构、开发测试与 CLI 构建命令、生成物与 Helm Chart 同步约束及发布流程 |
+| [docs/architecture.md](docs/architecture.md) | 事件驱动槽位计量引擎、窗口封账、重启恢复与分片、缓存投影、导出管道、TTL 清理与防篡改架构 |
+| [docs/crd.md](docs/crd.md) | 三类 CRD 完整字段参考、`ledgerMode`、Condition 状态机、标准标签、CEL 校验保证、受保护 Namespace 与 TTL 导出保持语义 |
+| [docs/deployment.md](docs/deployment.md) | Helm / Kustomize 安装、分片、Chart 参数、命令行参数、安全模型、`kubectl-metering` CLI 与 Prometheus 指标参考 |
+| [docs/development.md](docs/development.md) | 项目结构、开发测试/基准/模糊测试命令、生成物同步脚本、一致性门禁与发布流程 |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 极简解耦、万倍级性能/降耗/规模引擎演进、接口文档一致性治理与零缺陷零信任安全实施方案 |
 
 ## 许可证

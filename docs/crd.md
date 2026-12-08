@@ -1,8 +1,16 @@
 # CRD 与 API 参考
 
-API Group 为 `metering.scclabs.dev/v1alpha1`，包含 `ResourceMeter`（Cluster 作用域计量策略）、`ResourceUsage`（Namespaced 作用域资源明细账本）与 `ResourceUsageSummary`（Namespaced 作用域周期汇总账本）。
+API Group 为 `metering.scclabs.dev/v1alpha1`，包含三类资源：
 
-## 1. ResourceMeter（Cluster 作用域，简称 `rmeter`）
+| 资源 | 作用域 | 简称 | 写入方 | 说明 |
+|---|---|---|---|---|
+| `ResourceMeter` | `Cluster` | `rmeter` | 平台管理员 | 计量策略：租户选择器、UTC 窗口、Pod/Node 计量策略、维度提取、账本模式、导出与汇总 |
+| `ResourceUsage` | `Namespaced` | `rusage` | 仅控制器 | 单个资源在单个对齐 UTC 窗口内的无损资源·秒明细账本 |
+| `ResourceUsageSummary` | `Namespaced` | `rusummary` | 仅控制器 | 按 `rollup.windowDuration` 与 `groupBy` 聚合的租户级汇总账本 |
+
+> 本项目只计量、不计费：所有 API 字段均为客观用量（资源·秒），不包含任何单价、货币或金额字段；外部系统关联所需的元数据统一通过 `spec.dimensions` 输出至账本 `status.dimensions`。
+
+## 1. ResourceMeter（`Cluster` 作用域，简称 `rmeter`）
 
 ### 示例配置
 
@@ -12,272 +20,309 @@ kind: ResourceMeter
 metadata:
   name: cluster-default
 spec:
-  paused: false
-  archiveNamespace: metering-archive
   selector:
     excludeNamespaces:
-      - kube-system
-      - kube-public
-      - kube-node-lease
-      - metering-system
+      - monitoring
     resourceTypes:
       - Pod
       - PersistentVolumeClaim
-      - VolumeSnapshot
-      - Service
-      - Node
-      - ResourceQuota
   windowDuration: 1h
-  collectionInterval: 1m
+  ledgerMode: PerResourceOnSeal
   retentionPeriod: 168h
   podPolicy:
     startPolicy: Scheduled
     resourcePolicy: Requests
     includeOverhead: true
     includeDRA: true
-  nodeMetering:
-    tenantNamespaceLabel: metering.scclabs.dev/tenant-namespace
   dimensions:
     namespaceLabels:
       - team
-      - cost-center
     workloadLabels:
       - app.kubernetes.io/part-of
-    resourceLabels:
-      - tier
     nodeLabels:
       - node.kubernetes.io/instance-type
       - nvidia.com/gpu.product
     builtinFields:
       - priorityClassName
-      - runtimeClassName
       - qosClass
-      - nodeName
     keyAliases:
-      cost-center: costCenter
+      node.kubernetes.io/instance-type: instance_type
   export:
+    s3:
+      endpoint: https://minio.example.org
+      bucket: metering
+      prefix: clusters/prod
+      usePathStyle: true
+      compression: gzip
+      secretRef:
+        name: metering-s3-credentials   # 必须位于控制器所在 Namespace（metering-system）
     requireExportBeforeDelete: true
     exportMaxHoldPeriod: 24h
     includeSummaries: true
-    webhook:
-      url: https://billing.example.com/metering/ingest
-      format: cloudevents
-      secretRef:
-        name: metering-webhook-secret
   rollup:
     enabled: true
     windowDuration: 24h
     groupBy:
       - Workload
-      - ResourceKind
-    dimensionKeys:
-      - team
-      - costCenter
     retentionPeriod: 720h
-    compactSourceAfterRollup: false
 ```
 
-### `spec` 基础与选择器字段
+更多示例见 [`config/samples/`](../config/samples/)（含 `SummaryOnly` 大规模模式示例 `metering_v1alpha1_resourcemeter_summary_only.yaml`）。
+
+### `spec` 基础字段
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `selector.namespaceSelector` | `*LabelSelector` | 空（匹配全部非排除 NS） | 按标签筛选目标租户 Namespace |
-| `selector.namespaces` | `[]string` | 空 | 显式指定纳入计量的 Namespace 白名单 |
-| `selector.excludeNamespaces` | `[]string` | `["kube-system","kube-public","kube-node-lease","metering-system"]` | 排除的系统或非租户 Namespace |
-| `selector.labelSelector` | `*LabelSelector` | 空 | 按标签筛选目标资源（Pod / PVC / VolumeSnapshot / Service / ResourceQuota） |
-| `selector.resourceTypes` | `[]MeteredResourceKind` | `["Pod","PersistentVolumeClaim"]` | 启用的计量资源类型；支持 `Pod`、`PersistentVolumeClaim`、`VolumeSnapshot`、`Service`、`Node`、`ResourceQuota` |
-| `paused` | `bool` | `false` | 设为 `true` 时暂停周期巡检与计量扫描（保留存量账本） |
-| `archiveNamespace` | `string` | 空 | 可选集中归档 Namespace；在源 Namespace `Terminating` 刷盘时写入带 `sourceNamespace` 的已封账副本 |
-| `windowDuration` | `*Duration` | `1h` | 对齐的 UTC 时间窗口大小（范围 `1m` ~ `24h`，**创建后不可变**） |
-| `collectionInterval` | `*Duration` | `1m` | 运行中资源的周期性水位线推进间隔（至少 `10s`） |
-| `retentionPeriod` | `*Duration` | `168h` | 已封账 `ResourceUsage` 记录（`windowClosed=true`）的保留时长（设为 `0s` 关闭自动删除） |
+| `spec.paused` | bool | `false` | 暂停计量。暂停时刻所有未封账窗口立即按暂停时间封账，恢复前不再累计用量；`Paused=True`、`Ready=False` |
+| `spec.windowDuration` | duration | `1h` | 对齐 UTC 的计量窗口时长；必须在 `1m`～`24h` 之间且整除 `24h`（桶边界全局对齐 UTC 零点）；设置后不可变 |
+| `spec.ledgerMode` | enum | `PerResourceOnSeal` | 封账时写入 etcd 的账本类型，见 [账本模式](#5-账本模式ledgermode) |
+| `spec.retentionPeriod` | duration | `168h` | 已封账 `ResourceUsage` 自 `windowEnd` 起的保留期；`0s` 关闭自动删除；修改对存量记录即时生效 |
 
-### `spec.podPolicy` 与 `spec.nodeMetering` 字段
+### `spec.selector` — 租户与资源选择
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `podPolicy.startPolicy` | `PodStartPolicy` | `Scheduled` | Pod 计量起点策略：`Scheduled`（绑定节点后）或 `Running`（容器启动后） |
-| `podPolicy.resourcePolicy` | `ResourceCalculationPolicy` | `Requests` | 资源配额计算策略：`Requests`（优先 KEP-753 `allocatedResources` 回退 `requests`）、`RequestsOrLimits`（缺省回退 `limits`）、`MaxRequestsLimits`（逐项取两者较大值） |
-| `podPolicy.includeOverhead` | `bool` | `false` | 是否将 `pod.Spec.Overhead` 累加到 Pod 有效资源配额中 |
-| `podPolicy.includeDRA` | `*bool` | `true` | 是否解析并计量 DRA `ResourceClaim`（`dra.resource.k8s.io/<deviceClassName>`） |
-| `nodeMetering.tenantNamespaceLabel` | `string` | `metering.scclabs.dev/tenant-namespace` | 启用 `Node` 计量时，用于将节点归属到目标租户 Namespace 的标签键 |
-| `nodeMetering.nodeSelector` | `*LabelSelector` | 空 | 启用 `Node` 计量时筛选目标集群节点的标签选择器 |
+| `spec.selector` | object | — | 选择纳入计量的租户 Namespace 与资源 |
+| `spec.selector.namespaces` | []string | 全部 | 显式 Namespace 白名单（为空表示全部非受保护 Namespace） |
+| `spec.selector.excludeNamespaces` | []string | `[]` | 额外排除的 Namespace |
+| `spec.selector.namespaceSelector` | LabelSelector | — | 按 Namespace 标签筛选租户 |
+| `spec.selector.labelSelector` | LabelSelector | — | 按被计量资源（Pod/PVC 等）标签筛选 |
+| `spec.selector.resourceTypes` | []enum | `["Pod","PersistentVolumeClaim"]` | 计量资源类型：`Pod`、`PersistentVolumeClaim`、`VolumeSnapshot`、`Service`（LoadBalancer）、`Node`、`ResourceQuota` |
 
-### `spec.dimensions` 字段（9 层元数据提取）
+**受保护 Namespace**：`kube-system`、`kube-public`、`kube-node-lease`、`metering-system` 以及控制器自身所在 Namespace（环境变量 `POD_NAMESPACE`）**始终被排除**，即使显式列入 `spec.selector.namespaces` 也不会被计量。
 
-提取覆盖顺序为 `NamespaceLabels → NamespaceAnnotations → WorkloadLabels → WorkloadAnnotations → NodeLabels → ResourceLabels → ResourceAnnotations → BuiltinFields → Extra`（最多保留 64 个键），最后执行 `keyAliases` 重命名：
-
-| 字段 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `dimensions.namespaceLabels` | `[]string` | 空 | 从租户 Namespace 提取的标签键 |
-| `dimensions.namespaceAnnotations` | `[]string` | 空 | 从租户 Namespace 提取的注解键 |
-| `dimensions.workloadLabels` | `[]string` | 空 | 从溯源根负载对象提取的标签键 |
-| `dimensions.workloadAnnotations` | `[]string` | 空 | 从溯源根负载对象提取的注解键 |
-| `dimensions.nodeLabels` | `[]string` | 空 | 从 Pod 调度所在 Node 或被计量 Node 提取的标签键 |
-| `dimensions.resourceLabels` | `[]string` | 空 | 从被计量资源对象提取的标签键 |
-| `dimensions.resourceAnnotations` | `[]string` | 空 | 从被计量资源对象提取的注解键 |
-| `dimensions.builtinFields` | `[]string` | 空 | 提取资源内置字段，支持 `priorityClassName`、`runtimeClassName`、`qosClass`、`nodeName` |
-| `dimensions.keyAliases` | `map[string]string` | 空 | 维度键重命名映射（`sourceKey: targetKey`） |
-
-### `spec.export` 字段（外部导出管道与导出确认保持）
+### `spec.podPolicy` — Pod 计量策略
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `export.webhook` | `*WebhookSinkSpec` | 空 | HTTP Webhook Sink：`url`（必填）、`format`（`json`/`cloudevents`/`focus`，默认 `json`）、`headers`、`secretRef.{name,namespace}`（读取 `bearerToken`/`token` 与 `hmacSecret`）、`timeout`、`insecureSkipVerify` |
-| `export.s3` | `*S3SinkSpec` | 空 | S3 兼容存储 Sink（原生 SigV4）：`bucket`（必填）、`endpoint`、`region`、`prefix`、`usePathStyle`、`format`（默认 `json`）、`secretRef.{name,namespace}`（读取 `accessKeyId`/`secretAccessKey`/`sessionToken`）、`timeout` |
-| `export.file` | `*FileSinkSpec` | 空 | 本地文件系统 Sink：`directory`（必填）、`format`（默认 `json`），按 `YYYYMMDDHH` 分区原子写 `.jsonl` |
-| `export.requireExportBeforeDelete` | `*bool` | 配置 Sink 时默认 `true` | 是否在完成导出前阻塞 TTL 自动删除 |
-| `export.exportMaxHoldPeriod` | `*Duration` | `24h` | 未成功导出记录超过 TTL 后的最大额外保留期上限 |
-| `export.includeSummaries` | `bool` | `false` | 是否同时将已封账的 `ResourceUsageSummary` 导出至配置 Sink |
+| `spec.podPolicy` | object | — | Pod 起算时机与有效配额计算方式 |
+| `spec.podPolicy.startPolicy` | enum | `Scheduled` | `Scheduled`：绑定节点（`spec.nodeName != ""`）后开始计量；`Running`：容器实际启动后开始计量 |
+| `spec.podPolicy.resourcePolicy` | enum | `Requests` | `Requests`：优先 KEP-753 `status.containerStatuses[].allocatedResources`，回退 `requests`；`RequestsOrLimits`：未声明 request 时回退 `limits`；`MaxRequestsLimits`：逐资源取 `max(requests, limits)` |
+| `spec.podPolicy.includeOverhead` | bool | `false` | 将 `spec.overhead`（RuntimeClass 开销）计入有效配额 |
+| `spec.podPolicy.includeDRA` | bool | `true` | 读取 Pod 关联的 DRA `ResourceClaim` 分配结果，按 `dra.resource.k8s.io/<deviceClassName>` 计入 `extendedSeconds` |
 
-### `spec.rollup` 字段（周期汇总）
+### `spec.nodeMetering` — 节点计量与租户归属
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `rollup.enabled` | `bool` | `false` | 是否启用 `ResourceUsageSummary` 周期聚合 |
-| `rollup.windowDuration` | `*Duration` | `24h` | 汇总 UTC 时间桶大小（不得低于 `1m`） |
-| `rollup.groupBy` | `[]RollupGroupBy` | `["Workload"]` | 汇总分组键，支持 `Namespace`、`Workload`、`ResourceKind` |
-| `rollup.dimensionKeys` | `[]string` | 空 | 指定参与汇总分组并透传写入 `ResourceUsageSummary.spec.dimensions` 的维度键 |
-| `rollup.retentionPeriod` | `*Duration` | `720h` | 已封账 `ResourceUsageSummary` 的 TTL 保留时长（设为 `0s` 关闭自动删除） |
-| `rollup.compactSourceAfterRollup` | `bool` | `false` | 汇总记录封账（且满足导出条件）后自动清理已汇总且已导出/无需导出的源 `ResourceUsage` |
+| `spec.nodeMetering` | object | — | 仅当 `resourceTypes` 包含 `Node` 时生效 |
+| `spec.nodeMetering.nodeSelector` | LabelSelector | 全部节点 | 选择纳入计量的节点池 |
+| `spec.nodeMetering.tenantNamespaceLabel` | string | `metering.scclabs.dev/tenant-namespace` | 节点标签键，其值为节点归属的租户 Namespace；节点 `status.allocatable` 记账到该 Namespace（分片时节点按该 Namespace 归属分片） |
 
-### `status` 字段说明
+### `spec.dimensions` — 声明式元数据维度
+
+仅此处列出的标签/注解键会保留在控制器 Informer 缓存中（白名单投影），其余元数据在入缓存前即被裁剪。提取结果按以下顺序覆盖合并（后者优先，上限 64 个键）后写入账本 `status.dimensions`：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `observedNamespaces` | `int32` | 最近一次全量调谐命中的活跃租户 Namespace 数量 |
-| `observedResources` | `int32` | 最近一次全量调谐观察到的活跃被计量资源总数 |
-| `overlappingMeters` | `[]string` | 与当前策略在匹配 Namespace 和启用 `resourceTypes` 上存在交集的其他策略名称 |
-| `lastSyncTime` | `*Time` | 最近一次全量调谐完成时间 |
-| `conditions` | `[]Condition` | 策略状态条件：`Ready`、`Paused`、`OverlapDetected` |
+| `spec.dimensions` | object | 维度提取规则 |
+| `spec.dimensions.namespaceLabels` | []string | 1. 租户 Namespace 标签键 |
+| `spec.dimensions.namespaceAnnotations` | []string | 2. 租户 Namespace 注解键 |
+| `spec.dimensions.workloadLabels` | []string | 3. 根 Workload 标签键 |
+| `spec.dimensions.workloadAnnotations` | []string | 4. 根 Workload 注解键 |
+| `spec.dimensions.nodeLabels` | []string | 5. Pod 所在节点标签键 |
+| `spec.dimensions.resourceLabels` | []string | 6. 被计量资源自身标签键 |
+| `spec.dimensions.resourceAnnotations` | []string | 7. 被计量资源自身注解键 |
+| `spec.dimensions.builtinFields` | []string | 8. 内置字段：`priorityClassName`、`runtimeClassName`、`qosClass`、`nodeName` |
+| `spec.dimensions.keyAliases` | map | 最终输出时的键重命名映射（如 `nvidia.com/gpu.product: gpu_model`） |
 
----
+此外资源固有属性（PVC `storageClassName`/`volumeMode`、LoadBalancer `loadBalancerClass`、VolumeSnapshot `volumeSnapshotClassName`）作为第 9 层自动写入。
 
-## 2. ResourceUsage（Namespaced 作用域，简称 `rusage`）
+### `spec.export` — 外部导出
 
-每条 `ResourceUsage` 创建在被计量资源所在的租户 `Namespace` 下（或在源命名空间 `Terminating` 刷盘归档时复制写入 `archiveNamespace`），代表单个资源在一个对齐 UTC 桶 `[windowStart, windowEnd)` 内的计量切片。
+所有 Sink 的凭据 Secret **只能**位于控制器所在 Namespace（`metering-system`），`secretRef` 不再接受 `namespace` 字段，租户无法借控制器读取其他 Namespace 的 Secret。
 
-### 标准索引标签（`metadata.labels`）
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `spec.export` | object | — | 封账记录的导出管道与删除保持策略 |
+| `spec.export.requireExportBeforeDelete` | bool | `false` | 为 `true` 时，未导出到全部 Sink 的记录在 TTL 到期后继续保留，最长再保持 `exportMaxHoldPeriod` |
+| `spec.export.exportMaxHoldPeriod` | duration | `24h` | 导出保持的最长时长（非负） |
+| `spec.export.includeSummaries` | bool | `false` | 同时导出已封账 `ResourceUsageSummary` |
+| `spec.export.webhook` | object | — | HTTP(S) POST Sink |
+| `spec.export.webhook.url` | string | — | 必填；必须为 `https://`（`http://` 需控制器开启 `--export-allow-insecure-http`），最长 2048 |
+| `spec.export.webhook.format` | enum | `json` | `json`、`cloudevents`（v1.0）或 `focus`（FOCUS 列规范的纯用量行，不含任何单价） |
+| `spec.export.webhook.headers` | map | — | 额外静态请求头（最多 32 个）；禁止设置 `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`Host`、`X-Metering-Signature`、`X-Forwarded-*`、`Metadata*`、`X-Amz-*`、`X-Aws-*` 等凭据/路由/云元数据头 |
+| `spec.export.webhook.secretRef` | object | — | 引用控制器 Namespace 中的 Secret |
+| `spec.export.webhook.secretRef.name` | string | — | Secret 名称；键 `bearerToken`（或 `token`）作为 Bearer 凭据，键 `hmacSecret` 生成 `X-Metering-Signature: sha256=<hex>` 签名 |
+| `spec.export.webhook.timeout` | duration | `10s` | 单次请求超时 |
+| `spec.export.webhook.insecureSkipVerify` | bool | `false` | 跳过 TLS 证书校验（仅测试环境） |
+| `spec.export.s3` | object | — | S3 兼容对象存储 Sink（原生 SigV4，无第三方 SDK） |
+| `spec.export.s3.endpoint` | string | AWS 区域端点 | 自定义端点（MinIO、Ceph RGW 等） |
+| `spec.export.s3.region` | string | `us-east-1` | 签名区域（未设置 `endpoint` 时必填） |
+| `spec.export.s3.bucket` | string | — | 必填，桶名 |
+| `spec.export.s3.prefix` | string | `""` | 对象键前缀；对象键为 `<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<window>-<batchhash>.jsonl[.gz]`，重试同一批次幂等覆盖 |
+| `spec.export.s3.format` | enum | `json` | 同 webhook |
+| `spec.export.s3.compression` | enum | `none` | `none` 或 `gzip`（对象键追加 `.gz` 并设置 `Content-Encoding: gzip`） |
+| `spec.export.s3.usePathStyle` | bool | `false` | 使用 path-style 寻址（IP 字面量端点自动启用） |
+| `spec.export.s3.secretRef` | object | — | **必填** |
+| `spec.export.s3.secretRef.name` | string | — | Secret 名称；键 `accessKeyId`、`secretAccessKey`、可选 `sessionToken` |
+| `spec.export.s3.timeout` | duration | `30s` | 单次 PUT 超时 |
+| `spec.export.file` | object | — | 本地文件 Sink；控制器未设置 `--export-file-root` 时一律拒绝 |
+| `spec.export.file.directory` | string | — | 必填，`--export-file-root` 下的相对子目录（禁止绝对路径与 `..`，经 `os.Root` 沙箱解析）；文件布局 `<directory>/<cluster>/<namespace>/<kind>/<window>/<name>-<uid16>.jsonl` |
+| `spec.export.file.format` | enum | `json` | 同 webhook |
 
-| 标签键 | 说明 |
+所有出站连接经过控制器级 SSRF 出口策略：默认拒绝回环、链路本地（含云元数据 `169.254.169.254`）、RFC1918/ULA 私网、CGNAT 及保留网段（解析后按实际拨号 IP 校验，防 DNS 重绑定），可由 `--export-allow-cidrs` 显式放行（例如集群内 MinIO）。
+
+### `spec.rollup` — 周期汇总
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `spec.rollup` | object | — | 汇总生成 `ResourceUsageSummary` |
+| `spec.rollup.enabled` | bool | `false` | 启用汇总；`ledgerMode: SummaryOnly` 时必须为 `true` |
+| `spec.rollup.windowDuration` | duration | `24h` | 汇总窗口；`1m`～`720h` 且必须是 `spec.windowDuration` 的整数倍 |
+| `spec.rollup.groupBy` | []enum | `["Workload"]` | 分组键：`Workload`、`ResourceKind`。始终按 Namespace 隔离；显式空列表 `[]` 表示每个 Namespace 每个汇总窗口一条汇总 |
+| `spec.rollup.dimensionKeys` | []string | `[]` | 额外参与分组并保留在汇总 `spec.dimensions` 中的维度键 |
+| `spec.rollup.retentionPeriod` | duration | `720h` | 已封账汇总自 `windowEnd` 起的保留期（非负，`0s` 关闭自动删除） |
+
+### `status` 字段
+
+| 字段 | 说明 |
 |---|---|
-| `metering.scclabs.dev/meter` | 关联的 `ResourceMeter` 名称 |
-| `metering.scclabs.dev/resource-kind` | 被计量资源类型（`Pod`、`PersistentVolumeClaim`、`VolumeSnapshot`、`Service`、`Node`、`ResourceQuota`） |
-| `metering.scclabs.dev/workload-kind` | 顶层根负载类型（如 `Deployment`、`StatefulSet`、`PyTorchJob`） |
-| `metering.scclabs.dev/workload-name` | 顶层根负载名称 |
-| `metering.scclabs.dev/window-start` | 对齐的 UTC 窗口起点时间戳（`YYYYMMDDHHMM`） |
-| `metering.scclabs.dev/window-closed` | 窗口是否已封账锁定（`"true"` / `"false"`） |
-| `metering.scclabs.dev/exported` | 仅当策略配置了外部 Sink 时标注是否已成功导出（`"true"` / `"false"`） |
-| `metering.scclabs.dev/cluster` | 当控制器启用 `--cluster-name` 时标注来源集群标识 |
-| `metering.scclabs.dev/source-namespace` | 在 `Terminating` 刷盘写入 `archiveNamespace` 副本时标注原始租户 Namespace |
+| `status.observedGeneration` | 最近一次被控制器处理的 `metadata.generation` |
+| `status.observedNamespaces` / `status.observedResources` | 全部分片汇总的命中租户 Namespace 数与活跃被计量资源数 |
+| `status.lastSyncTime` | 最近同步时间 |
+| `status.overlappingMeters` | 与本策略在 Namespace 与资源类型上存在交集的其他未暂停策略 |
+| `status.shards[]` | 每个分片一条：`index`、`settledWindowEnd`（该分片已全部封账的窗口边界，重启后不会回补早于此时刻的用量）、`observedNamespaces`、`observedResources`、`lastSyncTime` |
+| `status.conditions` | 见下表 |
+
+| Condition | 状态 / 原因 | 含义 |
+|---|---|---|
+| `Ready` | `True` | 策略已生效并在计量 |
+| `Ready` | `False` | 已暂停或配置无效（`message` 给出原因） |
+| `Paused` | `True` / `False` | 与 `spec.paused` 一致 |
+| `OverlapDetected` | `True` | 与其他策略重叠，同一资源会被重复计量；伴随 `Warning` 事件 `OverlappingMeters` |
+
+## 2. ResourceUsage（`Namespaced` 作用域，简称 `rusage`）
+
+由控制器在被计量资源所在的租户 Namespace 内创建（`Node` 记账到其 `tenantNamespaceLabel` 指向的 Namespace），一个资源在一个窗口内对应一条记录。名称格式 `<meter>-<kind>-<name>-<uid16>-<windowStart:YYYYMMDDHHmm>`，跨租户/同名资源不会碰撞。
 
 ### 字段参考
 
-| 字段 | 类型 | 说明 |
+| 字段 | 说明 |
+|---|---|
+| `spec.meterRef` | 所属 `ResourceMeter` 名称 |
+| `spec.clusterName` | 来源集群（`--cluster-name`） |
+| `spec.resourceRef` | 被计量资源 `apiVersion`/`kind`/`name`/`uid` |
+| `spec.workloadRef` | 递归解析 `ownerReferences` 得到的顶层根负载（无属主时为资源自身） |
+| `spec.ownerChain` | 资源与根负载之间的中间控制器链 |
+| `spec.windowStart` / `spec.windowEnd` | 对齐 UTC 窗口 `[start, end)` |
+| `status.requests` | 窗口内最后一段有效请求配额 |
+| `status.usage.cpuMilliCoreSeconds` | CPU 毫核·秒 |
+| `status.usage.memoryByteSeconds` | 内存字节·秒 |
+| `status.usage.ephemeralStorageByteSeconds` | 临时存储字节·秒 |
+| `status.usage.storageByteSeconds` | PVC 持久存储字节·秒 |
+| `status.usage.snapshotStorageByteSeconds` | VolumeSnapshot 存储字节·秒 |
+| `status.usage.extendedSeconds` | 扩展资源单位·秒（`nvidia.com/gpu`、`rdma/hca`、`dra.resource.k8s.io/*`、`service.k8s.io/loadbalancer` 等） |
+| `status.activeSeconds` | 窗口内实际计量的秒数 |
+| `status.activeRange` | `startTime`、`endTime`、`lastSampleTime`（积分水位线） |
+| `status.dimensions` | 按 `spec.dimensions` 提取的维度 |
+| `status.windowClosed` | 是否已封账 |
+| `status.exported` / `status.exportedAt` | 是否已成功导出到全部 Sink 及时间 |
+| `status.exportedSinks` | 已成功导出的 Sink 列表（逐 Sink 进度，重试只补发未成功的 Sink） |
+| `status.exportAttempts` / `status.lastExportError` | 导出重试次数与最近错误（≤256 字符） |
+| `status.lastUpdateTime` | 最近更新时间 |
+| `status.conditions` | 见 [Condition 状态机](#4-condition-状态机) |
+
+数值字段均为非负 `int64`，算术采用饱和运算：溢出时钳制在 `int64` 最大值并递增 `metering_usage_saturated_total`，绝不回绕为负数。
+
+## 3. ResourceUsageSummary（`Namespaced` 作用域，简称 `rusummary`）
+
+| 字段 | 说明 |
+|---|---|
+| `spec.meterRef` / `spec.clusterName` | 所属策略与来源集群 |
+| `spec.windowStart` / `spec.windowEnd` | 对齐 UTC 汇总窗口 |
+| `spec.groupBy` | 生成该汇总所用的分组键（空表示按 Namespace 汇总） |
+| `spec.workloadRef` | 按 `Workload` 分组时的根负载 |
+| `spec.resourceKind` | 按 `ResourceKind` 分组时的资源类型 |
+| `spec.dimensions` | 按 `rollup.dimensionKeys` 保留的共享维度 |
+| `status.recordCount` | 已汇入的明细窗口数 |
+| `status.activeSeconds` / `status.usage` | 汇总的活跃秒数与资源·秒 |
+| `status.sealedThrough` | 已折叠进本汇总的最新计量窗口边界；早于或等于该时刻的封账不会重复累加（幂等） |
+| `status.windowClosed` / `exported` / `exportedAt` / `exportedSinks` / `exportAttempts` / `lastExportError` / `lastUpdateTime` / `conditions` | 同 `ResourceUsage` |
+
+汇总在墙钟越过汇总窗口结束边界、且本窗口所有计量窗口均已封账（`sealedThrough >= windowEnd`）时封账。
+
+## 4. Condition 状态机
+
+账本（`ResourceUsage` 与 `ResourceUsageSummary`）使用两个 Condition：
+
+| Type | Status | Reason | 触发 |
+|---|---|---|---|
+| `Ready` | `False` | `WindowOpen` | 窗口未封账（仅多段累积检查点会以未封账状态落盘） |
+| `Ready` | `True` | `WindowClosed` | 到达 UTC 窗口边界、策略暂停或 Namespace 终止时封账 |
+| `Ready` | `True` | `ResourceTerminated` | 资源删除或终止（Pod 完成/失败、PVC 解绑等）时提前封账 |
+| `Exported` | `False` | `ExportPending` | 封账时已配置 Sink，等待导出（封账即初始化） |
+| `Exported` | `True` | `ExportSucceeded` | 已导出至全部 Sink |
+| `Exported` | `False` | `ExportFailed` | 导出失败，`exportAttempts` 递增并退避重试；伴随 `Warning` 事件 `ExportFailed` |
+| `Exported` | `True` | `ExportNotRequired` | 封账时未配置任何 Sink |
+
+状态迁移：`WindowOpen → WindowClosed | ResourceTerminated`（单向，`windowClosed` 不可回退）；`ExportPending ⇄ ExportFailed → ExportSucceeded`。
+
+控制器事件：`OverlappingMeters`（策略重叠）、`OwnerResolutionForbidden`（缺少读取自定义属主 CRD 的 RBAC，限流发送）、`NamespaceFlushed`（Namespace 终止时完成封账）、`ExportFailed`（导出失败）。
+
+## 5. 账本模式（`ledgerMode`）
+
+| 模式 | 封账时写入 etcd | 约束 | 适用规模 |
+|---|---|---|---|
+| `PerResourceOnSeal`（默认） | 每个资源每个窗口一条 `ResourceUsage`（封账时一次性创建）；启用汇总时另写 `ResourceUsageSummary` | — | 中小规模，需逐资源明细审计 |
+| `SummaryOnly` | 只写按 Namespace + 分组 + 汇总窗口聚合的 `ResourceUsageSummary`，以 `status.sealedThrough` 保证幂等 | 必须 `rollup.enabled: true` | 大规模；明细经 Sink 流式导出 |
+| `StreamOnly` | 不写任何账本对象（窗口内多段累积的检查点除外） | 必须至少配置一个 Sink | 超大规模；全部记录经 Sink 微批导出 |
+
+三种模式下 Prometheus 用量指标均实时可用；封账记录都会进入异步导出队列。
+
+## 6. 标准标签（`metadata.labels`）
+
+| 标签 | 适用 | 说明 |
 |---|---|---|
-| `spec.meterRef` | `string` | 关联的 `ResourceMeter` 名称 |
-| `spec.clusterName` | `string` | 来源集群名称快照 |
-| `spec.sourceNamespace` | `string` | 原始租户 Namespace（集中归档副本时填充） |
-| `spec.resourceRef` | `ObjectReference` | 被计量资源对象引用（`apiVersion`、`kind`、`name`、`uid`） |
-| `spec.workloadRef` | `ObjectReference` | 溯源解析出的顶层根负载（独立资源则指向自身） |
-| `spec.ownerChain` | `[]ObjectReference` | 从直接父控制器到顶层根负载的控制链 |
-| `spec.windowStart` / `spec.windowEnd` | `Time` | 对齐后的 UTC 窗口起止边界 `[windowStart, windowEnd)` |
-| `spec.retentionPeriod` | `*Duration` | 封账后生效的 TTL 保留时长快照 |
-| `spec.exportRequired` | `bool` | 是否要求在 TTL 删除前完成外部 Sink 导出 |
-| `spec.exportMaxHoldPeriod` | `*Duration` | 未导出记录允许超出 TTL 的最大额外保留时长快照 |
-| `status.activeRange` | `*ActiveTimeRange` | 窗口内实际活跃起止时间（`startTime`、`endTime`）与上次积分水位线（`lastSampleTime`） |
-| `status.activeSeconds` | `int64` | 窗口内累计活跃秒数 |
-| `status.requests` | `ResourceList` | 最新生效的标准 K8s 资源配额快照（含 `dra.resource.k8s.io/*` 与 `service.k8s.io/loadbalancer`） |
-| `status.usage.cpuMilliCoreSeconds` | `int64` | 累计 CPU 请求毫核·秒（`1 Core * 1h = 3,600,000`） |
-| `status.usage.memoryByteSeconds` | `int64` | 累计内存请求字节·秒 |
-| `status.usage.ephemeralStorageByteSeconds` | `int64` | 累计临时存储请求字节·秒 |
-| `status.usage.storageByteSeconds` | `int64` | 累计已绑定 PVC 持久存储（及 Quota storage）字节·秒 |
-| `status.usage.snapshotStorageByteSeconds` | `int64` | 累计 `VolumeSnapshot` `restoreSize` 字节·秒 |
-| `status.usage.extendedSeconds` | `map[string]int64` | 累计扩展设备资源单位·秒（如 `nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca`、`dra.resource.k8s.io/*`、`service.k8s.io/loadbalancer`） |
-| `status.dimensions` | `map[string]string` | 提取的客观元数据维度（PVC 自动附带 `storageClassName`/`volumeMode`、LB Service 附带 `loadBalancerClass`、VolumeSnapshot 附带 `volumeSnapshotClassName`） |
-| `status.windowClosed` | `bool` | 是否已封账只读 |
-| `status.exported` | `bool` | 是否已成功导出至全部配置的 Sink |
-| `status.exportedAt` | `*Time` | 导出完成时间 |
-| `status.exportAttempts` | `int32` | 已执行导出尝试次数 |
-| `status.lastExportError` | `string` | 最近一次导出错误信息（最长截断至 1024 字节） |
-| `status.lastUpdateTime` | `*Time` | 最近一次状态更新墙钟时间 |
-| `status.conditions` | `[]Condition` | 状态条件：`Ready`、`Exported` |
+| `metering.scclabs.dev/meter` | 两类账本 | 所属策略 |
+| `metering.scclabs.dev/cluster` | 两类账本 | 来源集群（设置 `--cluster-name` 时） |
+| `metering.scclabs.dev/resource-kind` | 两类账本 | 资源类型 |
+| `metering.scclabs.dev/workload-kind` / `metering.scclabs.dev/workload-name` | 两类账本 | 根负载 |
+| `metering.scclabs.dev/window-start` / `metering.scclabs.dev/window-end` | 两类账本 | UTC 窗口边界（`YYYYMMDDHHmm`） |
+| `metering.scclabs.dev/window-closed` | 两类账本 | `"true"` 表示已封账 |
+| `metering.scclabs.dev/exported` | 两类账本 | `"true"` 表示已导出 |
 
----
+后台 GC 使用 `window-closed`、`exported` 与 `window-end` 标签做服务端分页筛选（`PartialObjectMetadata`，每页 500）。
 
-## 3. ResourceUsageSummary（Namespaced 作用域，简称 `rusummary`）
+## 7. CEL 校验保证（`x-kubernetes-validations`）
 
-当 `ResourceMeter.spec.rollup.enabled: true` 时，由 `ResourceUsageSummaryReconciler` 在租户 `Namespace` 下创建并维护，按 `rollup.windowDuration` 对齐聚合已封账的 `ResourceUsage` 明细。
+| 对象 | 规则 |
+|---|---|
+| `ResourceMeter.spec` | `windowDuration` 设置后不可变（按 `duration()` 语义比较，`1h` 等价 `1h0m0s`） |
+| `ResourceMeter.spec.windowDuration` | `1m`～`24h`，且整除 `24h` |
+| `ResourceMeter.spec.rollup.windowDuration` | `1m`～`720h`，且是 `windowDuration` 的整数倍 |
+| `ResourceMeter.spec` | `ledgerMode: SummaryOnly` 要求 `rollup.enabled`；`ledgerMode: StreamOnly` 要求至少一个 Sink |
+| `retentionPeriod` / `rollup.retentionPeriod` / `exportMaxHoldPeriod` | 非负 |
+| `spec.export.webhook.url` | `https://` 或 `http://` 方案 |
+| `spec.export.webhook.headers` | 凭据、路由与云元数据请求头黑名单 |
+| `spec.export.s3` | `secretRef` 必填 |
+| 账本 `spec` | 整体不可变（`self == oldSelf`），且 `windowEnd > windowStart` |
+| 账本 `status` | `windowClosed` 不可由 `true` 回退；封账后 `usage`、`activeSeconds` 冻结；`usage` 各分量、`activeSeconds`、`recordCount` 单调不减 |
 
-### 标准索引标签（`metadata.labels`）
+在此之上，默认开启的 `ValidatingAdmissionPolicy`（Kubernetes 1.30+）仅允许控制器 ServiceAccount、`exemptUsers` 与 `exemptGroups`（默认 `system:masters`）创建、修改、删除账本及其 `/status`；Namespace 控制器在删除 Namespace 时的级联删除不受影响。
 
-- 固定包含：`metering.scclabs.dev/meter`、`metering.scclabs.dev/window-start`、`metering.scclabs.dev/window-closed`；
-- 按配置可选附带：`metering.scclabs.dev/workload-kind` 与 `metering.scclabs.dev/workload-name`（当 `groupBy` 包含 `Workload`）、`metering.scclabs.dev/resource-kind`（当 `groupBy` 包含 `ResourceKind`）、`metering.scclabs.dev/cluster`（当配置 `--cluster-name`）、`metering.scclabs.dev/exported`（当开启 `export.includeSummaries`）。
+## 8. TTL 保留与导出保持
 
-### 字段参考
+后台循环（`--gc-interval`，默认 `15m`）对已封账账本执行：
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `spec.meterRef` | `string` | 关联的 `ResourceMeter` 名称 |
-| `spec.clusterName` | `string` | 来源集群名称快照 |
-| `spec.windowStart` / `spec.windowEnd` | `Time` | 对齐后的 Rollup UTC 窗口起止边界 `[windowStart, windowEnd)` |
-| `spec.groupBy` | `[]RollupGroupBy` | 生成本汇总记录所采用的分组键列表 |
-| `spec.workloadRef` | `*ObjectReference` | 按 `Workload` 分组时对应的根负载引用 |
-| `spec.resourceKind` | `MeteredResourceKind` | 按 `ResourceKind` 分组时对应的资源类型 |
-| `spec.dimensions` | `map[string]string` | 按 `rollup.dimensionKeys` 提取并共享于该分组的维度键值对 |
-| `spec.retentionPeriod` | `*Duration` | 封账后生效的 TTL 保留时长快照（默认 `720h`） |
-| `spec.exportRequired` | `bool` | 是否要求在 TTL 删除前完成外部 Sink 导出 |
-| `spec.exportMaxHoldPeriod` | `*Duration` | 未导出汇总记录允许超出 TTL 的最大额外保留时长快照 |
-| `status.recordCount` | `int32` | 聚合进本汇总的源 `ResourceUsage` 记录数 |
-| `status.activeSeconds` | `int64` | 聚合的源记录 `activeSeconds` 总和 |
-| `status.usage` | `UsageQuantities` | 聚合后的无损资源·秒总和（含 `cpuMilliCoreSeconds`、`memoryByteSeconds`、`ephemeralStorageByteSeconds`、`storageByteSeconds`、`snapshotStorageByteSeconds` 与 `extendedSeconds`） |
-| `status.windowClosed` | `bool` | 汇总桶时间结束且无重叠未封账源窗口后置为 `true` |
-| `status.exported` | `bool` | 是否已成功导出至配置 Sink |
-| `status.exportedAt` | `*Time` | 导出完成时间 |
-| `status.exportAttempts` | `int32` | 已执行导出尝试次数 |
-| `status.lastExportError` | `string` | 最近一次导出错误信息 |
-| `status.lastUpdateTime` | `*Time` | 最近一次状态更新墙钟时间 |
-| `status.conditions` | `[]Condition` | 状态条件：`Ready`、`Exported` |
+1. 从**父 `ResourceMeter` 实时读取**保留期：`ResourceUsage` 使用 `spec.retentionPeriod`，`ResourceUsageSummary` 使用 `spec.rollup.retentionPeriod`；父策略已删除时分别回退默认 `168h` / `720h`，且不再施加导出保持。
+2. 到期条件：`now >= windowEnd + retention`；保留期为 `0s` 时永不自动删除。
+3. 导出保持：若 `spec.export.requireExportBeforeDelete: true` 且记录尚未导出（`exported != true`），最多延后到 `windowEnd + retention + exportMaxHoldPeriod` 再删除。
+4. 同一循环还会重试未导出的记录（仅补发尚未成功的 Sink）。
 
----
-
-## 4. CEL 校验保证与 TTL 导出保持语义
-
-### CEL 校验规则（`x-kubernetes-validations`）
-
-1. **`ResourceMeter`**：
-   - `windowDuration` 必须介于 `1m` 与 `24h` 之间，且设置后不可变（采用语义时长 `duration(self.windowDuration) == duration(oldSelf.windowDuration)` 比较，兼容 `"1h"` 与 `"1h0m0s"` 格式）；
-   - `collectionInterval` 不低于 `10s`；`retentionPeriod` 必须为非负时长（`>= 0s`）。
-2. **`ResourceUsage`**：
-   - `spec.meterRef`、`spec.resourceRef`、`spec.windowStart`、`spec.windowEnd` 创建后不可修改，且 `windowEnd > windowStart`；
-   - 根对象级规则强制保证 `status.windowClosed` 一旦为 `true`，任何更新均不得将其回退为 `false`（即便请求体省略 `status` 亦无法绕过）。
-3. **`ResourceUsageSummary`**：
-   - `spec.meterRef`、`spec.windowStart`、`spec.windowEnd` 创建后不可修改，且 `windowEnd > windowStart`；
-   - 根对象级规则同样强制保证 `status.windowClosed` 不可由 `true` 回退为 `false`。
-
-### TTL 保留与导出保持语义（TTL Hold）
-
-- `ResourceUsageReconciler` 负责定时检查并清理过期 `ResourceUsage` 记录；当启用汇总后，`ResourceUsageSummaryReconciler` 以同样规则清理过期 `ResourceUsageSummary` 记录。
-- **标准过期时刻**：`windowEnd + retentionPeriod`（若 `retentionPeriod` 未设置或 `<= 0s`，则关闭自动删除）。
-- **导出保持（Export Hold）**：若记录满足 `spec.exportRequired == true && !status.exported`，控制器会暂缓 TTL 删除，将删除时间延后至最多 `windowEnd + retentionPeriod + exportMaxHoldPeriod`（`exportMaxHoldPeriod` 默认 `24h`）。一旦导出完成（`status.exported == true`）或最大持有期届满，控制器即执行删除。
-
----
-
-## 5. 常用查询命令
+## 9. 常用查询命令
 
 ```bash
-# 查看全局计量策略状态（含 Paused 与 Ready 列）
+# 全局策略状态
 kubectl get rmeter
 
-# 租户查看自身 Namespace 用量明细与汇总
-kubectl get rusage -n <tenant-namespace>
-kubectl get rusummary -n <tenant-namespace>
+# 租户查看自身 Namespace 的明细与汇总
+kubectl get rusage -n team-a
+kubectl get rusummary -n team-a
 
-# 平台计费系统拉取指定 UTC 整点已封账且未导出的切片
-kubectl get rusage -A \
-  -l metering.scclabs.dev/window-closed=true,metering.scclabs.dev/exported=false,metering.scclabs.dev/window-start=202612060400
+# 拉取某个 UTC 窗口内已封账且未导出的明细
+kubectl get rusage -A -l 'metering.scclabs.dev/window-start=202612061000,metering.scclabs.dev/window-closed=true,metering.scclabs.dev/exported!=true'
 
-# 按来源集群或归档原始 Namespace 筛选
-kubectl get rusage -n metering-archive \
-  -l metering.scclabs.dev/source-namespace=team-alpha
+# 按来源集群筛选
+kubectl get rusage -A -l metering.scclabs.dev/cluster=prod-1
 ```

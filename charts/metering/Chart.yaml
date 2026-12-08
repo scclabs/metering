@@ -1,10 +1,10 @@
 apiVersion: v2
 name: metering
-description: Kubernetes 资源计量算子，基于请求配额统计 CPU、内存、GPU、RDMA 与存储用量并按窗口切片产出账单记录
+description: Deterministic resource-usage metering ledger (metering only, no billing) for Kubernetes namespaces and generic workloads
 type: application
 
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.5.0
+appVersion: "0.5.0"
 
 home: https://github.com/scclabs/metering
 sources:
@@ -12,6 +12,7 @@ sources:
 keywords:
   - kubernetes
   - operator
+  - metering
 
 annotations:
   kubebuilder.io/generated-by: kubebuilder

@@ -1,0 +1,28 @@
+# Large-scale mode: only per-Namespace/Workload ResourceUsageSummary objects are written to etcd;
+# every sealed per-resource window is streamed to the S3 sink in gzip micro-batches.
+apiVersion: metering.scclabs.dev/v1alpha1
+kind: ResourceMeter
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: cluster-summary-only
+spec:
+  windowDuration: 1h
+  ledgerMode: SummaryOnly
+  export:
+    s3:
+      endpoint: https://minio.example.org
+      bucket: metering
+      prefix: clusters/prod
+      usePathStyle: true
+      compression: gzip
+      secretRef:
+        name: metering-s3-credentials
+    includeSummaries: true
+  rollup:
+    enabled: true
+    windowDuration: 24h
+    # An explicit empty list produces one summary per tenant Namespace and rollup window.
+    groupBy: []
+    retentionPeriod: 720h

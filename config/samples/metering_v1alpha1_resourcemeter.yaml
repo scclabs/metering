@@ -6,19 +6,18 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: cluster-default
 spec:
+  # kube-system, kube-public, kube-node-lease, metering-system and the controller namespace
+  # are always excluded; list additional non-tenant namespaces here.
   selector:
     excludeNamespaces:
-      - kube-system
-      - kube-public
-      - kube-node-lease
-      - metering-system
+      - monitoring
   windowDuration: 1h
-  collectionInterval: 1m
+  ledgerMode: PerResourceOnSeal
   retentionPeriod: 168h
   dimensions:
     namespaceLabels:
       - team
-      - cost-center
+      - department
     nodeLabels:
       - node.kubernetes.io/instance-type
       - nvidia.com/gpu.product

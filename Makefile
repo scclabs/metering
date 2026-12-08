@@ -63,12 +63,10 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
+# The e2e suite lives under 'test/e2e'. The default setup assumes Kind is pre-installed and
+# builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= metering-test-e2e
 
 .PHONY: setup-test-e2e
@@ -93,6 +91,16 @@ test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expect
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)
+
+.PHONY: sync-manifests
+sync-manifests: kustomize ## Sync chart CRDs/manager RBAC/dashboard from generated manifests and rebuild dist/install.yaml.
+	KUSTOMIZE="$(KUSTOMIZE)" ./hack/sync-manifests.sh
+
+.PHONY: verify-consistency
+verify-consistency: manifests generate fmt vet kustomize ## Regenerate everything and fail if code, docs, chart and manifests drift.
+	KUSTOMIZE="$(KUSTOMIZE)" ./hack/sync-manifests.sh
+	go test ./internal/consistency/... -count=1
+	git diff --exit-code
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -139,7 +147,7 @@ docker-push: ## Push docker image with the manager.
 # - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 # - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
 # To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+PLATFORMS ?= linux/amd64,linux/arm64
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
@@ -154,7 +162,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	KUSTOMIZE="$(KUSTOMIZE)" ./hack/sync-manifests.sh
 
 ##@ Deployment
 

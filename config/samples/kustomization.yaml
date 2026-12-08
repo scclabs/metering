@@ -1,7 +1,9 @@
 ## Append samples of your project ##
 resources:
 - metering_v1alpha1_resourcemeter.yaml
+- metering_v1alpha1_resourcemeter_pods.yaml
+- metering_v1alpha1_resourcemeter_pvcs.yaml
 - metering_v1alpha1_resourcemeter_export_rollup.yaml
+- metering_v1alpha1_resourcemeter_summary_only.yaml
 - metering_v1alpha1_resourcemeter_modern.yaml
-- metering_v1alpha1_resourceusage.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

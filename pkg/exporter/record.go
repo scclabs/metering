@@ -41,7 +41,7 @@ const (
 	FormatJSON = "json"
 	// FormatCloudEvents exports records wrapped in CloudEvents v1.0 JSON envelopes.
 	FormatCloudEvents = "cloudevents"
-	// FormatFOCUS exports objective, billing-neutral FinOps FOCUS-aligned usage rows.
+	// FormatFOCUS exports vendor-neutral FOCUS-aligned usage rows (no pricing fields).
 	FormatFOCUS = "focus"
 
 	// RecordTypeUsage identifies a per-resource sealed ResourceUsage record.
@@ -131,7 +131,7 @@ type CloudEvent struct {
 	Data            ExportRecord `json:"data"`
 }
 
-// FOCUSRow represents one FinOps FOCUS-aligned objective usage row without pricing or currency fields.
+// FOCUSRow represents one vendor-neutral FOCUS-aligned usage row without pricing or currency fields.
 type FOCUSRow struct {
 	ChargePeriodStart time.Time         `json:"ChargePeriodStart"`
 	ChargePeriodEnd   time.Time         `json:"ChargePeriodEnd"`
@@ -327,7 +327,7 @@ func BuildCloudEvent(rec ExportRecord) CloudEvent {
 	}
 }
 
-// BuildFOCUSRows converts an ExportRecord into objective FinOps FOCUS-aligned usage rows,
+// BuildFOCUSRows converts an ExportRecord into vendor-neutral FOCUS-aligned usage rows,
 // emitting one row per non-zero resource metric.
 func BuildFOCUSRows(rec ExportRecord) []FOCUSRow {
 	rows := make([]FOCUSRow, 0, 5+len(rec.Usage.ExtendedSeconds))

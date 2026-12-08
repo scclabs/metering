@@ -28,8 +28,8 @@ spec:
     - jsonPath: .spec.windowDuration
       name: Window
       type: string
-    - jsonPath: .spec.collectionInterval
-      name: Interval
+    - jsonPath: .spec.ledgerMode
+      name: Ledger
       type: string
     - jsonPath: .spec.retentionPeriod
       name: Retention
@@ -39,6 +39,9 @@ spec:
       type: boolean
     - jsonPath: .status.observedNamespaces
       name: Namespaces
+      type: integer
+    - jsonPath: .status.observedResources
+      name: Resources
       type: integer
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
@@ -72,22 +75,10 @@ spec:
           spec:
             description: spec defines the desired state of ResourceMeter
             properties:
-              archiveNamespace:
-                description: |-
-                  ArchiveNamespace optionally routes created ResourceUsage and ResourceUsageSummary records
-                  into a central archive Namespace instead of each source tenant Namespace.
-                type: string
-              collectionInterval:
-                default: 1m
-                description: CollectionInterval is the periodic watermark advancement
-                  interval for running resources.
-                type: string
-                x-kubernetes-validations:
-                - message: collectionInterval must be at least 10s
-                  rule: duration(self) >= duration('10s')
               dimensions:
-                description: Dimensions configures generic metadata extraction from
-                  Namespace, Resource, Workload, and Node.
+                description: |-
+                  Dimensions configures generic metadata extraction from Namespace, Resource, Workload, and Node.
+                  Only the label/annotation keys listed here are retained in the controller's informer caches.
                 properties:
                   builtinFields:
                     description: |-
@@ -157,12 +148,17 @@ spec:
                       ExportMaxHoldPeriod bounds how long unexported records are retained before TTL deletion proceeds
                       (defaults to 24h when omitted or <= 0).
                     type: string
+                    x-kubernetes-validations:
+                    - message: exportMaxHoldPeriod must be non-negative
+                      rule: duration(self) >= duration('0s')
                   file:
                     description: File configures a local filesystem export sink.
                     properties:
                       directory:
-                        description: Directory is the base filesystem path where partitioned
-                          JSONL files are written.
+                        description: Directory is the relative sub-directory under
+                          --export-file-root where partitioned JSONL files are written.
+                        maxLength: 512
+                        minLength: 1
                         type: string
                       format:
                         default: json
@@ -192,6 +188,15 @@ spec:
                       bucket:
                         description: Bucket is the destination S3 bucket name.
                         type: string
+                      compression:
+                        default: none
+                        description: |-
+                          Compression selects the object payload compression (none or gzip; defaults to none).
+                          gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+                        enum:
+                        - none
+                        - gzip
+                        type: string
                       endpoint:
                         description: Endpoint is the optional custom S3 endpoint URL
                           (for example MinIO or Ceph RGW).
@@ -214,15 +219,14 @@ spec:
                           signing.
                         type: string
                       secretRef:
-                        description: SecretRef references a Secret providing accessKeyId,
-                          secretAccessKey, and optional sessionToken.
+                        description: |-
+                          SecretRef references a Secret (in the controller Namespace) providing the
+                          accessKeyId, secretAccessKey, and optional sessionToken keys.
                         properties:
                           name:
-                            description: Name of the Secret.
-                            type: string
-                          namespace:
-                            description: Namespace of the Secret (optional; defaults
-                              to the controller pod namespace).
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
                             type: string
                         required:
                         - name
@@ -236,6 +240,7 @@ spec:
                         type: boolean
                     required:
                     - bucket
+                    - secretRef
                     type: object
                   webhook:
                     description: Webhook configures an HTTP webhook export sink.
@@ -252,23 +257,33 @@ spec:
                       headers:
                         additionalProperties:
                           type: string
-                        description: Headers specifies additional static HTTP headers
-                          sent with each request.
+                        description: |-
+                          Headers specifies additional static, non-sensitive HTTP headers sent with each request.
+                          Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
+                          Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
+                        maxProperties: 32
                         type: object
+                        x-kubernetes-validations:
+                        - message: headers must not set credential, routing, or cloud
+                            metadata headers
+                          rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                            'proxy-authorization', 'cookie', 'set-cookie', 'host',
+                            'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                            && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
+                            && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
                       insecureSkipVerify:
                         description: InsecureSkipVerify skips TLS certificate verification
                           when true.
                         type: boolean
                       secretRef:
-                        description: SecretRef optionally references a Secret providing
-                          bearerToken and/or hmacSecret keys.
+                        description: |-
+                          SecretRef optionally references a Secret (in the controller Namespace) providing
+                          the bearerToken and/or hmacSecret keys.
                         properties:
                           name:
-                            description: Name of the Secret.
-                            type: string
-                          namespace:
-                            description: Namespace of the Secret (optional; defaults
-                              to the controller pod namespace).
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
                             type: string
                         required:
                         - name
@@ -277,13 +292,29 @@ spec:
                         description: Timeout overrides the HTTP request timeout.
                         type: string
                       url:
-                        description: URL is the target HTTP/HTTPS endpoint receiving
-                          exported records.
+                        description: |-
+                          URL is the target HTTPS endpoint receiving exported records. Plain http:// URLs are
+                          rejected at runtime unless the controller runs with --export-allow-insecure-http.
+                        maxLength: 2048
                         type: string
+                        x-kubernetes-validations:
+                        - message: url must use the https:// (or explicitly allowed
+                            http://) scheme
+                          rule: self.startsWith('https://') || self.startsWith('http://')
                     required:
                     - url
                     type: object
                 type: object
+              ledgerMode:
+                default: PerResourceOnSeal
+                description: |-
+                  LedgerMode selects which ledger objects are persisted into etcd when windows are sealed:
+                  PerResourceOnSeal (default), SummaryOnly (requires rollup), or StreamOnly (requires export sinks).
+                enum:
+                - PerResourceOnSeal
+                - SummaryOnly
+                - StreamOnly
+                type: string
               nodeMetering:
                 description: NodeMetering configures cluster Node metering and tenant
                   attribution.
@@ -343,8 +374,9 @@ spec:
                     type: string
                 type: object
               paused:
-                description: Paused suspends periodic reconciliation and metering
-                  sweeps for this ResourceMeter when true.
+                description: |-
+                  Paused suspends metering for this ResourceMeter when true. Open windows are sealed at the
+                  pause time and no new usage accrues until the meter is resumed.
                 type: boolean
               podPolicy:
                 description: PodPolicy configures Pod start trigger, resource calculation
@@ -382,19 +414,15 @@ spec:
                 default: 168h
                 description: |-
                   RetentionPeriod defines how long closed ResourceUsage records are kept before TTL deletion.
-                  Set to "0s" to disable automatic deletion.
+                  Set to "0s" to disable automatic deletion. Changes apply to existing records immediately.
                 type: string
                 x-kubernetes-validations:
                 - message: retentionPeriod must be non-negative
                   rule: duration(self) >= duration('0s')
               rollup:
-                description: Rollup configures periodic aggregation into ResourceUsageSummary
-                  records.
+                description: Rollup configures aggregation of sealed windows into
+                  ResourceUsageSummary records.
                 properties:
-                  compactSourceAfterRollup:
-                    description: CompactSourceAfterRollup marks source ResourceUsage
-                      records eligible for earlier compaction once rolled up.
-                    type: boolean
                   dimensionKeys:
                     description: DimensionKeys restricts which dimension keys are
                       propagated into ResourceUsageSummary records.
@@ -408,28 +436,38 @@ spec:
                   groupBy:
                     default:
                     - Workload
-                    description: GroupBy defines the dimensions used to group source
-                      ResourceUsage records (defaults to ["Workload"]).
+                    description: |-
+                      GroupBy defines the keys used to group sealed windows inside each tenant Namespace
+                      (defaults to ["Workload"]; an explicit empty list produces one summary per Namespace).
                     items:
-                      description: RollupGroupBy defines grouping keys when aggregating
-                        ResourceUsage into ResourceUsageSummary.
+                      description: |-
+                        RollupGroupBy defines grouping keys when aggregating sealed windows into ResourceUsageSummary.
+                        Summaries are always scoped to the tenant Namespace; an empty list yields one summary per Namespace.
                       enum:
-                      - Namespace
                       - Workload
                       - ResourceKind
                       type: string
                     type: array
+                    x-kubernetes-list-type: set
                   retentionPeriod:
                     default: 720h
                     description: |-
                       RetentionPeriod defines how long closed ResourceUsageSummary records are kept before TTL deletion
                       (defaults to 720h; set to "0s" to disable automatic deletion).
                     type: string
+                    x-kubernetes-validations:
+                    - message: rollup.retentionPeriod must be non-negative
+                      rule: duration(self) >= duration('0s')
                   windowDuration:
                     default: 24h
-                    description: WindowDuration is the rollup UTC bucket size (defaults
-                      to 24h).
+                    description: |-
+                      WindowDuration is the rollup UTC bucket size (defaults to 24h). It must be a whole multiple of
+                      the ResourceMeter windowDuration and between 1m and 720h.
                     type: string
+                    x-kubernetes-validations:
+                    - message: rollup.windowDuration must be between 1m and 720h
+                      rule: duration(self) >= duration('1m') && duration(self) <=
+                        duration('720h')
                 type: object
               selector:
                 description: Selector defines which tenant namespaces and workload
@@ -437,8 +475,9 @@ spec:
                 properties:
                   excludeNamespaces:
                     description: |-
-                      ExcludeNamespaces skips system or unmanaged Namespaces.
-                      Defaults to ["kube-system", "kube-public", "kube-node-lease", "metering-system"] when omitted.
+                      ExcludeNamespaces skips additional unmanaged Namespaces. The protected system Namespaces
+                      (kube-system, kube-public, kube-node-lease, metering-system and the controller Namespace)
+                      are always excluded regardless of this list.
                     items:
                       type: string
                     type: array
@@ -538,8 +577,9 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                   namespaces:
-                    description: Namespaces restricts metering to an explicit allowlist
-                      of Namespace names when non-empty.
+                    description: |-
+                      Namespaces restricts metering to an explicit allowlist of Namespace names when non-empty.
+                      ProtectedSystemNamespaces and the controller Namespace are never metered, even if listed here.
                     items:
                       type: string
                     type: array
@@ -562,18 +602,33 @@ spec:
                 type: object
               windowDuration:
                 default: 1h
-                description: WindowDuration is the deterministic UTC bucket size (for
-                  example "1h", "15m").
+                description: |-
+                  WindowDuration is the deterministic UTC bucket size (for example "1h", "15m"). It must divide
+                  24h evenly so bucket boundaries are globally aligned to UTC midnight.
                 type: string
                 x-kubernetes-validations:
                 - message: windowDuration must be between 1m and 24h
                   rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
+                - message: windowDuration must evenly divide 24h
+                  rule: duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds()
+                    == 0
             type: object
             x-kubernetes-validations:
             - message: windowDuration is immutable once set
               rule: (!has(oldSelf.windowDuration) && !has(self.windowDuration)) ||
                 (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration)
                 == duration(oldSelf.windowDuration))
+            - message: rollup.windowDuration must be a whole multiple of windowDuration
+              rule: '!has(self.rollup) || !has(self.rollup.windowDuration) || duration(self.rollup.windowDuration).getSeconds()
+                % (has(self.windowDuration) ? duration(self.windowDuration).getSeconds()
+                : 3600) == 0'
+            - message: ledgerMode SummaryOnly requires rollup.enabled
+              rule: '!has(self.ledgerMode) || self.ledgerMode != ''SummaryOnly'' ||
+                (has(self.rollup) && has(self.rollup.enabled) && self.rollup.enabled)'
+            - message: ledgerMode StreamOnly requires at least one export sink
+              rule: '!has(self.ledgerMode) || self.ledgerMode != ''StreamOnly'' ||
+                (has(self.export) && (has(self.export.webhook) || has(self.export.s3)
+                || has(self.export.file)))'
           status:
             description: status defines the observed state of ResourceMeter
             properties:
@@ -639,17 +694,22 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               lastSyncTime:
-                description: LastSyncTime is when periodic reconciliation last completed.
+                description: LastSyncTime is when any shard last updated this status.
                 format: date-time
                 type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent metadata.generation
+                  processed by the controller.
+                format: int64
+                type: integer
               observedNamespaces:
-                description: ObservedNamespaces records the count of active tenant
-                  Namespaces matched in the latest reconcile.
+                description: ObservedNamespaces records the total count of tenant
+                  Namespaces matched across all shards.
                 format: int32
                 type: integer
               observedResources:
-                description: ObservedResources records the total count of metered
-                  live resources observed in the latest reconcile.
+                description: ObservedResources records the total count of tracked
+                  resources across all shards.
                 format: int32
                 type: integer
               overlappingMeters:
@@ -658,6 +718,46 @@ spec:
                 items:
                   type: string
                 type: array
+              shards:
+                description: Shards reports per-shard progress and settled watermarks.
+                items:
+                  description: ShardStatus reports the progress of one controller
+                    shard for a ResourceMeter.
+                  properties:
+                    index:
+                      description: Index is the shard index (0-based) that owns this
+                        entry.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    lastSyncTime:
+                      description: LastSyncTime is when this shard last sealed windows
+                        or resynchronized the policy.
+                      format: date-time
+                      type: string
+                    observedNamespaces:
+                      description: ObservedNamespaces records the count of tenant
+                        Namespaces matched by this shard.
+                      format: int32
+                      type: integer
+                    observedResources:
+                      description: ObservedResources records the count of resources
+                        currently tracked in memory by this shard.
+                      format: int32
+                      type: integer
+                    settledWindowEnd:
+                      description: |-
+                        SettledWindowEnd is the monotonic watermark up to which every window has been sealed by this shard.
+                        Windows ending at or before this time are never rebuilt after a restart.
+                      format: date-time
+                      type: string
+                  required:
+                  - index
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - index
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true
@@ -754,14 +854,6 @@ spec:
                 description: ClusterName identifies the source cluster producing this
                   usage record.
                 type: string
-              exportMaxHoldPeriod:
-                description: ExportMaxHoldPeriod bounds how long an unexported record
-                  is held past TTL expiration.
-                type: string
-              exportRequired:
-                description: ExportRequired indicates whether this record must be
-                  exported before TTL deletion (subject to ExportMaxHoldPeriod).
-                type: boolean
               meterRef:
                 description: MeterRef is the name of the cluster-scoped ResourceMeter
                   policy.
@@ -814,14 +906,6 @@ spec:
                 - kind
                 - name
                 type: object
-              retentionPeriod:
-                description: RetentionPeriod snapshots the TTL duration applied once
-                  WindowClosed becomes true.
-                type: string
-              sourceNamespace:
-                description: SourceNamespace records the originating tenant Namespace
-                  (especially when archived centrally).
-                type: string
               windowEnd:
                 description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
                 format: date-time
@@ -861,9 +945,8 @@ spec:
             - workloadRef
             type: object
             x-kubernetes-validations:
-            - message: meterRef, resourceRef, windowStart, and windowEnd are immutable
-              rule: self.meterRef == oldSelf.meterRef && self.resourceRef == oldSelf.resourceRef
-                && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd
+            - message: spec is immutable
+              rule: self == oldSelf
             - message: windowEnd must be after windowStart
               rule: self.windowEnd > self.windowStart
           status:
@@ -896,9 +979,11 @@ spec:
                 description: ActiveSeconds is the total active duration integrated
                   in this window so far.
                 format: int64
+                minimum: 0
                 type: integer
               conditions:
-                description: Conditions represent standard Kubernetes status conditions.
+                description: Conditions represent standard Kubernetes status conditions
+                  (Ready, Exported).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -961,24 +1046,35 @@ spec:
                 additionalProperties:
                   type: string
                 description: Dimensions holds extracted metadata labels (from Namespace,
-                  Resource, Node, or PVC StorageClass/VolumeMode).
+                  Resource, Workload, Node, or built-in fields).
                 type: object
               exportAttempts:
                 description: ExportAttempts tracks the number of export attempts performed
                   for this record.
                 format: int32
+                minimum: 0
                 type: integer
               exported:
-                description: Exported marks whether this sealed record has been successfully
-                  exported to all configured sinks.
+                description: Exported marks whether this sealed record has been acknowledged
+                  by every configured sink.
                 type: boolean
               exportedAt:
                 description: ExportedAt records when export completed.
                 format: date-time
                 type: string
+              exportedSinks:
+                description: |-
+                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  Retries only target sinks missing from this list.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               lastExportError:
-                description: LastExportError records the most recent export error
-                  message, if any.
+                description: |-
+                  LastExportError records a sanitized, tenant-safe classification of the latest export error.
+                  It never contains sink URLs, credentials, or upstream response bodies.
+                maxLength: 256
                 type: string
               lastUpdateTime:
                 description: LastUpdateTime is the wall-clock timestamp of the latest
@@ -1003,11 +1099,13 @@ spec:
                     description: CPUMilliCoreSeconds accumulates requested CPU in
                       millicore-seconds (1 core * 1s = 1000).
                     format: int64
+                    minimum: 0
                     type: integer
                   ephemeralStorageByteSeconds:
                     description: EphemeralStorageByteSeconds accumulates requested
                       pod ephemeral-storage in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   extendedSeconds:
                     additionalProperties:
@@ -1021,30 +1119,54 @@ spec:
                     description: MemoryByteSeconds accumulates requested memory in
                       byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   snapshotStorageByteSeconds:
                     description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
                       restore size in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   storageByteSeconds:
                     description: StorageByteSeconds accumulates bound PVC storage
                       in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: usage quantities are monotonic and cannot decrease
+                  rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
+                    : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
+                    : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds
+                    : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds
+                    : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds
+                    : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds
+                    : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds
+                    : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds
+                    : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds
+                    : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds
+                    : 0)'
               windowClosed:
                 description: WindowClosed locks this record once the UTC window has
-                  elapsed or the resource has permanently terminated/deleted.
+                  elapsed or the resource terminated.
                 type: boolean
             type: object
+            x-kubernetes-validations:
+            - message: windowClosed cannot be reverted from true to false
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
+                && self.windowClosed)'
+            - message: usage and activeSeconds are immutable once the window is closed
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
+                == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
+                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0))'
+            - message: activeSeconds cannot decrease
+              rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0)'
         required:
         - spec
         type: object
-        x-kubernetes-validations:
-        - message: windowClosed cannot be reverted from true to false
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
-            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:
@@ -1133,22 +1255,15 @@ spec:
                 description: Dimensions holds preserved metadata dimensions shared
                   across the grouped records.
                 type: object
-              exportMaxHoldPeriod:
-                description: ExportMaxHoldPeriod bounds how long an unexported summary
-                  is held past TTL expiration.
-                type: string
-              exportRequired:
-                description: ExportRequired indicates whether this summary must be
-                  exported before TTL deletion.
-                type: boolean
               groupBy:
-                description: GroupBy records the rollup grouping keys applied to produce
-                  this summary.
+                description: |-
+                  GroupBy records the rollup grouping keys applied to produce this summary
+                  (empty means one summary per tenant Namespace).
                 items:
-                  description: RollupGroupBy defines grouping keys when aggregating
-                    ResourceUsage into ResourceUsageSummary.
+                  description: |-
+                    RollupGroupBy defines grouping keys when aggregating sealed windows into ResourceUsageSummary.
+                    Summaries are always scoped to the tenant Namespace; an empty list yields one summary per Namespace.
                   enum:
-                  - Namespace
                   - Workload
                   - ResourceKind
                   type: string
@@ -1167,10 +1282,6 @@ spec:
                 - Service
                 - Node
                 - ResourceQuota
-                type: string
-              retentionPeriod:
-                description: RetentionPeriod snapshots the TTL duration applied once
-                  WindowClosed becomes true.
                 type: string
               windowEnd:
                 description: WindowEnd is the aligned rollup UTC bucket end boundary
@@ -1210,9 +1321,8 @@ spec:
             - windowStart
             type: object
             x-kubernetes-validations:
-            - message: meterRef, windowStart, and windowEnd are immutable
-              rule: self.meterRef == oldSelf.meterRef && self.windowStart == oldSelf.windowStart
-                && self.windowEnd == oldSelf.windowEnd
+            - message: spec is immutable
+              rule: self == oldSelf
             - message: windowEnd must be after windowStart
               rule: self.windowEnd > self.windowStart
           status:
@@ -1220,11 +1330,13 @@ spec:
             properties:
               activeSeconds:
                 description: ActiveSeconds is the sum of activeSeconds across aggregated
-                  source ResourceUsage records.
+                  per-resource windows.
                 format: int64
+                minimum: 0
                 type: integer
               conditions:
-                description: Conditions represent standard Kubernetes status conditions.
+                description: Conditions represent standard Kubernetes status conditions
+                  (Ready, Exported).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -1285,20 +1397,31 @@ spec:
                 x-kubernetes-list-type: map
               exportAttempts:
                 description: ExportAttempts tracks the number of export attempts performed
-                  for this summary.
+                  for this record.
                 format: int32
+                minimum: 0
                 type: integer
               exported:
-                description: Exported marks whether this sealed summary has been successfully
-                  exported to configured sinks.
+                description: Exported marks whether this sealed record has been acknowledged
+                  by every configured sink.
                 type: boolean
               exportedAt:
                 description: ExportedAt records when export completed.
                 format: date-time
                 type: string
+              exportedSinks:
+                description: |-
+                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  Retries only target sinks missing from this list.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               lastExportError:
-                description: LastExportError records the most recent export error
-                  message, if any.
+                description: |-
+                  LastExportError records a sanitized, tenant-safe classification of the latest export error.
+                  It never contains sink URLs, credentials, or upstream response bodies.
+                maxLength: 256
                 type: string
               lastUpdateTime:
                 description: LastUpdateTime is the wall-clock timestamp of the latest
@@ -1306,23 +1429,32 @@ spec:
                 format: date-time
                 type: string
               recordCount:
-                description: RecordCount is the number of source ResourceUsage records
+                description: RecordCount is the number of sealed per-resource windows
                   aggregated into this summary.
                 format: int32
+                minimum: 0
                 type: integer
+              sealedThrough:
+                description: |-
+                  SealedThrough is the end of the latest meter window boundary whose live contributions were folded
+                  into this summary. Boundary seals at or before this time are never applied twice.
+                format: date-time
+                type: string
               usage:
                 description: Usage holds the summed lossless resource-seconds across
-                  aggregated source records.
+                  aggregated per-resource windows.
                 properties:
                   cpuMilliCoreSeconds:
                     description: CPUMilliCoreSeconds accumulates requested CPU in
                       millicore-seconds (1 core * 1s = 1000).
                     format: int64
+                    minimum: 0
                     type: integer
                   ephemeralStorageByteSeconds:
                     description: EphemeralStorageByteSeconds accumulates requested
                       pod ephemeral-storage in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   extendedSeconds:
                     additionalProperties:
@@ -1336,30 +1468,55 @@ spec:
                     description: MemoryByteSeconds accumulates requested memory in
                       byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   snapshotStorageByteSeconds:
                     description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
                       restore size in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   storageByteSeconds:
                     description: StorageByteSeconds accumulates bound PVC storage
                       in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: usage quantities are monotonic and cannot decrease
+                  rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
+                    : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
+                    : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds
+                    : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds
+                    : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds
+                    : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds
+                    : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds
+                    : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds
+                    : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds
+                    : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds
+                    : 0)'
               windowClosed:
-                description: WindowClosed locks this summary once the rollup UTC window
-                  has elapsed and aggregation is final.
+                description: WindowClosed locks this record once the UTC window has
+                  elapsed or the resource terminated.
                 type: boolean
             type: object
+            x-kubernetes-validations:
+            - message: windowClosed cannot be reverted from true to false
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
+                && self.windowClosed)'
+            - message: usage and activeSeconds are immutable once the window is closed
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
+                == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
+                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0))'
+            - message: activeSeconds and recordCount cannot decrease
+              rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount
+                : 0) >= (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)'
         required:
         - spec
         type: object
-        x-kubernetes-validations:
-        - message: windowClosed cannot be reverted from true to false
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
-            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:
@@ -1384,18 +1541,6 @@ metadata:
   namespace: metering-system
 rules:
 - apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
   - coordination.k8s.io
   resources:
   - leases
@@ -1409,6 +1554,7 @@ rules:
   - delete
 - apiGroups:
   - ""
+  - events.k8s.io
   resources:
   - events
   verbs:
@@ -1551,7 +1697,14 @@ rules:
   resources:
   - resourcemeters
   verbs:
-  - '*'
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - metering.scclabs.dev
   resources:
@@ -1622,29 +1775,9 @@ rules:
   resources:
   - resourceusages
   verbs:
-  - '*'
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourceusages/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: metering
-  name: metering-resourceusage-editor-role
-rules:
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourceusages
-  verbs:
   - create
   - delete
+  - deletecollection
   - get
   - list
   - patch
@@ -1693,29 +1826,9 @@ rules:
   resources:
   - resourceusagesummaries
   verbs:
-  - '*'
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourceusagesummaries/status
-  verbs:
-  - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: metering
-  name: metering-resourceusagesummary-editor-role
-rules:
-- apiGroups:
-  - metering.scclabs.dev
-  resources:
-  - resourceusagesummaries
-  verbs:
   - create
   - delete
+  - deletecollection
   - get
   - list
   - patch
@@ -1763,6 +1876,23 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: metering-leader-election-role
+subjects:
+- kind: ServiceAccount
+  name: metering-controller-manager
+  namespace: metering-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: metering
+  name: metering-manager-rolebinding
+  namespace: metering-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manager-role
 subjects:
 - kind: ServiceAccount
   name: metering-controller-manager
@@ -1839,11 +1969,31 @@ spec:
         app.kubernetes.io/name: metering
         control-plane: controller-manager
     spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/arch
+                operator: In
+                values:
+                - amd64
+                - arm64
+              - key: kubernetes.io/os
+                operator: In
+                values:
+                - linux
       containers:
       - args:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
+        - --workers=4
+        - --kube-api-qps=50
+        - --kube-api-burst=100
+        - --gc-interval=15m
+        - --export-batch-size=5000
+        - --export-flush-interval=2s
         command:
         - /manager
         env:
@@ -1851,6 +2001,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
         image: controller:latest
         livenessProbe:
           httpGet:
@@ -1863,6 +2017,9 @@ spec:
         - containerPort: 8081
           name: health
           protocol: TCP
+        - containerPort: 8443
+          name: https
+          protocol: TCP
         readinessProbe:
           httpGet:
             path: /readyz
@@ -1872,7 +2029,7 @@ spec:
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 256Mi
           requests:
             cpu: 10m
             memory: 64Mi
@@ -1893,3 +2050,51 @@ spec:
       serviceAccountName: metering-controller-manager
       terminationGracePeriodSeconds: 30
       volumes: []
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: metering
+  name: metering-protect-usage-records
+  namespace: metering-system
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - metering.scclabs.dev
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      - DELETE
+      resources:
+      - resourceusages
+      - resourceusages/status
+      - resourceusagesummaries
+      - resourceusagesummaries/status
+  validations:
+  - expression: (has(request.userInfo.username) && request.userInfo.username in ["system:serviceaccount:metering-system:metering-controller-manager"])
+      || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in ["system:masters"]))
+      || (request.operation == 'DELETE' && has(request.userInfo.username) && request.userInfo.username
+      in ['system:serviceaccount:kube-system:namespace-controller', 'system:kube-controller-manager'])
+    message: ResourceUsage and ResourceUsageSummary records are immutable metering
+      ledgers and may only be modified by the metering controller ServiceAccount or
+      exempt administrators.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: metering
+  name: metering-protect-usage-records-binding
+  namespace: metering-system
+spec:
+  policyName: metering-protect-usage-records
+  validationActions:
+  - Deny

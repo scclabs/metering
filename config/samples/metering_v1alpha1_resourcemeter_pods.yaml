@@ -7,7 +7,6 @@ spec:
     resourceTypes:
       - Pod
   windowDuration: 1h
-  collectionInterval: 1m
   retentionPeriod: 168h
   dimensions:
     nodeLabels:

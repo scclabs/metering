@@ -62,3 +62,35 @@ When disabled, serviceAccount.name must be set; use "default" to pick the namesp
 {{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" $sa.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Common labels applied to every chart object.
+*/}}
+{{- define "metering.labels" -}}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/name: {{ include "metering.name" . }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+Selector labels of the manager Pods.
+*/}}
+{{- define "metering.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "metering.name" . }}
+control-plane: controller-manager
+{{- end }}
+
+{{/*
+Number of shards (>= 1).
+*/}}
+{{- define "metering.shards" -}}
+{{- max 1 (int ((.Values.sharding | default dict).shards | default 1)) -}}
+{{- end }}
+
+{{/*
+Mount path of the metrics serving certificate.
+*/}}
+{{- define "metering.metricsCertPath" -}}
+/tmp/k8s-metrics-server/metrics-certs
+{{- end }}

@@ -1,16 +1,48 @@
 {{- $mgr := .Values.manager | default dict }}
 {{- $metrics := .Values.metrics | default dict }}
+{{- $tls := $metrics.tls | default dict }}
+{{- $export := $mgr.export | default dict }}
+{{- $fileRoot := $export.fileRoot | default dict }}
+{{- $persistence := $fileRoot.persistence | default dict }}
+{{- $kubeAPI := $mgr.kubeAPI | default dict }}
+{{- $log := $mgr.log | default dict }}
 {{- $healthPort := ($mgr.healthProbe | default dict).port | default 8081 }}
 {{- $metricsPort := $metrics.port | default 8443 }}
+{{- $shards := int (include "metering.shards" .) }}
+{{- $sharded := gt $shards 1 }}
+{{- $mountCerts := and $metrics.enabled $metrics.secure $tls.existingSecret }}
 {{- if or (not (hasKey $mgr "enabled")) ($mgr.enabled) }}
+{{- /* Non-removable container security baseline. mergo ignores `false` overrides, so booleans are set explicitly. */}}
+{{- $ctx := mustMergeOverwrite (dict) (deepCopy ($mgr.securityContext | default dict)) (dict "runAsNonRoot" true "readOnlyRootFilesystem" true) }}
+{{- $_ := set $ctx "allowPrivilegeEscalation" false }}
+{{- $caps := deepCopy ($ctx.capabilities | default dict) }}
+{{- $_ := set $caps "drop" (list "ALL") }}
+{{- $_ := set $ctx "capabilities" $caps }}
+{{- $podCtx := mustMergeOverwrite (dict) (deepCopy ($mgr.podSecurityContext | default dict)) (dict "runAsNonRoot" true) }}
+{{- $exportPath := $fileRoot.path | default "/var/lib/metering/export" }}
+{{- $mounts := list }}
+{{- $volumes := list }}
+{{- if $mountCerts }}
+{{- $mounts = append $mounts (dict "name" "metrics-certs" "mountPath" (include "metering.metricsCertPath" .) "readOnly" true) }}
+{{- $volumes = append $volumes (dict "name" "metrics-certs" "secret" (dict "secretName" $tls.existingSecret "items" (list (dict "key" "tls.crt" "path" "tls.crt") (dict "key" "tls.key" "path" "tls.key")))) }}
+{{- end }}
+{{- if $fileRoot.enabled }}
+{{- $mounts = append $mounts (dict "name" "export-data" "mountPath" $exportPath) }}
+{{- if and $persistence.enabled $persistence.existingClaim }}
+{{- $volumes = append $volumes (dict "name" "export-data" "persistentVolumeClaim" (dict "claimName" $persistence.existingClaim)) }}
+{{- else if and $persistence.enabled (not $sharded) }}
+{{- $volumes = append $volumes (dict "name" "export-data" "persistentVolumeClaim" (dict "claimName" (include "metering.resourceName" (dict "suffix" "export" "context" $)))) }}
+{{- else if not $persistence.enabled }}
+{{- $volumes = append $volumes (dict "name" "export-data" "emptyDir" (pick ($fileRoot.emptyDir | default dict) "sizeLimit")) }}
+{{- end }}
+{{- end }}
+{{- $mounts = concat $mounts ($mgr.extraVolumeMounts | default list) }}
+{{- $volumes = concat $volumes ($mgr.extraVolumes | default list) }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $sharded }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
     control-plane: controller-manager
     {{- with $mgr.labels }}
     {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
@@ -19,154 +51,188 @@ metadata:
     {{- end }}
   name: {{ include "metering.resourceName" (dict "suffix" "controller-manager" "context" $) }}
   namespace: {{ .Release.Namespace }}
-  {{- if $mgr.annotations }}
+  {{- with $mgr.annotations }}
   annotations:
-    {{- toYaml $mgr.annotations | nindent 4 }}
+    {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with $mgr.strategy }}
-  strategy: {{ toYaml . | nindent 6 }}
-  {{- end }}
+  {{- if $sharded }}
+  replicas: {{ $shards }}
+  serviceName: {{ include "metering.resourceName" (dict "suffix" "shards" "context" $) }}
+  podManagementPolicy: Parallel
+  {{- else }}
   replicas: {{ $mgr.replicas | default 1 }}
+  {{- with $mgr.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "metering.name" . }}
-      control-plane: controller-manager
+      {{- include "metering.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
-        {{- with $mgr.pod }}
-        {{- with .annotations }}
+        {{- with ($mgr.pod | default dict).annotations }}
         {{- with omit . "kubectl.kubernetes.io/default-container" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- end }}
-        {{- end }}
       labels:
-        app.kubernetes.io/name: {{ include "metering.name" . }}
-        helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        {{- include "metering.labels" . | nindent 8 }}
         control-plane: controller-manager
-        {{- with $mgr.pod }}
-        {{- with .labels }}
+        {{- with ($mgr.pod | default dict).labels }}
         {{- with omit . "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/managed-by" "control-plane" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- end }}
-        {{- end }}
     spec:
       {{- with $mgr.topologySpreadConstraints }}
-      topologySpreadConstraints: {{ toYaml . | nindent 10 }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $mgr.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
       {{- with $mgr.tolerations }}
-      tolerations: {{ toYaml . | nindent 10 }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $mgr.affinity }}
-      affinity: {{ toYaml . | nindent 10 }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $mgr.nodeSelector }}
-      nodeSelector: {{ toYaml . | nindent 10 }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $mgr.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-      - args:
-        {{- if $metrics.enabled }}
-        - --metrics-bind-address=:{{ $metricsPort }}
-        {{- if not $metrics.secure }}
-        - --metrics-secure=false
-        {{- end }}
-        {{- else }}
-        # Bind to :0 to disable the controller-runtime managed metrics server
-        - --metrics-bind-address=0
-        {{- end }}
-        - --health-probe-bind-address=:{{ $healthPort }}
-        {{- with $mgr.clusterName }}
-        - --cluster-name={{ . }}
-        {{- end }}
-        {{- range $mgr.args }}
-        - {{ tpl . $ }}
-        {{- end }}
+      - name: manager
         command:
         - /manager
+        args:
+        {{- if $metrics.enabled }}
+        - {{ printf "--metrics-bind-address=:%v" $metricsPort | quote }}
+        - {{ printf "--metrics-secure=%t" (ne $metrics.secure false) | quote }}
+        {{- if $mountCerts }}
+        - {{ printf "--metrics-cert-path=%s" (include "metering.metricsCertPath" .) | quote }}
+        {{- end }}
+        {{- else }}
+        - "--metrics-bind-address=0"
+        {{- end }}
+        - {{ printf "--health-probe-bind-address=:%v" $healthPort | quote }}
+        {{- if $mgr.leaderElect }}
+        - "--leader-elect"
+        {{- end }}
+        {{- with $mgr.clusterName }}
+        - {{ printf "--cluster-name=%s" . | quote }}
+        {{- end }}
+        - {{ printf "--workers=%d" (int ($mgr.workers | default 4)) | quote }}
+        - {{ printf "--kube-api-qps=%v" ($kubeAPI.qps | default 50) | quote }}
+        - {{ printf "--kube-api-burst=%d" (int ($kubeAPI.burst | default 100)) | quote }}
+        - {{ printf "--gc-interval=%s" ($mgr.gcInterval | default "15m") | quote }}
+        - {{ printf "--export-batch-size=%d" (int ($export.batchSize | default 5000)) | quote }}
+        - {{ printf "--export-flush-interval=%s" ($export.flushInterval | default "2s") | quote }}
+        {{- if $export.allowInsecureHTTP }}
+        - "--export-allow-insecure-http=true"
+        {{- end }}
+        {{- with $export.allowCIDRs }}
+        - {{ printf "--export-allow-cidrs=%s" (join "," .) | quote }}
+        {{- end }}
+        {{- if $fileRoot.enabled }}
+        - {{ printf "--export-file-root=%s" $exportPath | quote }}
+        {{- end }}
+        {{- if $sharded }}
+        - {{ printf "--shard-total=%d" $shards | quote }}
+        - "--shard-index=-1"
+        {{- end }}
+        {{- with $log.level }}
+        - {{ printf "--zap-log-level=%v" . | quote }}
+        {{- end }}
+        {{- with $log.encoder }}
+        - {{ printf "--zap-encoder=%s" . | quote }}
+        {{- end }}
+        {{- range $mgr.args }}
+        - {{ tpl . $ | quote }}
+        {{- end }}
         env:
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
         {{- with $mgr.extraEnv }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- $img := $mgr.image | default dict }}
-        image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
+        {{- $repo := $img.repository | default "controller" }}
+        image: {{ if contains "@" $repo }}{{ $repo | quote }}{{ else }}{{ printf "%s:%s" $repo ($img.tag | default .Chart.AppVersion) | quote }}{{ end }}
         {{- with $img.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
-        livenessProbe:
-          httpGet:
-            path: /healthz
-            port: {{ $healthPort }}
-          initialDelaySeconds: 15
-          periodSeconds: 20
-        name: manager
         ports:
         - containerPort: {{ $healthPort }}
           name: health
           protocol: TCP
+        {{- if $metrics.enabled }}
+        - containerPort: {{ $metricsPort }}
+          name: {{ if ne $metrics.secure false }}https{{ else }}http{{ end }}
+          protocol: TCP
+        {{- end }}
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 15
+          periodSeconds: 20
         readinessProbe:
           httpGet:
             path: /readyz
-            port: {{ $healthPort }}
+            port: health
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
-          {{- if $mgr.resources }}
-          {{- toYaml $mgr.resources | nindent 10 }}
-          {{- else }}
-          {}
-          {{- end }}
+          {{- toYaml ($mgr.resources | default dict) | nindent 10 }}
         securityContext:
-          {{- if $mgr.securityContext }}
-          {{- toYaml $mgr.securityContext | nindent 10 }}
-          {{- else }}
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-          readOnlyRootFilesystem: true
-          seccompProfile:
-            type: RuntimeDefault
-          {{- end }}
+          {{- toYaml $ctx | nindent 10 }}
+        {{- if $mounts }}
         volumeMounts:
-          {{- if $mgr.extraVolumeMounts }}
-          {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
-          {{- else }}
-          []
-          {{- end }}
-      securityContext:
-        {{- if $mgr.podSecurityContext }}
-        {{- toYaml $mgr.podSecurityContext | nindent 8 }}
+          {{- toYaml $mounts | nindent 10 }}
         {{- else }}
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
+        volumeMounts: []
         {{- end }}
+      securityContext:
+        {{- toYaml $podCtx | nindent 8 }}
       serviceAccountName: {{ include "metering.serviceAccountName" . }}
-      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (ne $mgr.terminationGracePeriodSeconds nil) }}
+      {{- if not (kindIs "invalid" $mgr.terminationGracePeriodSeconds) }}
       terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
       {{- end }}
+      {{- if $volumes }}
       volumes:
-        {{- if $mgr.extraVolumes }}
-        {{- toYaml $mgr.extraVolumes | nindent 8 }}
-        {{- else }}
-        []
-        {{- end }}
+        {{- toYaml $volumes | nindent 8 }}
+      {{- else }}
+      volumes: []
+      {{- end }}
+  {{- if and $sharded $fileRoot.enabled $persistence.enabled (not $persistence.existingClaim) }}
+  volumeClaimTemplates:
+  - metadata:
+      name: export-data
+    spec:
+      accessModes:
+        {{- toYaml ($persistence.accessModes | default (list "ReadWriteOnce")) | nindent 8 }}
+      {{- with $persistence.storageClassName }}
+      storageClassName: {{ . | quote }}
+      {{- end }}
+      resources:
+        requests:
+          storage: {{ $persistence.size | default "10Gi" }}
+  {{- end }}
 {{- end }}

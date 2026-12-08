@@ -1,20 +1,9 @@
-{{- $rbac := .Values.rbac | default dict }}
-{{- if ($rbac.helpers | default dict).enabled }}
+{{- if ((.Values.rbac | default dict).helpers | default dict).enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if $rbac.namespaced }}
-kind: Role
-{{- else }}
 kind: ClusterRole
-{{- end }}
 metadata:
-{{- if $rbac.namespaced }}
-  namespace: {{ .Release.Namespace }}
-{{- end }}
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
   name: {{ include "metering.resourceName" (dict "suffix" "resourceusage-viewer-role" "context" $) }}
 rules:
 - apiGroups:

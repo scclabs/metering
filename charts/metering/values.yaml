@@ -1,226 +1,225 @@
+## Every key in this file is documented in docs/deployment.md ("Helm Chart 参数").
+## The table is verified by `make verify-consistency` (internal/consistency).
+
 ## String to partially override chart.fullname template (will maintain the release name)
-##
-# nameOverride: ""
+nameOverride: ""
 
 ## String to fully override chart.fullname template
-##
-# fullnameOverride: ""
+fullnameOverride: ""
 
-## Configure the controller manager deployment
-##
+## Controller manager workload.
+## sharding.shards == 1 renders a Deployment; sharding.shards > 1 renders a StatefulSet (one Pod per shard).
 manager:
   ## Set to false to skip manager installation
-  ##
   enabled: true
 
+  ## Deployment replicas (only used when sharding.shards == 1). Extra replicas are hot standbys
+  ## behind leader election; they do not add throughput.
   replicas: 1
 
   image:
     repository: ghcr.io/scclabs/metering
-    ## Image tag (defaults to Chart.appVersion if not set)
-    ##
-    # tag: ""
+    ## Image tag (defaults to Chart.appVersion when empty)
+    tag: ""
     pullPolicy: IfNotPresent
 
-  ## Cluster identifier propagated to usage records and exports (--cluster-name)
-  ##
+  ## Image pull secrets, e.g. [{name: myregistrykey}]
+  imagePullSecrets: []
+
+  ## Cluster identifier stamped onto ledgers, exports and metrics (--cluster-name)
   clusterName: ""
 
-  ## Arguments
-  ##
-  args:
-    - --leader-elect
+  ## Enable leader election (--leader-elect). Each shard uses its own lease metering.scclabs.dev-shard-<i>.
+  leaderElect: true
 
-  ## Extra environment variables for the manager container
-  ##
-  # extraEnv: []
+  ## Concurrent resource event workers (--workers)
+  workers: 4
 
-  ## Health probes.
-  ## The manager serves the liveness (/healthz) and readiness (/readyz) endpoints on this port.
-  ##
+  ## Kubernetes API client rate limits (--kube-api-qps / --kube-api-burst)
+  kubeAPI:
+    qps: 50
+    burst: 100
+
+  ## Interval of the background export-retry and TTL garbage-collection loop (--gc-interval)
+  gcInterval: 15m
+
+  ## Export pipeline settings
+  export:
+    ## Allow plain http:// webhook/S3 endpoints (--export-allow-insecure-http). Not recommended.
+    allowInsecureHTTP: false
+    ## Private CIDRs that export sinks may dial despite the SSRF guard (--export-allow-cidrs),
+    ## e.g. ["10.96.0.0/12"] for an in-cluster MinIO.
+    allowCIDRs: []
+    ## Maximum records per export micro-batch (--export-batch-size)
+    batchSize: 5000
+    ## Maximum delay before a partial batch is flushed (--export-flush-interval)
+    flushInterval: 2s
+    ## File sink sandbox root (--export-file-root). When disabled every FileSink is rejected.
+    fileRoot:
+      enabled: false
+      ## Mount path of the export volume inside the manager container
+      path: /var/lib/metering/export
+      ## emptyDir is used when persistence.enabled=false
+      emptyDir:
+        sizeLimit: 1Gi
+      persistence:
+        enabled: false
+        ## Use an existing PVC instead of creating one (Deployment) / volumeClaimTemplates (StatefulSet)
+        existingClaim: ""
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+        size: 10Gi
+
+  ## Logging (zap flags)
+  log:
+    ## --zap-log-level: debug, info, error, or an integer verbosity
+    level: info
+    ## --zap-encoder: json or console
+    encoder: json
+
+  ## Additional arguments appended to /manager. Each entry is rendered through `tpl` and quoted.
+  args: []
+
+  ## Extra environment variables for the manager container (POD_NAMESPACE / POD_NAME are always injected)
+  extraEnv: []
+
+  ## Health probes (/healthz, /readyz)
   healthProbe:
-    # Health probe server port
     port: 8081
 
-  ## Image pull secrets
-  ##
-  # imagePullSecrets:
-  #   - name: myregistrykey
-
-  ## Pod-level security settings
-  ##
+  ## Pod-level security settings (runAsNonRoot is always enforced)
   podSecurityContext:
     runAsNonRoot: true
     seccompProfile:
       type: RuntimeDefault
 
-  ## Container-level security settings
-  ##
+  ## Container-level security settings. User values are merged over a non-removable baseline:
+  ## allowPrivilegeEscalation=false, readOnlyRootFilesystem=true, runAsNonRoot=true, capabilities.drop=[ALL].
   securityContext:
-    runAsNonRoot: true
-    allowPrivilegeEscalation: false
-    capabilities:
-      drop:
-      - ALL
-    readOnlyRootFilesystem: true
     seccompProfile:
       type: RuntimeDefault
 
-  ## Resource limits and requests
-  ##
   resources:
     limits:
       cpu: 500m
-      memory: 128Mi
+      memory: 256Mi
     requests:
       cpu: 10m
       memory: 64Mi
 
-  ## Manager pod's affinity
-  ##
   affinity: {}
-
-  ## Manager pod's node selector
-  ##
   nodeSelector: {}
-
-  ## Manager pod's tolerations
-  ##
   tolerations: []
 
-  ## Deployment strategy
-  ##
-  # strategy:
-  #   type: RollingUpdate
-  #   rollingUpdate:
-  #     maxSurge: 25%
-  #     maxUnavailable: 25%
+  ## Deployment strategy (ignored for the sharded StatefulSet)
+  strategy: {}
 
-  ## Priority class name
-  ##
-  # priorityClassName: ""
+  priorityClassName: ""
+  topologySpreadConstraints: []
 
-  ## Topology spread constraints
-  ##
-  # topologySpreadConstraints: []
-
-  ## Termination grace period seconds
-  ##
+  ## Must leave time for the leader-aware checkpoint flush on shutdown
   terminationGracePeriodSeconds: 30
 
-  ## Custom Deployment labels
-  ##
-  # labels: {}
+  ## Extra labels / annotations on the Deployment or StatefulSet
+  labels: {}
+  annotations: {}
 
-  ## Custom Deployment annotations
-  ##
-  # annotations: {}
+  ## Extra labels / annotations on the manager Pods
+  pod:
+    labels: {}
+    annotations: {}
 
-  ## Custom Pod labels and annotations
-  ##
-  # pod:
-  #   labels: {}
-  #   annotations: {}
+  ## Extra volumes / volumeMounts for the manager Pod
+  extraVolumes: []
+  extraVolumeMounts: []
 
-## RBAC configuration
-##
+## Namespace-consistent horizontal sharding (fnv1a64(namespace) % shards).
+sharding:
+  ## 1 renders a Deployment; > 1 renders a StatefulSet with replicas = shards, a headless Service,
+  ## --shard-total=<shards> and --shard-index=-1 (ordinal parsed from POD_NAME).
+  shards: 1
+
+## RBAC configuration. The manager always uses a ClusterRole (cluster-wide read + tenant-local ledger writes)
+## plus a namespaced Role granting `secrets get` in the release namespace only.
 rbac:
-  ## RBAC resource scope
-  ## - false (default): ClusterRole/ClusterRoleBinding (all namespaces)
-  ## - true: Role/RoleBinding (release namespace only)
-  ##
-  namespaced: false
+  ## Feature-trimmed read permissions for optional metered resource kinds
+  features:
+    ## Node metering (core nodes get/list/watch)
+    nodes: true
+    ## LoadBalancer Service metering (core services get/list/watch)
+    services: true
+    ## ResourceQuota metering (core resourcequotas get/list/watch)
+    quotas: true
+    ## DRA ResourceClaim metering (resource.k8s.io resourceclaims get)
+    dra: true
+    ## VolumeSnapshot metering (snapshot.storage.k8s.io volumesnapshots get/list/watch)
+    snapshots: false
 
-  ## Helper roles for CRD management (admin/editor/viewer)
-  ##
+  ## Convenience ClusterRoles: resourcemeter admin/editor/viewer and ledger admin/viewer (ledgers are read-only for tenants)
   helpers:
-    ## Install convenience admin/editor/viewer roles for CRDs
-    ##
     enabled: false
 
-  ## Optional additional RBAC rules for multi-hop custom workload CRDs
-  ##
+  ## Additional ClusterRole rules, e.g. `get` on custom workload CRDs for multi-hop ownerReference resolution
   extraRules: []
 
 ## ServiceAccount configuration
-##
 serviceAccount:
-  # Install default ServiceAccount provided
+  ## Create the ServiceAccount
   enabled: true
-
-  ## Existing ServiceAccount name (required when enabled=false)
-  ## Set to "default" to use the namespace default ServiceAccount
-  ## Note: When enabled=true, respects nameOverride/fullnameOverride
-  ##
-  # name: ""
-
-  ## Custom ServiceAccount annotations
-  ##
-  # annotations: {}
-
-  ## Custom ServiceAccount labels
-  ##
-  # labels: {}
+  ## Existing ServiceAccount name (required when enabled=false; "default" selects the namespace default SA)
+  name: ""
+  annotations: {}
+  labels: {}
 
 ## Custom Resource Definitions
-##
 crd:
-  # Install CRDs with the chart
+  ## Install CRDs with the chart
   enabled: true
-  # Keep CRDs when uninstalling
+  ## Keep CRDs when uninstalling (helm.sh/resource-policy: keep)
   keep: true
 
-## Controller metrics endpoint.
-## Enable to expose /metrics endpoint
-##
+## Controller metrics endpoint
 metrics:
   enabled: true
-  # Metrics server port
   port: 8443
-  # Enable secure metrics: HTTPS with certs/auth (true) or HTTP (false).
-  # Note: Metrics authn/authz needs ClusterRole access.
+  ## HTTPS with TokenReview/SubjectAccessReview authn/authz (true) or plain HTTP (false)
   secure: true
+  tls:
+    ## Name of an existing kubernetes.io/tls Secret (tls.crt / tls.key) in the release namespace mounted as the
+    ## metrics serving certificate (--metrics-cert-path). Empty: controller-runtime self-signed certificate.
+    existingSecret: ""
+    ## Key of the CA bundle inside existingSecret used by the ServiceMonitor to verify the server.
+    ## Empty (or no existingSecret): the ServiceMonitor uses insecureSkipVerify.
+    caCertKey: ca.crt
 
-## Cert-manager integration for TLS certificates.
-## Optional for metrics endpoint certificates.
-##
-certManager:
-  enabled: false
-
-## Prometheus ServiceMonitor for metrics scraping.
-## Requires prometheus-operator to be installed in the cluster.
-##
+## Prometheus Operator integration (monitoring.coreos.com). Nothing is rendered unless enabled.
 prometheus:
+  ## Create a ServiceMonitor
   enabled: false
+  labels: {}
+  annotations: {}
 
-  ## Custom ServiceMonitor labels
-  ##
-  # labels: {}
-
-  ## Custom ServiceMonitor annotations
-  ##
-  # annotations: {}
-
-  ## PrometheusRule alerting rules for metering health and export monitoring
-  ##
+  ## PrometheusRule alerting rules (rendered only when prometheus.enabled=true)
   rules:
     enabled: false
-    # namespace: ""
-    # labels: {}
-    # annotations: {}
-    # additionalRules: []
+    namespace: ""
+    labels: {}
+    annotations: {}
+    additionalRules: []
 
 ## PodDisruptionBudget for the controller manager
-##
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
-  # maxUnavailable: 1
+  ## Takes precedence over minAvailable when set
+  maxUnavailable: null
+  ## IfHealthyBudget or AlwaysAllow (empty: cluster default)
+  unhealthyPodEvictionPolicy: ""
 
-## Kubernetes ValidatingAdmissionPolicy protecting ResourceUsage and ResourceUsageSummary ledgers (K8s 1.30+)
-##
+## ValidatingAdmissionPolicy protecting ResourceUsage / ResourceUsageSummary ledgers (Kubernetes 1.30+)
 admissionPolicy:
-  enabled: false
+  enabled: true
   failurePolicy: Fail
   validationActions:
     - Deny
@@ -229,18 +228,38 @@ admissionPolicy:
     - system:masters
   namespaceSelector: {}
 
-## Grafana dashboard ConfigMap (for Grafana sidecar discovery)
-##
+## Grafana dashboard ConfigMap (copy of examples/dashboards/metering-overview.json)
 grafana:
   dashboard:
     enabled: false
-    # namespace: ""
+    namespace: ""
+    ## Sidecar discovery labels, e.g. {grafana_dashboard: "1"}. None by default.
     labels: {}
     annotations: {}
 
-## Network policies for controlling traffic flow.
-## Enable to restrict ingress to the controller manager.
-##
+## NetworkPolicies for the manager Pods
 networkPolicy:
   enabled: false
-
+  ## Ingress: metrics scraping is only allowed from namespaces matching this selector
+  metrics:
+    namespaceSelector:
+      matchLabels:
+        metrics: enabled
+  ## Kubernetes API server egress
+  apiServer:
+    ## API server endpoint CIDRs (e.g. the `kubernetes` Endpoints IPs). Empty allows the ports to any destination.
+    cidrs: []
+    ports:
+      - 443
+      - 6443
+  egress:
+    ## DNS egress (kube-dns / CoreDNS on 53 UDP/TCP)
+    dns:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ## Additional egress rules for export destinations (webhook / S3 endpoints)
+    extraRules: []

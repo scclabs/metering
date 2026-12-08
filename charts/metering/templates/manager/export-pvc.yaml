@@ -1,0 +1,24 @@
+{{- $mgr := .Values.manager | default dict }}
+{{- $fileRoot := (($mgr.export | default dict).fileRoot | default dict) }}
+{{- $persistence := $fileRoot.persistence | default dict }}
+{{- $sharded := gt (int (include "metering.shards" .)) 1 }}
+{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) $fileRoot.enabled $persistence.enabled (not $persistence.existingClaim) (not $sharded) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+  name: {{ include "metering.resourceName" (dict "suffix" "export" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml ($persistence.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  {{- with $persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $persistence.size | default "10Gi" }}
+{{- end }}

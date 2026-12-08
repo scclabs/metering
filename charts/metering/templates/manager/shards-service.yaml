@@ -1,0 +1,22 @@
+{{- $mgr := .Values.manager | default dict }}
+{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) (gt (int (include "metering.shards" .)) 1) }}
+## Headless governing Service of the sharded StatefulSet (stable Pod identities / ordinals).
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+    control-plane: controller-manager
+  name: {{ include "metering.resourceName" (dict "suffix" "shards" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+  - name: health
+    port: {{ ($mgr.healthProbe | default dict).port | default 8081 }}
+    protocol: TCP
+    targetPort: health
+  selector:
+    {{- include "metering.selectorLabels" . | nindent 4 }}
+{{- end }}

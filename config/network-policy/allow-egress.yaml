@@ -1,0 +1,46 @@
+# Restrict manager egress to DNS, the Kubernetes API server and declared export destinations
+# (defence in depth against SSRF in addition to the controller's dial-time IP guard).
+# Replace the API server rule with the real endpoint CIDRs (kubectl get endpoints kubernetes -n default)
+# and append rules for every webhook / S3 export destination.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: allow-egress
+  namespace: system
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: metering
+  policyTypes:
+    - Egress
+  egress:
+    # DNS
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Kubernetes API server
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+    # Export destinations, e.g.:
+    # - to:
+    #   - ipBlock:
+    #       cidr: 203.0.113.10/32
+    #   ports:
+    #     - port: 443
+    #       protocol: TCP
