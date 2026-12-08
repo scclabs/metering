@@ -1,3 +1,5 @@
+# Meters every supported resource kind. VolumeSnapshot metering requires the
+# snapshot.storage.k8s.io CRDs and the Helm value rbac.features.snapshots=true.
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
@@ -7,11 +9,6 @@ metadata:
   name: cluster-modern
 spec:
   selector:
-    excludeNamespaces:
-      - kube-system
-      - kube-public
-      - kube-node-lease
-      - metering-system
     resourceTypes:
       - Pod
       - PersistentVolumeClaim
@@ -20,7 +17,6 @@ spec:
       - Node
       - ResourceQuota
   windowDuration: 1h
-  collectionInterval: 1m
   retentionPeriod: 168h
   podPolicy:
     startPolicy: Running

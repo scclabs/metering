@@ -25,7 +25,7 @@ import (
 const (
 	// LabelMeterName identifies the ResourceMeter policy that produced this record.
 	LabelMeterName = "metering.scclabs.dev/meter"
-	// LabelResourceKind identifies the metered base resource kind (Pod or PersistentVolumeClaim).
+	// LabelResourceKind identifies the metered base resource kind (Pod, PersistentVolumeClaim, Service, ...).
 	LabelResourceKind = "metering.scclabs.dev/resource-kind"
 	// LabelWorkloadKind identifies the resolved top-level root workload kind.
 	LabelWorkloadKind = "metering.scclabs.dev/workload-kind"
@@ -33,14 +33,37 @@ const (
 	LabelWorkloadName = "metering.scclabs.dev/workload-name"
 	// LabelWindowStart stores the aligned UTC bucket start stamp (YYYYMMDDHHMM).
 	LabelWindowStart = "metering.scclabs.dev/window-start"
+	// LabelWindowEnd stores the aligned UTC bucket end stamp (YYYYMMDDHHMM) used for TTL scans.
+	LabelWindowEnd = "metering.scclabs.dev/window-end"
 	// LabelWindowClosed marks whether the UTC window is sealed ("true" or "false").
 	LabelWindowClosed = "metering.scclabs.dev/window-closed"
 	// LabelExported marks whether the record has been exported to configured sinks ("true" or "false").
 	LabelExported = "metering.scclabs.dev/exported"
 	// LabelClusterName identifies the cluster from which the usage record originated.
 	LabelClusterName = "metering.scclabs.dev/cluster"
-	// LabelSourceNamespace records the originating tenant Namespace (useful when archived centrally).
-	LabelSourceNamespace = "metering.scclabs.dev/source-namespace"
+)
+
+// Standard condition types and reasons for ledger records.
+const (
+	// ConditionReady reports that the ledger record is sealed and consistent.
+	ConditionReady = "Ready"
+	// ConditionExported reports export progress to configured sinks.
+	ConditionExported = "Exported"
+
+	// ReasonWindowOpen means the window is still accruing usage (checkpoint record).
+	ReasonWindowOpen = "WindowOpen"
+	// ReasonWindowClosed means the window elapsed and the record is immutable.
+	ReasonWindowClosed = "WindowClosed"
+	// ReasonResourceTerminated means the resource ended inside the window and the record is immutable.
+	ReasonResourceTerminated = "ResourceTerminated"
+	// ReasonExportPending means at least one sink has not acknowledged the record yet.
+	ReasonExportPending = "ExportPending"
+	// ReasonExportSucceeded means every configured sink acknowledged the record.
+	ReasonExportSucceeded = "ExportSucceeded"
+	// ReasonExportFailed means the latest export attempt failed and will be retried.
+	ReasonExportFailed = "ExportFailed"
+	// ReasonExportNotRequired means no export sink is configured.
+	ReasonExportNotRequired = "ExportNotRequired"
 )
 
 // ObjectReference uniquely identifies a Kubernetes object within the same tenant Namespace.
@@ -63,7 +86,8 @@ type ObjectReference struct {
 }
 
 // ResourceUsageSpec defines the immutable identity and UTC bucket of a usage slice.
-// +kubebuilder:validation:XValidation:rule="self.meterRef == oldSelf.meterRef && self.resourceRef == oldSelf.resourceRef && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd",message="meterRef, resourceRef, windowStart, and windowEnd are immutable"
+// Retention and export policy are resolved dynamically from the parent ResourceMeter.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
 // +kubebuilder:validation:XValidation:rule="self.windowEnd > self.windowStart",message="windowEnd must be after windowStart"
 type ResourceUsageSpec struct {
 	// MeterRef is the name of the cluster-scoped ResourceMeter policy.
@@ -73,10 +97,6 @@ type ResourceUsageSpec struct {
 	// ClusterName identifies the source cluster producing this usage record.
 	// +optional
 	ClusterName string `json:"clusterName,omitempty"`
-
-	// SourceNamespace records the originating tenant Namespace (especially when archived centrally).
-	// +optional
-	SourceNamespace string `json:"sourceNamespace,omitempty"`
 
 	// ResourceRef identifies the metered Kubernetes resource in this Namespace.
 	// +required
@@ -97,18 +117,6 @@ type ResourceUsageSpec struct {
 	// WindowEnd is the aligned UTC bucket end boundary (exclusive).
 	// +required
 	WindowEnd metav1.Time `json:"windowEnd"`
-
-	// RetentionPeriod snapshots the TTL duration applied once WindowClosed becomes true.
-	// +optional
-	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
-
-	// ExportRequired indicates whether this record must be exported before TTL deletion (subject to ExportMaxHoldPeriod).
-	// +optional
-	ExportRequired bool `json:"exportRequired,omitempty"`
-
-	// ExportMaxHoldPeriod bounds how long an unexported record is held past TTL expiration.
-	// +optional
-	ExportMaxHoldPeriod *metav1.Duration `json:"exportMaxHoldPeriod,omitempty"`
 }
 
 // ActiveTimeRange tracks the resource's actual active overlap and watermark within [WindowStart, WindowEnd).
@@ -127,25 +135,32 @@ type ActiveTimeRange struct {
 }
 
 // UsageQuantities stores lossless cumulative resource-time integrals in base integer units.
+// Values saturate at the int64 maximum instead of wrapping around, and never decrease.
+// +kubebuilder:validation:XValidation:rule="(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds : 0)",message="usage quantities are monotonic and cannot decrease"
 type UsageQuantities struct {
 	// CPUMilliCoreSeconds accumulates requested CPU in millicore-seconds (1 core * 1s = 1000).
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	CPUMilliCoreSeconds int64 `json:"cpuMilliCoreSeconds,omitempty"`
 
 	// MemoryByteSeconds accumulates requested memory in byte-seconds.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	MemoryByteSeconds int64 `json:"memoryByteSeconds,omitempty"`
 
 	// EphemeralStorageByteSeconds accumulates requested pod ephemeral-storage in byte-seconds.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	EphemeralStorageByteSeconds int64 `json:"ephemeralStorageByteSeconds,omitempty"`
 
 	// StorageByteSeconds accumulates bound PVC storage in byte-seconds.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	StorageByteSeconds int64 `json:"storageByteSeconds,omitempty"`
 
 	// SnapshotStorageByteSeconds accumulates VolumeSnapshot restore size in byte-seconds.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	SnapshotStorageByteSeconds int64 `json:"snapshotStorageByteSeconds,omitempty"`
 
 	// ExtendedSeconds accumulates any extended/device-plugin resources
@@ -154,7 +169,52 @@ type UsageQuantities struct {
 	ExtendedSeconds map[string]int64 `json:"extendedSeconds,omitempty"`
 }
 
+// LedgerWindowStatus holds the sealing and export state shared by ResourceUsage and ResourceUsageSummary.
+type LedgerWindowStatus struct {
+	// WindowClosed locks this record once the UTC window has elapsed or the resource terminated.
+	// +optional
+	WindowClosed bool `json:"windowClosed,omitempty"`
+
+	// Exported marks whether this sealed record has been acknowledged by every configured sink.
+	// +optional
+	Exported bool `json:"exported,omitempty"`
+
+	// ExportedAt records when export completed.
+	// +optional
+	ExportedAt *metav1.Time `json:"exportedAt,omitempty"`
+
+	// ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+	// Retries only target sinks missing from this list.
+	// +listType=set
+	// +optional
+	ExportedSinks []string `json:"exportedSinks,omitempty"`
+
+	// ExportAttempts tracks the number of export attempts performed for this record.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ExportAttempts int32 `json:"exportAttempts,omitempty"`
+
+	// LastExportError records a sanitized, tenant-safe classification of the latest export error.
+	// It never contains sink URLs, credentials, or upstream response bodies.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	LastExportError string `json:"lastExportError,omitempty"`
+
+	// LastUpdateTime is the wall-clock timestamp of the latest status update.
+	// +optional
+	LastUpdateTime *metav1.Time `json:"lastUpdateTime,omitempty"`
+
+	// Conditions represent standard Kubernetes status conditions (Ready, Exported).
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
 // ResourceUsageStatus defines the observed usage ledger state.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0))",message="usage and activeSeconds are immutable once the window is closed"
+// +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)",message="activeSeconds cannot decrease"
 type ResourceUsageStatus struct {
 	// ActiveRange records the active lifecycle overlap and integration watermark inside this window.
 	// +optional
@@ -162,6 +222,7 @@ type ResourceUsageStatus struct {
 
 	// ActiveSeconds is the total active duration integrated in this window so far.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ActiveSeconds int64 `json:"activeSeconds,omitempty"`
 
 	// Requests snapshots the latest effective Kubernetes resource requests.
@@ -172,39 +233,11 @@ type ResourceUsageStatus struct {
 	// +optional
 	Usage UsageQuantities `json:"usage,omitempty"`
 
-	// Dimensions holds extracted metadata labels (from Namespace, Resource, Node, or PVC StorageClass/VolumeMode).
+	// Dimensions holds extracted metadata labels (from Namespace, Resource, Workload, Node, or built-in fields).
 	// +optional
 	Dimensions map[string]string `json:"dimensions,omitempty"`
 
-	// WindowClosed locks this record once the UTC window has elapsed or the resource has permanently terminated/deleted.
-	// +optional
-	WindowClosed bool `json:"windowClosed,omitempty"`
-
-	// Exported marks whether this sealed record has been successfully exported to all configured sinks.
-	// +optional
-	Exported bool `json:"exported,omitempty"`
-
-	// ExportedAt records when export completed.
-	// +optional
-	ExportedAt *metav1.Time `json:"exportedAt,omitempty"`
-
-	// ExportAttempts tracks the number of export attempts performed for this record.
-	// +optional
-	ExportAttempts int32 `json:"exportAttempts,omitempty"`
-
-	// LastExportError records the most recent export error message, if any.
-	// +optional
-	LastExportError string `json:"lastExportError,omitempty"`
-
-	// LastUpdateTime is the wall-clock timestamp of the latest status update.
-	// +optional
-	LastUpdateTime *metav1.Time `json:"lastUpdateTime,omitempty"`
-
-	// Conditions represent standard Kubernetes status conditions.
-	// +listType=map
-	// +listMapKey=type
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	LedgerWindowStatus `json:",inline"`
 }
 
 // +kubebuilder:object:root=true
@@ -224,7 +257,6 @@ type ResourceUsageStatus struct {
 // +kubebuilder:printcolumn:name="Exported",type="boolean",JSONPath=".status.exported",priority=1
 
 // ResourceUsage is the Schema for the namespaced resourceusages API.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsage struct {
 	metav1.TypeMeta `json:",inline"`
 

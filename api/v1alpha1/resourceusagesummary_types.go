@@ -22,7 +22,8 @@ import (
 )
 
 // ResourceUsageSummarySpec defines the immutable window identity and rollup grouping of a summary record.
-// +kubebuilder:validation:XValidation:rule="self.meterRef == oldSelf.meterRef && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd",message="meterRef, windowStart, and windowEnd are immutable"
+// Retention and export policy are resolved dynamically from the parent ResourceMeter.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
 // +kubebuilder:validation:XValidation:rule="self.windowEnd > self.windowStart",message="windowEnd must be after windowStart"
 type ResourceUsageSummarySpec struct {
 	// MeterRef is the name of the cluster-scoped ResourceMeter policy.
@@ -41,7 +42,8 @@ type ResourceUsageSummarySpec struct {
 	// +required
 	WindowEnd metav1.Time `json:"windowEnd"`
 
-	// GroupBy records the rollup grouping keys applied to produce this summary.
+	// GroupBy records the rollup grouping keys applied to produce this summary
+	// (empty means one summary per tenant Namespace).
 	// +optional
 	GroupBy []RollupGroupBy `json:"groupBy,omitempty"`
 
@@ -56,63 +58,33 @@ type ResourceUsageSummarySpec struct {
 	// Dimensions holds preserved metadata dimensions shared across the grouped records.
 	// +optional
 	Dimensions map[string]string `json:"dimensions,omitempty"`
-
-	// RetentionPeriod snapshots the TTL duration applied once WindowClosed becomes true.
-	// +optional
-	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
-
-	// ExportRequired indicates whether this summary must be exported before TTL deletion.
-	// +optional
-	ExportRequired bool `json:"exportRequired,omitempty"`
-
-	// ExportMaxHoldPeriod bounds how long an unexported summary is held past TTL expiration.
-	// +optional
-	ExportMaxHoldPeriod *metav1.Duration `json:"exportMaxHoldPeriod,omitempty"`
 }
 
 // ResourceUsageSummaryStatus defines the aggregated usage state of a ResourceUsageSummary.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0))",message="usage and activeSeconds are immutable once the window is closed"
+// +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount : 0) >= (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)",message="activeSeconds and recordCount cannot decrease"
 type ResourceUsageSummaryStatus struct {
-	// RecordCount is the number of source ResourceUsage records aggregated into this summary.
+	// RecordCount is the number of sealed per-resource windows aggregated into this summary.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	RecordCount int32 `json:"recordCount,omitempty"`
 
-	// ActiveSeconds is the sum of activeSeconds across aggregated source ResourceUsage records.
+	// ActiveSeconds is the sum of activeSeconds across aggregated per-resource windows.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ActiveSeconds int64 `json:"activeSeconds,omitempty"`
 
-	// Usage holds the summed lossless resource-seconds across aggregated source records.
+	// Usage holds the summed lossless resource-seconds across aggregated per-resource windows.
 	// +optional
 	Usage UsageQuantities `json:"usage,omitempty"`
 
-	// WindowClosed locks this summary once the rollup UTC window has elapsed and aggregation is final.
+	// SealedThrough is the end of the latest meter window boundary whose live contributions were folded
+	// into this summary. Boundary seals at or before this time are never applied twice.
 	// +optional
-	WindowClosed bool `json:"windowClosed,omitempty"`
+	SealedThrough *metav1.Time `json:"sealedThrough,omitempty"`
 
-	// Exported marks whether this sealed summary has been successfully exported to configured sinks.
-	// +optional
-	Exported bool `json:"exported,omitempty"`
-
-	// ExportedAt records when export completed.
-	// +optional
-	ExportedAt *metav1.Time `json:"exportedAt,omitempty"`
-
-	// ExportAttempts tracks the number of export attempts performed for this summary.
-	// +optional
-	ExportAttempts int32 `json:"exportAttempts,omitempty"`
-
-	// LastExportError records the most recent export error message, if any.
-	// +optional
-	LastExportError string `json:"lastExportError,omitempty"`
-
-	// LastUpdateTime is the wall-clock timestamp of the latest status update.
-	// +optional
-	LastUpdateTime *metav1.Time `json:"lastUpdateTime,omitempty"`
-
-	// Conditions represent standard Kubernetes status conditions.
-	// +listType=map
-	// +listMapKey=type
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	LedgerWindowStatus `json:",inline"`
 }
 
 // +kubebuilder:object:root=true
@@ -129,7 +101,6 @@ type ResourceUsageSummaryStatus struct {
 // +kubebuilder:printcolumn:name="CPUMilliSec",type="integer",JSONPath=".status.usage.cpuMilliCoreSeconds",priority=1
 
 // ResourceUsageSummary is the Schema for the namespaced resourceusagesummaries API.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)",message="windowClosed cannot be reverted from true to false"
 type ResourceUsageSummary struct {
 	metav1.TypeMeta `json:",inline"`
 

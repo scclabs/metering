@@ -1,4 +1,5 @@
-# Prometheus Monitor Service (Metrics)
+# Prometheus Operator ServiceMonitor (metrics). Authenticates with the Prometheus ServiceAccount
+# bearer token; no client certificate or private key is used.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -15,11 +16,10 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        # TODO(user): The option insecureSkipVerify: true is not recommended for production since it disables
-        # certificate verification, exposing the system to potential man-in-the-middle attacks.
-        # For production environments, it is recommended to use cert-manager for automatic TLS certificate management.
-        # To apply this configuration, enable cert-manager and use the patch located at config/prometheus/servicemonitor_tls_patch.yaml,
-        # which securely references the certificate from the 'metrics-server-cert' secret.
+        # insecureSkipVerify: true is only acceptable with the controller's self-signed certificate.
+        # For production, serve metrics from an existing TLS Secret (config/default/metrics_tls_patch.yaml)
+        # and enable config/prometheus/monitor_tls_patch.yaml, which verifies the server against the
+        # CA bundle (ca.crt) of the "metrics-server-cert" Secret.
         insecureSkipVerify: true
   selector:
     matchLabels:

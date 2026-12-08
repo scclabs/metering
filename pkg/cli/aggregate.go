@@ -26,302 +26,165 @@ import (
 )
 
 const (
-	// GroupNamespace groups metering rows by effective tenant namespace.
+	// GroupNamespace groups rows by tenant namespace.
 	GroupNamespace = "namespace"
-	// GroupWorkload groups metering rows by root workload kind and name.
+	// GroupWorkload groups rows by root workload kind/name.
 	GroupWorkload = "workload"
-	// GroupKind groups metering rows by metered Kubernetes resource kind.
+	// GroupKind groups rows by metered resource kind.
 	GroupKind = "kind"
-	// GroupDimensionPrefix prefixes dynamic dimension grouping keys (dimension:<key>).
+	// GroupDimensionPrefix prefixes dimension grouping keys (dimension:<key>).
 	GroupDimensionPrefix = "dimension:"
-
-	groupDimensionField = "dimension"
-
-	milliCoreSecondsPerCoreHour = 3_600_000.0
-	byteSecondsPerGiBHour       = 1024.0 * 1024.0 * 1024.0 * 3600.0
-	secondsPerHour              = 3600.0
 )
 
-// GroupBySpec defines one grouping key used to aggregate metering records.
+// GroupBySpec is one grouping key: namespace, workload, kind, or dimension:<key>.
 type GroupBySpec struct {
 	Field        string
 	DimensionKey string
 }
 
-// Header returns the uppercase table column heading for this grouping field.
-func (g GroupBySpec) Header() string {
-	switch g.Field {
-	case GroupNamespace:
-		return "NAMESPACE"
-	case GroupWorkload:
-		return "WORKLOAD"
-	case GroupKind:
-		return "KIND"
-	case groupDimensionField:
-		return "DIM:" + g.DimensionKey
-	default:
-		return strings.ToUpper(g.Field)
-	}
-}
-
-// CSVHeader returns the canonical CSV column heading for this grouping field.
-func (g GroupBySpec) CSVHeader() string {
-	if g.Field == groupDimensionField {
+// Column returns the canonical column name used by table, csv and json outputs.
+func (g GroupBySpec) Column() string {
+	if g.DimensionKey != "" {
 		return GroupDimensionPrefix + g.DimensionKey
 	}
 	return g.Field
 }
 
-// RowValue extracts the grouping field value from an AggregateRow.
-func (g GroupBySpec) RowValue(row AggregateRow) string {
-	switch g.Field {
-	case GroupNamespace:
-		return row.Namespace
-	case GroupWorkload:
-		return row.Workload
-	case GroupKind:
-		return row.Kind
-	case groupDimensionField:
-		return row.Dimensions[g.DimensionKey]
+func (g GroupBySpec) value(rec exporter.ExportRecord) string {
+	switch {
+	case g.DimensionKey != "":
+		return rec.Dimensions[g.DimensionKey]
+	case g.Field == GroupNamespace:
+		return rec.Namespace
+	case g.Field == GroupWorkload:
+		return workloadDisplay(rec.WorkloadRef)
 	default:
-		return ""
+		return rec.ResourceRef.Kind
 	}
 }
 
-func (g GroupBySpec) extractFromRecord(rec UsageRecord) string {
-	switch g.Field {
-	case GroupNamespace:
-		return rec.EffectiveNamespace()
-	case GroupWorkload:
-		return workloadDisplay(rec.Export.WorkloadRef)
-	case GroupKind:
-		return rec.Export.ResourceRef.Kind
-	case groupDimensionField:
-		return rec.Export.Dimensions[g.DimensionKey]
-	default:
-		return ""
-	}
-}
-
-// DefaultGroupBy returns the default grouping dimensions: namespace and workload.
-func DefaultGroupBy() []GroupBySpec {
-	return []GroupBySpec{
-		{Field: GroupNamespace},
-		{Field: GroupWorkload},
-	}
-}
-
-// ParseGroupBy parses and deduplicates comma-separated or repeated --group-by specifications.
+// ParseGroupBy parses comma-separated or repeated --group-by values, dropping duplicates.
+// An empty input yields the default namespace,workload grouping.
 func ParseGroupBy(raw []string) ([]GroupBySpec, error) {
 	if len(raw) == 0 {
-		return DefaultGroupBy(), nil
+		return []GroupBySpec{{Field: GroupNamespace}, {Field: GroupWorkload}}, nil
 	}
-
-	out := make([]GroupBySpec, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	var out []GroupBySpec
+	seen := map[string]bool{}
 	for _, entry := range raw {
 		for token := range strings.SplitSeq(entry, ",") {
-			spec, err := parseSingleGroupBy(token)
+			spec, err := parseGroupByToken(token)
 			if err != nil {
 				return nil, err
 			}
-			key := spec.CSVHeader()
-			if _, exists := seen[key]; exists {
-				continue
+			if !seen[spec.Column()] {
+				seen[spec.Column()] = true
+				out = append(out, spec)
 			}
-			seen[key] = struct{}{}
-			out = append(out, spec)
 		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("--group-by cannot be empty")
 	}
 	return out, nil
 }
 
-func parseSingleGroupBy(rawToken string) (GroupBySpec, error) {
-	trimmed := strings.TrimSpace(rawToken)
-	if trimmed == "" {
-		return GroupBySpec{}, fmt.Errorf("--group-by cannot contain an empty key")
-	}
-
+func parseGroupByToken(token string) (GroupBySpec, error) {
+	trimmed := strings.TrimSpace(token)
 	lower := strings.ToLower(trimmed)
 	switch lower {
-	case GroupNamespace:
-		return GroupBySpec{Field: GroupNamespace}, nil
-	case GroupWorkload:
-		return GroupBySpec{Field: GroupWorkload}, nil
-	case GroupKind:
-		return GroupBySpec{Field: GroupKind}, nil
-	default:
-		if strings.HasPrefix(lower, GroupDimensionPrefix) {
-			dimKey := strings.TrimSpace(trimmed[len(GroupDimensionPrefix):])
-			if dimKey == "" {
-				return GroupBySpec{}, fmt.Errorf("invalid --group-by %q: missing dimension key", rawToken)
-			}
-			return GroupBySpec{Field: groupDimensionField, DimensionKey: dimKey}, nil
-		}
-		return GroupBySpec{}, fmt.Errorf(
-			"unsupported --group-by %q: expected namespace, workload, kind, or dimension:<key>",
-			rawToken,
-		)
+	case GroupNamespace, GroupWorkload, GroupKind:
+		return GroupBySpec{Field: lower}, nil
+	case "":
+		return GroupBySpec{}, fmt.Errorf("--group-by cannot contain an empty key")
 	}
+	if strings.HasPrefix(lower, GroupDimensionPrefix) {
+		key := strings.TrimSpace(trimmed[len(GroupDimensionPrefix):])
+		if key == "" {
+			return GroupBySpec{}, fmt.Errorf("invalid --group-by %q: missing dimension key", token)
+		}
+		return GroupBySpec{Field: "dimension", DimensionKey: key}, nil
+	}
+	return GroupBySpec{}, fmt.Errorf(
+		"unsupported --group-by %q: expected namespace, workload, kind, or dimension:<key>", token)
 }
 
-// AggregateRow represents one deterministic aggregated group of metering usage.
+// AggregateRow is one aggregated group. Records counts the underlying ResourceUsage windows
+// (a summary contributes its recordCount). ActiveHours is only set when grouping by kind,
+// because active time of different kinds (e.g. Pods and PVCs) is not additive.
 type AggregateRow struct {
-	Namespace           string             `json:"namespace,omitempty"`
-	Workload            string             `json:"workload,omitempty"`
-	WorkloadKind        string             `json:"workloadKind,omitempty"`
-	WorkloadName        string             `json:"workloadName,omitempty"`
-	Kind                string             `json:"kind,omitempty"`
-	Dimensions          map[string]string  `json:"dimensions,omitempty"`
-	Records             int64              `json:"records"`
-	ActiveSeconds       int64              `json:"activeSeconds"`
-	ActiveHours         float64            `json:"activeHours"`
-	CPUMilliCoreSeconds int64              `json:"cpuMilliCoreSeconds"`
-	CPUCoreHours        float64            `json:"cpuCoreHours"`
-	MemoryByteSeconds   int64              `json:"memoryByteSeconds"`
-	MemoryGiBHours      float64            `json:"memoryGiBHours"`
-	StorageGiBHours     float64            `json:"storageGiBHours"`
-	PVCStorageGiBHours  float64            `json:"pvcStorageGiBHours"`
-	EphemeralGiBHours   float64            `json:"ephemeralGiBHours"`
-	SnapshotGiBHours    float64            `json:"snapshotGiBHours"`
-	ExtendedSeconds     map[string]int64   `json:"extendedSeconds,omitempty"`
-	ExtendedUnitsHours  map[string]float64 `json:"extendedUnitsHours,omitempty"`
+	Group       map[string]string `json:"group"`
+	Records     int64             `json:"records"`
+	ActiveHours *float64          `json:"activeHours,omitempty"`
+	UsageHours
+	Usage exporter.UsageQuantities `json:"usage"`
+
+	values        []string
+	activeSeconds int64
 }
 
-type aggregateBucket struct {
-	groupValues      []string
-	row              AggregateRow
-	pvcByteSec       int64
-	ephemeralByteSec int64
-	snapshotByteSec  int64
+// Aggregator incrementally groups streamed records with saturating integer sums.
+type Aggregator struct {
+	groupBy []GroupBySpec
+	byKind  bool
+	buckets map[string]*AggregateRow
 }
 
-// Aggregate groups records according to groupBy, sums lossless resource-time quantities,
-// converts to human-readable hour units, and returns rows sorted deterministically.
-func Aggregate(records []UsageRecord, groupBy []GroupBySpec) []AggregateRow {
-	if len(groupBy) == 0 {
-		groupBy = DefaultGroupBy()
+// NewAggregator returns an Aggregator for the given grouping keys.
+func NewAggregator(groupBy []GroupBySpec) *Aggregator {
+	return &Aggregator{
+		groupBy: groupBy,
+		byKind:  hasKindGroup(groupBy),
+		buckets: map[string]*AggregateRow{},
 	}
+}
 
-	buckets := make(map[string]*aggregateBucket, len(records))
-	ordered := make([]*aggregateBucket, 0, len(records))
-
-	for i := range records {
-		rec := records[i]
-		groupVals := make([]string, len(groupBy))
-		for j, g := range groupBy {
-			groupVals[j] = g.extractFromRecord(rec)
+// Add folds one record into its group.
+func (a *Aggregator) Add(rec exporter.ExportRecord) {
+	values := make([]string, len(a.groupBy))
+	var key strings.Builder
+	for i, g := range a.groupBy {
+		values[i] = g.value(rec)
+		key.WriteString(strconv.Itoa(len(values[i])))
+		key.WriteByte(':')
+		key.WriteString(values[i])
+	}
+	row, ok := a.buckets[key.String()]
+	if !ok {
+		row = &AggregateRow{values: values, Group: make(map[string]string, len(values))}
+		for i, g := range a.groupBy {
+			row.Group[g.Column()] = values[i]
 		}
-		key := encodeGroupKey(groupVals)
+		a.buckets[key.String()] = row
+	}
+	row.Records = SatAdd(row.Records, recordCount(rec))
+	row.activeSeconds = SatAdd(row.activeSeconds, rec.ActiveSeconds)
+	addUsage(&row.Usage, rec.Usage)
+}
 
-		bucket, exists := buckets[key]
-		if !exists {
-			bucket = &aggregateBucket{
-				groupValues: groupVals,
-				row:         initAggregateRow(rec, groupBy),
-			}
-			buckets[key] = bucket
-			ordered = append(ordered, bucket)
+// Rows returns the aggregated rows sorted by group values.
+func (a *Aggregator) Rows() []AggregateRow {
+	rows := make([]AggregateRow, 0, len(a.buckets))
+	for _, row := range a.buckets {
+		row.UsageHours = ToUsageHours(row.Usage)
+		if a.byKind && row.Group[GroupKind] != "" {
+			hours := float64(row.activeSeconds) / secondsPerHour
+			row.ActiveHours = &hours
 		}
-		accumulateIntoBucket(bucket, rec)
+		rows = append(rows, *row)
 	}
-
-	slices.SortFunc(ordered, func(a, b *aggregateBucket) int {
-		return slices.Compare(a.groupValues, b.groupValues)
-	})
-
-	rows := make([]AggregateRow, 0, len(ordered))
-	for _, bucket := range ordered {
-		finalizeBucketUnits(bucket)
-		rows = append(rows, bucket.row)
-	}
+	slices.SortFunc(rows, func(x, y AggregateRow) int { return slices.Compare(x.values, y.values) })
 	return rows
 }
 
-func encodeGroupKey(vals []string) string {
-	var b strings.Builder
-	for _, v := range vals {
-		b.WriteString(strconv.Itoa(len(v)))
-		b.WriteByte(':')
-		b.WriteString(v)
-		b.WriteByte('|')
+// recordCount is the number of ResourceUsage windows a record represents: 1 for a usage
+// record, recordCount for a summary (at least 1).
+func recordCount(rec exporter.ExportRecord) int64 {
+	if rec.RecordType == exporter.RecordTypeSummary && rec.RecordCount > 0 {
+		return int64(rec.RecordCount)
 	}
-	return b.String()
-}
-
-func initAggregateRow(rec UsageRecord, groupBy []GroupBySpec) AggregateRow {
-	var row AggregateRow
-	for _, g := range groupBy {
-		switch g.Field {
-		case GroupNamespace:
-			row.Namespace = rec.EffectiveNamespace()
-		case GroupWorkload:
-			row.Workload = workloadDisplay(rec.Export.WorkloadRef)
-			row.WorkloadKind = rec.Export.WorkloadRef.Kind
-			row.WorkloadName = rec.Export.WorkloadRef.Name
-		case GroupKind:
-			row.Kind = rec.Export.ResourceRef.Kind
-		case groupDimensionField:
-			if val, ok := rec.Export.Dimensions[g.DimensionKey]; ok && val != "" {
-				if row.Dimensions == nil {
-					row.Dimensions = make(map[string]string)
-				}
-				row.Dimensions[g.DimensionKey] = val
-			}
-		}
-	}
-	return row
-}
-
-func accumulateIntoBucket(bucket *aggregateBucket, rec UsageRecord) {
-	bucket.row.Records += rec.EffectiveRecordCount()
-	bucket.row.ActiveSeconds += rec.Export.ActiveSeconds
-	bucket.row.CPUMilliCoreSeconds += rec.Export.Usage.CPUMilliCoreSeconds
-	bucket.row.MemoryByteSeconds += rec.Export.Usage.MemoryByteSeconds
-	bucket.pvcByteSec += rec.Export.Usage.StorageByteSeconds
-	bucket.ephemeralByteSec += rec.Export.Usage.EphemeralStorageByteSeconds
-	bucket.snapshotByteSec += rec.Export.Usage.SnapshotStorageByteSeconds
-
-	for k, sec := range rec.Export.Usage.ExtendedSeconds {
-		if sec <= 0 {
-			continue
-		}
-		if bucket.row.ExtendedSeconds == nil {
-			bucket.row.ExtendedSeconds = make(map[string]int64, len(rec.Export.Usage.ExtendedSeconds))
-		}
-		bucket.row.ExtendedSeconds[k] += sec
-	}
-}
-
-func finalizeBucketUnits(bucket *aggregateBucket) {
-	bucket.row.ActiveHours = float64(bucket.row.ActiveSeconds) / secondsPerHour
-	bucket.row.CPUCoreHours = float64(bucket.row.CPUMilliCoreSeconds) / milliCoreSecondsPerCoreHour
-	bucket.row.MemoryGiBHours = float64(bucket.row.MemoryByteSeconds) / byteSecondsPerGiBHour
-	bucket.row.PVCStorageGiBHours = float64(bucket.pvcByteSec) / byteSecondsPerGiBHour
-	bucket.row.EphemeralGiBHours = float64(bucket.ephemeralByteSec) / byteSecondsPerGiBHour
-	bucket.row.SnapshotGiBHours = float64(bucket.snapshotByteSec) / byteSecondsPerGiBHour
-	totalStorageBytes := bucket.pvcByteSec + bucket.ephemeralByteSec + bucket.snapshotByteSec
-	bucket.row.StorageGiBHours = float64(totalStorageBytes) / byteSecondsPerGiBHour
-
-	if len(bucket.row.ExtendedSeconds) > 0 {
-		extHours := make(map[string]float64, len(bucket.row.ExtendedSeconds))
-		for k, sec := range bucket.row.ExtendedSeconds {
-			if sec > 0 {
-				extHours[k] = float64(sec) / secondsPerHour
-			}
-		}
-		if len(extHours) > 0 {
-			bucket.row.ExtendedUnitsHours = extHours
-		}
-	}
+	return 1
 }
 
 func workloadDisplay(ref exporter.ObjectReference) string {
-	kind := strings.TrimSpace(ref.Kind)
-	name := strings.TrimSpace(ref.Name)
+	kind, name := strings.TrimSpace(ref.Kind), strings.TrimSpace(ref.Name)
 	if kind != "" && name != "" {
 		return kind + "/" + name
 	}
@@ -329,32 +192,4 @@ func workloadDisplay(ref exporter.ObjectReference) string {
 		return name
 	}
 	return kind
-}
-
-// FormatExtendedUnitsHours formats extended resource unit-seconds in sorted key=value
-// form (for example "nvidia.com/gpu=4.50").
-func FormatExtendedUnitsHours(ext map[string]int64) string {
-	if len(ext) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(ext))
-	for k, sec := range ext {
-		if sec > 0 {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 {
-		return ""
-	}
-	slices.Sort(keys)
-
-	parts := make([]string, len(keys))
-	for i, k := range keys {
-		parts[i] = fmt.Sprintf("%s=%.2f", k, float64(ext[k])/secondsPerHour)
-	}
-	return strings.Join(parts, ", ")
-}
-
-func formatFloat(val float64) string {
-	return strconv.FormatFloat(val, 'f', -1, 64)
 }

@@ -20,13 +20,16 @@ package exporter
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,7 +41,7 @@ const (
 	FormatJSON = "json"
 	// FormatCloudEvents exports records wrapped in CloudEvents v1.0 JSON envelopes.
 	FormatCloudEvents = "cloudevents"
-	// FormatFOCUS exports objective, billing-neutral FinOps FOCUS-aligned usage rows.
+	// FormatFOCUS exports vendor-neutral FOCUS-aligned usage rows (no pricing fields).
 	FormatFOCUS = "focus"
 
 	// RecordTypeUsage identifies a per-resource sealed ResourceUsage record.
@@ -50,8 +53,10 @@ const (
 	ContentTypeJSON = "application/json"
 	// ContentTypeNDJSON is the MIME type for newline-delimited JSON payloads.
 	ContentTypeNDJSON = "application/x-ndjson"
-	// ContentTypeCloudEvents is the HTTP MIME type for CloudEvents v1.0 JSON payloads.
+	// ContentTypeCloudEvents is the HTTP MIME type for a single structured CloudEvents v1.0 event.
 	ContentTypeCloudEvents = "application/cloudevents+json"
+	// ContentTypeCloudEventsBatch is the HTTP MIME type for a CloudEvents v1.0 JSON batch (array).
+	ContentTypeCloudEventsBatch = "application/cloudevents-batch+json"
 
 	cloudEventSpecVersion = "1.0"
 	cloudEventTypeUsage   = "dev.scclabs.metering.usage.v1"
@@ -67,7 +72,10 @@ const (
 
 	defaultUnknownValue = "unknown"
 	jsonlExtension      = ".jsonl"
-	maxKeyStemLength    = 160
+	windowStampFormat   = "20060102T150405Z"
+
+	// maxKeyComponentLength keeps every sanitized path/key segment well below NAME_MAX (255).
+	maxKeyComponentLength = 200
 )
 
 // ObjectReference identifies a Kubernetes resource or workload object.
@@ -90,26 +98,25 @@ type UsageQuantities struct {
 
 // ExportRecord represents a sealed ResourceUsage or ResourceUsageSummary record ready for export.
 type ExportRecord struct {
-	RecordType      string            `json:"recordType"`
-	UID             string            `json:"uid,omitempty"`
-	Name            string            `json:"name"`
-	Namespace       string            `json:"namespace"`
-	SourceNamespace string            `json:"sourceNamespace,omitempty"`
-	ClusterName     string            `json:"clusterName,omitempty"`
-	MeterRef        string            `json:"meterRef"`
-	ResourceRef     ObjectReference   `json:"resourceRef,omitzero"`
-	WorkloadRef     ObjectReference   `json:"workloadRef,omitzero"`
-	OwnerChain      []ObjectReference `json:"ownerChain,omitempty"`
-	WindowStart     time.Time         `json:"windowStart"`
-	WindowEnd       time.Time         `json:"windowEnd"`
-	ActiveStart     *time.Time        `json:"activeStart,omitempty"`
-	ActiveEnd       *time.Time        `json:"activeEnd,omitempty"`
-	ActiveSeconds   int64             `json:"activeSeconds"`
-	Requests        map[string]string `json:"requests,omitempty"`
-	RecordCount     int32             `json:"recordCount,omitempty"`
-	Usage           UsageQuantities   `json:"usage"`
-	Dimensions      map[string]string `json:"dimensions,omitempty"`
-	ExportedAt      time.Time         `json:"exportedAt"`
+	RecordType    string            `json:"recordType"`
+	UID           string            `json:"uid,omitempty"`
+	Name          string            `json:"name"`
+	Namespace     string            `json:"namespace"`
+	ClusterName   string            `json:"clusterName,omitempty"`
+	MeterRef      string            `json:"meterRef"`
+	ResourceRef   ObjectReference   `json:"resourceRef,omitzero"`
+	WorkloadRef   ObjectReference   `json:"workloadRef,omitzero"`
+	OwnerChain    []ObjectReference `json:"ownerChain,omitempty"`
+	WindowStart   time.Time         `json:"windowStart"`
+	WindowEnd     time.Time         `json:"windowEnd"`
+	ActiveStart   *time.Time        `json:"activeStart,omitempty"`
+	ActiveEnd     *time.Time        `json:"activeEnd,omitempty"`
+	ActiveSeconds int64             `json:"activeSeconds"`
+	Requests      map[string]string `json:"requests,omitempty"`
+	RecordCount   int32             `json:"recordCount,omitempty"`
+	Usage         UsageQuantities   `json:"usage"`
+	Dimensions    map[string]string `json:"dimensions,omitempty"`
+	ExportedAt    time.Time         `json:"exportedAt"`
 }
 
 // CloudEvent models a CloudEvents v1.0 structured JSON envelope wrapping an ExportRecord.
@@ -124,7 +131,7 @@ type CloudEvent struct {
 	Data            ExportRecord `json:"data"`
 }
 
-// FOCUSRow represents one FinOps FOCUS-aligned objective usage row without pricing or currency fields.
+// FOCUSRow represents one vendor-neutral FOCUS-aligned usage row without pricing or currency fields.
 type FOCUSRow struct {
 	ChargePeriodStart time.Time         `json:"ChargePeriodStart"`
 	ChargePeriodEnd   time.Time         `json:"ChargePeriodEnd"`
@@ -161,6 +168,10 @@ func unsupportedFormatError(format string) error {
 }
 
 // FormatRecord serializes a single ExportRecord in the requested format and returns its Content-Type.
+//
+// FOCUS semantics are identical for single records, batches and JSONL: a record without any
+// non-zero usage yields zero rows (FormatRecord/FormatBatch emit "[]", FormatJSONL emits nothing),
+// and sinks skip payloads that contain zero rows.
 func FormatRecord(format string, rec ExportRecord) ([]byte, string, error) {
 	norm, err := NormalizeFormat(format)
 	if err != nil {
@@ -218,7 +229,7 @@ func FormatBatch(format string, recs []ExportRecord) ([]byte, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("marshal cloudevents batch: %w", err)
 		}
-		return raw, ContentTypeCloudEvents, nil
+		return raw, ContentTypeCloudEventsBatch, nil
 	case FormatFOCUS:
 		rows := make([]FOCUSRow, 0, len(recs))
 		for _, rec := range recs {
@@ -286,7 +297,7 @@ func BuildCloudEvent(rec ExportRecord) CloudEvent {
 	}
 
 	cluster := effectiveClusterName(rec)
-	tenantNS := effectiveTenantNamespace(rec)
+	tenantNS := strings.TrimSpace(rec.Namespace)
 	if tenantNS == "" {
 		tenantNS = defaultUnknownValue
 	}
@@ -316,13 +327,13 @@ func BuildCloudEvent(rec ExportRecord) CloudEvent {
 	}
 }
 
-// BuildFOCUSRows converts an ExportRecord into objective FinOps FOCUS-aligned usage rows,
+// BuildFOCUSRows converts an ExportRecord into vendor-neutral FOCUS-aligned usage rows,
 // emitting one row per non-zero resource metric.
 func BuildFOCUSRows(rec ExportRecord) []FOCUSRow {
 	rows := make([]FOCUSRow, 0, 5+len(rec.Usage.ExtendedSeconds))
 
 	resID, resName, baseKind := focusResourceIdentity(rec)
-	subAccount := effectiveTenantNamespace(rec)
+	subAccount := strings.TrimSpace(rec.Namespace)
 	tags := maps.Clone(rec.Dimensions)
 	periodStart := rec.WindowStart.UTC()
 	periodEnd := rec.WindowEnd.UTC()
@@ -422,7 +433,7 @@ func focusResourceIdentity(rec ExportRecord) (resID, resName, baseKind string) {
 		resID = strings.TrimSpace(rec.UID)
 	}
 	if resID == "" {
-		ns := effectiveTenantNamespace(rec)
+		ns := strings.TrimSpace(rec.Namespace)
 		switch {
 		case ns != "" && baseKind != "" && resName != "":
 			resID = ns + "/" + baseKind + "/" + resName
@@ -433,13 +444,6 @@ func focusResourceIdentity(rec ExportRecord) (resID, resName, baseKind string) {
 		}
 	}
 	return resID, resName, baseKind
-}
-
-func effectiveTenantNamespace(rec ExportRecord) string {
-	if ns := strings.TrimSpace(rec.SourceNamespace); ns != "" {
-		return ns
-	}
-	return strings.TrimSpace(rec.Namespace)
 }
 
 func effectiveClusterName(rec ExportRecord) string {
@@ -479,50 +483,132 @@ func sanitizeKeyComponent(val string) string {
 			b.WriteByte('-')
 		}
 	}
-	cleaned := strings.Trim(b.String(), ".-")
+	cleaned := b.String()
+	if len(cleaned) > maxKeyComponentLength {
+		cleaned = cleaned[:maxKeyComponentLength]
+	}
+	cleaned = strings.Trim(cleaned, ".-")
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "..") {
 		return defaultUnknownValue
 	}
 	return cleaned
 }
 
-func hasUnsafePathComponent(val string) bool {
-	return strings.Contains(val, "..") || strings.ContainsAny(val, "/\\\x00")
+// recordKind returns the sanitized lower-case record type used in object keys and file paths
+// ("resourceusage" or "resourceusagesummary"), keeping usage and summary records apart.
+func recordKind(rec ExportRecord) string {
+	return strings.ToLower(sanitizeKeyComponent(rec.RecordType))
 }
 
-func buildPartitionFileStem(recs []ExportRecord) string {
-	if len(recs) == 1 {
-		rec := recs[0]
-		parts := make([]string, 0, 2)
-		if ns := strings.TrimSpace(rec.Namespace); ns != "" {
-			parts = append(parts, sanitizeKeyComponent(ns))
-		}
-		namePart := strings.TrimSpace(rec.Name)
-		if namePart == "" {
-			namePart = strings.TrimSpace(rec.UID)
-		}
-		parts = append(parts, sanitizeKeyComponent(namePart))
-		stem := strings.Join(parts, "-")
-		if len(stem) <= maxKeyStemLength {
-			return stem
-		}
-		sum := sha256.Sum256([]byte(rec.Namespace + "/" + rec.Name + "/" + rec.UID))
-		suffix := "-" + hex.EncodeToString(sum[:4])
-		return stem[:maxKeyStemLength-len(suffix)] + suffix
-	}
+// windowStamp renders the record window start as a compact UTC timestamp.
+func windowStamp(rec ExportRecord) string {
+	return effectiveRecordTimestamp(rec).Format(windowStampFormat)
+}
 
-	h := sha256.New()
-	for _, rec := range recs {
-		_, _ = h.Write([]byte(rec.Namespace))
-		_, _ = h.Write([]byte{'/'})
-		_, _ = h.Write([]byte(rec.Name))
-		_, _ = h.Write([]byte{'/'})
-		_, _ = h.Write([]byte(rec.UID))
-		_, _ = h.Write([]byte{'/'})
-		_, _ = h.Write([]byte(rec.WindowStart.UTC().Format(time.RFC3339)))
-		_, _ = h.Write([]byte{'\n'})
+// uid16 returns the first 16 hex characters of the record UID (dashes removed), or a stable
+// FNV-64a fingerprint of the record identity when the UID is empty or not hexadecimal.
+func uid16(rec ExportRecord) string {
+	hexUID := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rec.UID), "-", ""))
+	if len(hexUID) >= 16 && isHex(hexUID[:16]) {
+		return hexUID[:16]
 	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return fmt.Sprintf("batch-%d-%s", len(recs), hex.EncodeToString(sum[:6]))
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(rec.RecordType + "/" + rec.Namespace + "/" + rec.Name + "/" + rec.UID + "/" +
+		rec.WindowStart.UTC().Format(time.RFC3339)))
+	return fmt.Sprintf("%016x", binary.BigEndian.Uint64(h.Sum(nil)))
+}
+
+func isHex(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeElements encodes the JSON elements produced by rec in format (one record, one CloudEvent,
+// or zero or more FOCUS rows) into buf through enc (which must write to buf), separated by commas.
+// It returns the number of elements written.
+func encodeElements(enc *json.Encoder, buf *bytes.Buffer, format string, rec ExportRecord) (int, error) {
+	encode := func(item any) error {
+		if err := enc.Encode(item); err != nil {
+			return fmt.Errorf("marshal %s element: %w", format, err)
+		}
+		return nil
+	}
+	switch format {
+	case FormatCloudEvents:
+		return 1, encode(BuildCloudEvent(rec))
+	case FormatFOCUS:
+		rows := BuildFOCUSRows(rec)
+		for i, row := range rows {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := encode(row); err != nil {
+				return i, err
+			}
+		}
+		return len(rows), nil
+	default:
+		return 1, encode(rec)
+	}
+}
+
+// minRecordsPerEncoder is the smallest slice of records worth encoding on its own goroutine.
+const minRecordsPerEncoder = 512
+
+// encodedSegment holds the encoded elements of a contiguous run of records: record i occupies
+// buf[ends[i-1]:ends[i]] and contributes items[i] comma separated JSON elements.
+type encodedSegment struct {
+	buf   *bytes.Buffer
+	ends  []int
+	items []int
+}
+
+// encodeSegments encodes records in format, splitting large batches across up to GOMAXPROCS
+// goroutines. Segment order matches record order. Callers must releaseSegments the result.
+func encodeSegments(format string, records []ExportRecord) ([]encodedSegment, error) {
+	workers := max(1, min(runtime.GOMAXPROCS(0), len(records)/minRecordsPerEncoder))
+	segments := make([]encodedSegment, workers)
+	errs := make([]error, workers)
+	per := (len(records) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := range workers {
+		lo, hi := min(w*per, len(records)), min((w+1)*per, len(records))
+		wg.Go(func() {
+			segments[w], errs[w] = encodeSegment(format, records[lo:hi])
+		})
+	}
+	wg.Wait()
+	return segments, errors.Join(errs...)
+}
+
+func encodeSegment(format string, records []ExportRecord) (encodedSegment, error) {
+	seg := encodedSegment{
+		buf:   chunkBufferPool.Get().(*bytes.Buffer),
+		ends:  make([]int, 0, len(records)),
+		items: make([]int, 0, len(records)),
+	}
+	seg.buf.Reset()
+	enc := json.NewEncoder(seg.buf)
+	for _, rec := range records {
+		n, err := encodeElements(enc, seg.buf, format, rec)
+		if err != nil {
+			return seg, err
+		}
+		seg.ends = append(seg.ends, seg.buf.Len())
+		seg.items = append(seg.items, n)
+	}
+	return seg, nil
+}
+
+func releaseSegments(segments []encodedSegment) {
+	for _, seg := range segments {
+		if seg.buf != nil {
+			chunkBufferPool.Put(seg.buf)
+		}
+	}
 }

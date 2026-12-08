@@ -88,14 +88,6 @@ spec:
                 description: ClusterName identifies the source cluster producing this
                   usage record.
                 type: string
-              exportMaxHoldPeriod:
-                description: ExportMaxHoldPeriod bounds how long an unexported record
-                  is held past TTL expiration.
-                type: string
-              exportRequired:
-                description: ExportRequired indicates whether this record must be
-                  exported before TTL deletion (subject to ExportMaxHoldPeriod).
-                type: boolean
               meterRef:
                 description: MeterRef is the name of the cluster-scoped ResourceMeter
                   policy.
@@ -148,14 +140,6 @@ spec:
                 - kind
                 - name
                 type: object
-              retentionPeriod:
-                description: RetentionPeriod snapshots the TTL duration applied once
-                  WindowClosed becomes true.
-                type: string
-              sourceNamespace:
-                description: SourceNamespace records the originating tenant Namespace
-                  (especially when archived centrally).
-                type: string
               windowEnd:
                 description: WindowEnd is the aligned UTC bucket end boundary (exclusive).
                 format: date-time
@@ -195,9 +179,8 @@ spec:
             - workloadRef
             type: object
             x-kubernetes-validations:
-            - message: meterRef, resourceRef, windowStart, and windowEnd are immutable
-              rule: self.meterRef == oldSelf.meterRef && self.resourceRef == oldSelf.resourceRef
-                && self.windowStart == oldSelf.windowStart && self.windowEnd == oldSelf.windowEnd
+            - message: spec is immutable
+              rule: self == oldSelf
             - message: windowEnd must be after windowStart
               rule: self.windowEnd > self.windowStart
           status:
@@ -230,9 +213,11 @@ spec:
                 description: ActiveSeconds is the total active duration integrated
                   in this window so far.
                 format: int64
+                minimum: 0
                 type: integer
               conditions:
-                description: Conditions represent standard Kubernetes status conditions.
+                description: Conditions represent standard Kubernetes status conditions
+                  (Ready, Exported).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -295,24 +280,35 @@ spec:
                 additionalProperties:
                   type: string
                 description: Dimensions holds extracted metadata labels (from Namespace,
-                  Resource, Node, or PVC StorageClass/VolumeMode).
+                  Resource, Workload, Node, or built-in fields).
                 type: object
               exportAttempts:
                 description: ExportAttempts tracks the number of export attempts performed
                   for this record.
                 format: int32
+                minimum: 0
                 type: integer
               exported:
-                description: Exported marks whether this sealed record has been successfully
-                  exported to all configured sinks.
+                description: Exported marks whether this sealed record has been acknowledged
+                  by every configured sink.
                 type: boolean
               exportedAt:
                 description: ExportedAt records when export completed.
                 format: date-time
                 type: string
+              exportedSinks:
+                description: |-
+                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  Retries only target sinks missing from this list.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               lastExportError:
-                description: LastExportError records the most recent export error
-                  message, if any.
+                description: |-
+                  LastExportError records a sanitized, tenant-safe classification of the latest export error.
+                  It never contains sink URLs, credentials, or upstream response bodies.
+                maxLength: 256
                 type: string
               lastUpdateTime:
                 description: LastUpdateTime is the wall-clock timestamp of the latest
@@ -337,11 +333,13 @@ spec:
                     description: CPUMilliCoreSeconds accumulates requested CPU in
                       millicore-seconds (1 core * 1s = 1000).
                     format: int64
+                    minimum: 0
                     type: integer
                   ephemeralStorageByteSeconds:
                     description: EphemeralStorageByteSeconds accumulates requested
                       pod ephemeral-storage in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   extendedSeconds:
                     additionalProperties:
@@ -355,30 +353,54 @@ spec:
                     description: MemoryByteSeconds accumulates requested memory in
                       byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   snapshotStorageByteSeconds:
                     description: SnapshotStorageByteSeconds accumulates VolumeSnapshot
                       restore size in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                   storageByteSeconds:
                     description: StorageByteSeconds accumulates bound PVC storage
                       in byte-seconds.
                     format: int64
+                    minimum: 0
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: usage quantities are monotonic and cannot decrease
+                  rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
+                    : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
+                    : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds
+                    : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds
+                    : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds
+                    : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds
+                    : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds
+                    : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds
+                    : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds
+                    : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds
+                    : 0)'
               windowClosed:
                 description: WindowClosed locks this record once the UTC window has
-                  elapsed or the resource has permanently terminated/deleted.
+                  elapsed or the resource terminated.
                 type: boolean
             type: object
+            x-kubernetes-validations:
+            - message: windowClosed cannot be reverted from true to false
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
+                && self.windowClosed)'
+            - message: usage and activeSeconds are immutable once the window is closed
+              rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
+                == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
+                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0))'
+            - message: activeSeconds cannot decrease
+              rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0)'
         required:
         - spec
         type: object
-        x-kubernetes-validations:
-        - message: windowClosed cannot be reverted from true to false
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.windowClosed) || !oldSelf.status.windowClosed
-            || (has(self.status) && has(self.status.windowClosed) && self.status.windowClosed)'
     served: true
     storage: true
     subresources:

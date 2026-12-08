@@ -1,0 +1,57 @@
+/*
+Copyright 2026 Taizeng Wu.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package metering
+
+import (
+	"math"
+	"math/bits"
+	"sync/atomic"
+)
+
+// saturatedEvents counts arithmetic operations clamped at math.MaxInt64.
+// It is exported through metering_usage_saturated_total.
+var saturatedEvents atomic.Uint64
+
+// SaturatedEvents returns the number of saturated arithmetic operations observed so far.
+func SaturatedEvents() uint64 { return saturatedEvents.Load() }
+
+// satAdd adds two non-negative values, clamping at math.MaxInt64 instead of wrapping.
+func satAdd(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		saturatedEvents.Add(1)
+		UsageSaturatedTotal.Inc()
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// satMul multiplies two non-negative values, clamping at math.MaxInt64 instead of wrapping.
+func satMul(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	if hi != 0 || lo > math.MaxInt64 {
+		saturatedEvents.Add(1)
+		UsageSaturatedTotal.Inc()
+		return math.MaxInt64
+	}
+	return int64(lo)
+}

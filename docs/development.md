@@ -4,29 +4,27 @@
 
 ```text
 api/v1alpha1/
-  resourcemeter_types.go           # ResourceMeter CRD（策略、选择器、PodPolicy、NodeMetering、Export、Rollup）
-  resourceusage_types.go           # ResourceUsage CRD（租户本地窗口用量账本与导出状态）
-  resourceusagesummary_types.go    # ResourceUsageSummary CRD（周期 Rollup 汇总账本）
+  resourcemeter_types.go             # ResourceMeter CRD（策略、选择器、ledgerMode、PodPolicy、NodeMetering、Export、Rollup、分片状态）
+  resourceusage_types.go             # ResourceUsage CRD（租户本地窗口明细账本、标签与 Condition 常量）
+  resourceusagesummary_types.go      # ResourceUsageSummary CRD（周期汇总账本，sealedThrough 幂等）
 cmd/
-  main.go                          # 控制器 Manager 入口（指标、探测、缓存裁剪、优雅停机刷盘）
-  kubectl-metering/main.go         # kubectl-metering CLI 插件入口
-internal/controller/
-  resourcemeter_controller.go      # 主策略调谐、多策略重叠检测、缓冲淘汰与优雅停机刷盘
-  resourcemeter_resources.go       # Pod/PVC/VolumeSnapshot/Service/Node/ResourceQuota 事件与扫描计量
-  resourcemeter_flush.go           # Namespace Terminating 立即封账、推送与 archiveNamespace 归档
-  resourceusage_controller.go      # ResourceUsage 外部 Sink 导出、退避重试与 TTL/ExportHold 清理
-  resourceusagesummary_controller.go # ResourceUsageSummary 周期 Rollup 聚合、源压缩、导出与 TTL 清理
-  helpers.go                       # 控制器公共辅助、Secret 解析器、boundedCache 与事件工具
-pkg/metering/                      # 配额提取(KEP-753/2837/DRA)、UTC 切片积分、ownerReferences 溯源、9 层维度、缓存裁剪与 Prometheus 指标
-pkg/exporter/                      # ExportRecord 转换、JSON/CloudEvents/FOCUS 格式化、Webhook/S3(SigV4)/File Sink
-pkg/cli/                           # kubectl-metering 命令实现（root/filter/aggregate/query/export）
+  main.go                            # 控制器 Manager 入口（参数、缓存投影、分片、选主、优雅停机检查点刷写）
+  kubectl-metering/main.go           # kubectl-metering CLI 入口
+internal/controller/                 # ResourceMeter 事件驱动计量、封账落盘、Namespace 刷盘、导出重试与 TTL 清理
+internal/consistency/                # 一致性门禁测试：参数 ↔ 文档、values ↔ 文档、CRD 字段 ↔ 文档、Chart CRD ↔ 生成物
+pkg/metering/                        # 槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、维度、缓存投影、饱和算术与指标
+pkg/exporter/                        # 导出记录转换、JSON/CloudEvents/FOCUS 编码、批量导出队列、Webhook/S3/File Sink 与出口策略
+pkg/cli/                             # kubectl-metering 子命令（client-go REST 分页 + 标准库 flag）
 config/
-  crd/bases/                       # 自动生成的 3 个 CRD（严禁手动编辑）
-  rbac/role.yaml                   # 自动生成的 RBAC（严禁手动编辑）
-  samples/                         # 示例 CR 清单（可编辑）
-charts/metering/                   # Helm Chart（含 3 个 CRD、RBAC、PDB、VAP、PrometheusRule 与 Grafana Dashboard）
-dist/install.yaml                  # Kustomize 聚合安装清单
-test/e2e/                          # Kind 端到端测试
+  crd/bases/                         # 自动生成的 3 个 CRD（严禁手动编辑）
+  rbac/role.yaml                     # 自动生成的 RBAC（ClusterRole + metering-system Secret Role，严禁手动编辑）
+  default/                           # dist/install.yaml 的 Kustomize 入口（含 ValidatingAdmissionPolicy）
+  samples/                           # 示例 CR 清单（可编辑）
+charts/metering/                     # Helm Chart
+hack/sync-manifests.sh               # 生成物同步脚本（调用 hack/syncmanifests）
+examples/dashboards/                 # Grafana 看板源文件
+dist/install.yaml                    # Kustomize 聚合安装清单（同步脚本生成）
+test/e2e/                            # Kind 端到端测试
 ```
 
 ## 常用开发与校验命令
@@ -35,17 +33,18 @@ test/e2e/                          # Kind 端到端测试
 # 修改 *_types.go 或 kubebuilder 标记后重新生成清单与 DeepCopy
 make manifests generate
 
-# 格式化与静态检查
+# 同步 Chart CRD / manager-role / 看板并重建 dist/install.yaml
+make sync-manifests
+
+# 一致性门禁（CI 与提交前必须通过）
+make verify-consistency
+
+# 格式化、静态检查、单元与 envtest 集成测试
 make fmt vet
-
-# 运行单元测试与 envtest 集成测试（排除 e2e）
 make test
-
-# 运行 golangci-lint（或自动修复）
 make lint
-make lint-fix
 
-# 构建控制器二进制与 kubectl-metering CLI 插件（输出至 bin/manager 与 bin/kubectl-metering）
+# 构建控制器与 CLI
 make build
 make build-cli
 
@@ -53,35 +52,54 @@ make build-cli
 make helm-lint
 make helm-template
 
-# 更新聚合安装清单 dist/install.yaml
-make build-installer IMG=ghcr.io/scclabs/metering:latest
-
-# 安装 CRD 并在本地运行 controller（使用当前 kubeconfig）
+# 本地运行控制器（使用当前 kubeconfig）
 make install
 make run
 
-# 构建并推送镜像
-export IMG=<your-registry>/metering:<tag>
-make docker-build docker-push IMG=$IMG
+# 构建并推送多架构镜像（linux/amd64,linux/arm64）
+make docker-buildx IMG=<registry>/metering:<tag>
 ```
 
-## 生成物与 Helm Chart 同步约束
+### 基准与模糊测试
 
-以下文件由 `controller-gen` 自动生成，严禁手工修改：
+```bash
+# 计量引擎与导出队列基准
+go test ./pkg/metering/ -run '^$' -bench 'SlotEngine' -benchmem
+go test ./pkg/exporter/ -run '^$' -bench 'BatchExporter' -benchmem
+go test ./internal/controller/ -run '^$' -bench . -benchmem
 
-- [`config/crd/bases/*.yaml`](../config/crd/bases/) — 由 `make manifests` 生成
-- [`config/rbac/role.yaml`](../config/rbac/role.yaml) — 由 `make manifests` 生成
-- [`api/v1alpha1/zz_generated.deepcopy.go`](../api/v1alpha1/zz_generated.deepcopy.go) — 由 `make generate` 生成
+# 模糊测试
+go test ./pkg/metering/ -run '^$' -fuzz FuzzSliceAndIntegrate -fuzztime 60s
+go test ./pkg/exporter/ -run '^$' -fuzz FuzzExportURLAndSSRF -fuzztime 60s
+go test ./pkg/exporter/ -run '^$' -fuzz FuzzFileSinkSandbox -fuzztime 60s
+```
 
-修改 API 类型或控制器 `+kubebuilder:rbac` 标记并执行 `make manifests generate` 后，**必须**同步更新 Helm Chart 清单与聚合清单：
+## 生成物与一致性门禁
 
-1. 将 [`config/crd/bases/`](../config/crd/bases/) 下的**全部 3 个 CRD** 同步至 [`charts/metering/templates/crd/`](../charts/metering/templates/crd/)（剥离开头 `---`，保留 `$crd.enabled` / `$crd.keep` Helm 模板条件包裹，并保持 `spec` 完全一致）：
-   - `resourcemeters.metering.scclabs.dev.yaml`
-   - `resourceusages.metering.scclabs.dev.yaml`
-   - `resourceusagesummaries.metering.scclabs.dev.yaml`
-2. 将 [`config/rbac/role.yaml`](../config/rbac/role.yaml) 中的 `rules:` 同步至 [`charts/metering/templates/rbac/manager-role.yaml`](../charts/metering/templates/rbac/manager-role.yaml)（保留 `rbac.namespaced` 与 `rbac.extraRules` 模板逻辑，确保不包含通配符或 `finalizers` 权限）。
-3. 运行 `make helm-lint helm-template` 与 `make build-installer` 验证渲染与打包清单。
+单一事实来源与派生物：
+
+| 来源 | 派生物 | 生成方式 |
+|---|---|---|
+| `api/v1alpha1/*_types.go` | `config/crd/bases/*.yaml`、`zz_generated.deepcopy.go` | `make manifests generate` |
+| `+kubebuilder:rbac` 标记 | `config/rbac/role.yaml` | `make manifests` |
+| `config/crd/bases/*.yaml` | `charts/metering/templates/crd/*.yaml`（包裹 `crd.enabled` / `crd.keep`） | `hack/sync-manifests.sh` |
+| `config/rbac/role.yaml` | `charts/metering/templates/rbac/manager-role.yaml`（按 `rbac.features.*` 裁剪，追加 `rbac.extraRules`；Role 生成到发布 Namespace） | `hack/sync-manifests.sh` |
+| `examples/dashboards/*.json` | `charts/metering/dashboards/*.json` | `hack/sync-manifests.sh` |
+| `config/default` | `dist/install.yaml` | `hack/sync-manifests.sh` |
+
+```bash
+# 直接运行同步脚本（优先 $KUSTOMIZE，其次 bin/kustomize，最后 PATH 中的 kustomize）
+hack/sync-manifests.sh
+KUSTOMIZE=$(pwd)/bin/kustomize hack/sync-manifests.sh
+```
+
+`make verify-consistency` 依次执行 `manifests generate fmt vet`、同步脚本、`go test ./internal/consistency/...` 与 `git diff --exit-code`。一致性测试校验：
+
+1. `cmd/` 中注册的全部参数（含 zap 日志参数）与 [deployment.md](deployment.md#算子命令行参数与环境变量) 参数表双向一致，字面量默认值一致；
+2. `charts/metering/values.yaml` 的每个键都在 [deployment.md](deployment.md#helm-chart-参数chartsmeteringvaluesyaml) 参数表中出现（允许以父键整体说明），且表中不存在已删除的键；
+3. `ResourceMeter` 的每个 `spec` 字段路径都以 `` `spec.<path>` `` 形式出现在 [crd.md](crd.md)；
+4. Chart CRD 与 `config/crd/bases` 去除 Helm 包裹后逐字节一致。
 
 ## 发布
 
-推送 `v<major>.<minor>.<patch>` 标签（或通过 `workflow_dispatch` 指定 `version`）触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，构建多架构镜像 `ghcr.io/scclabs/metering:<version>`（`linux/amd64,linux/arm64`）并发布 Helm Chart `oci://ghcr.io/scclabs/charts/metering:<version>`。发布前需同步更新 [`charts/metering/Chart.yaml`](../charts/metering/Chart.yaml) 中的版本。
+推送 `v<major>.<minor>.<patch>` 标签（或通过 `workflow_dispatch` 指定 `version`）触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)，构建多架构镜像 `ghcr.io/scclabs/metering:<version>`（`linux/amd64,linux/arm64`）并发布 Helm Chart `oci://ghcr.io/scclabs/charts/metering:<version>`。发布前同步更新 [`charts/metering/Chart.yaml`](../charts/metering/Chart.yaml) 中的 `version` / `appVersion`。

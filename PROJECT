@@ -27,4 +27,13 @@ resources:
   kind: ResourceUsage
   path: github.com/scclabs/metering/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: scclabs.dev
+  group: metering
+  kind: ResourceUsageSummary
+  path: github.com/scclabs/metering/api/v1alpha1
+  version: v1alpha1
 version: "3"

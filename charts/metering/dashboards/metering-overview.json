@@ -67,12 +67,16 @@
       },
       "targets": [
         {
-          "expr": "sum(metering_open_windows)",
-          "legendFormat": "Open Windows",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(metering_export_queue_depth)",
+          "legendFormat": "queued",
           "refId": "A"
         }
       ],
-      "title": "Open Windows",
+      "title": "Export Queue Depth",
       "type": "stat"
     },
     {
@@ -175,8 +179,12 @@
       },
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "sum(increase(metering_windows_sealed_total[1h]))",
-          "legendFormat": "Sealed (1h)",
+          "legendFormat": "sealed",
           "refId": "A"
         }
       ],
@@ -233,17 +241,25 @@
       },
       "targets": [
         {
-          "expr": "sum(increase(metering_deleted_buffer_evictions_total[1h]))",
-          "legendFormat": "Buffer Evictions (1h)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(metering_export_dropped_total[1h]))",
+          "legendFormat": "dropped",
           "refId": "A"
         },
         {
-          "expr": "sum(increase(metering_metric_cardinality_overflow_total[1h]))",
-          "legendFormat": "Cardinality Overflow (1h)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(metering_usage_saturated_total[1h]))",
+          "legendFormat": "saturated",
           "refId": "B"
         }
       ],
-      "title": "Buffer Evictions & Cardinality Overflow (1h)",
+      "title": "Export Dropped & Usage Saturated (1h)",
       "type": "stat"
     },
     {
@@ -281,7 +297,11 @@
       },
       "targets": [
         {
-          "expr": "sum by (namespace) (rate(metering_tenant_resource_usage_total{resource=\"cpu\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval])) / 1000",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace) (rate(metering_usage_cpu_millicore_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval])) / 1000",
           "legendFormat": "{{namespace}}",
           "refId": "A"
         }
@@ -324,7 +344,11 @@
       },
       "targets": [
         {
-          "expr": "sum by (namespace) (rate(metering_tenant_resource_usage_total{resource=\"memory\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace) (rate(metering_usage_memory_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}}",
           "refId": "A"
         }
@@ -367,7 +391,11 @@
       },
       "targets": [
         {
-          "expr": "sum by (namespace, resource) (rate(metering_tenant_resource_usage_total{unit=\"unit_seconds\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace, resource) (rate(metering_usage_extended_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}} / {{resource}}",
           "refId": "A"
         }
@@ -410,9 +438,31 @@
       },
       "targets": [
         {
-          "expr": "sum by (namespace, resource) (rate(metering_tenant_resource_usage_total{resource=~\"storage|ephemeral-storage|snapshot-storage|snapshot_storage\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
-          "legendFormat": "{{namespace}} / {{resource}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace) (rate(metering_usage_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}} / pvc",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace) (rate(metering_usage_ephemeral_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}} / ephemeral",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (namespace) (rate(metering_usage_snapshot_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}} / snapshot",
+          "refId": "C"
         }
       ],
       "title": "Tenant Storage & Snapshot Usage (Bytes)",
@@ -450,7 +500,11 @@
       },
       "targets": [
         {
-          "expr": "topk(10, sum by (namespace, workload_kind, workload_name) (increase(metering_tenant_resource_usage_total{resource=\"cpu\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__range])) / 3600000)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, sum by (namespace, workload_kind, workload_name) (increase(metering_usage_cpu_millicore_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__range])) / 3600000)",
           "legendFormat": "{{namespace}}/{{workload_kind}}/{{workload_name}}",
           "refId": "A"
         }
@@ -493,17 +547,25 @@
       },
       "targets": [
         {
-          "expr": "sum by (meter) (metering_open_windows)",
-          "legendFormat": "open {{meter}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (meter) (rate(metering_windows_sealed_total[$__rate_interval]))",
+          "legendFormat": "sealed {{meter}}",
           "refId": "A"
         },
         {
-          "expr": "sum by (meter) (rate(metering_windows_sealed_total[$__rate_interval]))",
-          "legendFormat": "sealed/s {{meter}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(metering_ledger_writes_total[$__rate_interval]))",
+          "legendFormat": "ledger writes",
           "refId": "B"
         }
       ],
-      "title": "Open & Sealed Windows",
+      "title": "Sealed Windows & Ledger Writes",
       "type": "timeseries"
     },
     {
@@ -675,17 +737,25 @@
       },
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "histogram_quantile(0.95, sum by (le) (rate(metering_reconcile_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p95",
+          "legendFormat": "reconcile p95",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(metering_reconcile_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(metering_engine_seal_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "seal p95",
           "refId": "B"
         }
       ],
-      "title": "Reconcile Duration",
+      "title": "Reconcile & Seal Duration",
       "type": "timeseries"
     },
     {
@@ -723,17 +793,25 @@
       },
       "targets": [
         {
-          "expr": "rate(metering_deleted_buffer_evictions_total[$__rate_interval])",
-          "legendFormat": "deleted buffer evictions/s",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(metering_export_queue_depth)",
+          "legendFormat": "queue depth",
           "refId": "A"
         },
         {
-          "expr": "rate(metering_metric_cardinality_overflow_total[$__rate_interval])",
-          "legendFormat": "cardinality overflow/s",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(metering_export_dropped_total[$__rate_interval]))",
+          "legendFormat": "dropped/s",
           "refId": "B"
         }
       ],
-      "title": "Deleted Buffer Evictions & Cardinality Overflow",
+      "title": "Export Queue Depth & Drops",
       "type": "timeseries"
     },
     {
@@ -771,7 +849,11 @@
       },
       "targets": [
         {
-          "expr": "sum by (controller) (rate(controller_runtime_reconcile_errors_total{controller=~\"resource.*\"}[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (controller) (rate(controller_runtime_reconcile_errors_total{namespace=~\"$controller_namespace\"}[$__rate_interval]))",
           "legendFormat": "{{controller}}",
           "refId": "A"
         }
@@ -784,8 +866,7 @@
   "schemaVersion": 39,
   "tags": [
     "metering",
-    "kubernetes",
-    "finops"
+    "kubernetes"
   ],
   "templating": {
     "list": [
@@ -807,14 +888,14 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(metering_tenant_resource_usage_total, meter)",
+        "definition": "label_values(metering_usage_cpu_millicore_seconds_total, meter)",
         "hide": 0,
         "includeAll": true,
         "label": "Meter",
         "multi": true,
         "name": "meter",
         "query": {
-          "query": "label_values(metering_tenant_resource_usage_total, meter)",
+          "query": "label_values(metering_usage_cpu_millicore_seconds_total, meter)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -826,18 +907,29 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(metering_tenant_resource_usage_total, namespace)",
+        "definition": "label_values(metering_usage_cpu_millicore_seconds_total, namespace)",
         "hide": 0,
         "includeAll": true,
         "label": "Namespace",
         "multi": true,
         "name": "namespace",
         "query": {
-          "query": "label_values(metering_tenant_resource_usage_total, namespace)",
+          "query": "label_values(metering_usage_cpu_millicore_seconds_total, namespace)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
         "type": "query"
+      },
+      {
+        "name": "controller_namespace",
+        "label": "Controller namespace",
+        "type": "textbox",
+        "query": "metering-system",
+        "current": {
+          "text": "metering-system",
+          "value": "metering-system"
+        },
+        "hide": 0
       }
     ]
   },

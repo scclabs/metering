@@ -1,25 +1,24 @@
 {{- $metrics := .Values.metrics | default dict }}
-{{- if and (.Values.networkPolicy | default dict).enabled $metrics.enabled }}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- if and $np.enabled $metrics.enabled }}
+## Ingress: only namespaces matching networkPolicy.metrics.namespaceSelector may scrape /metrics.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
+    {{- include "metering.labels" . | nindent 4 }}
   name: {{ include "metering.resourceName" (dict "suffix" "allow-metrics-traffic" "context" $) }}
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
     matchLabels:
-      control-plane: controller-manager
-      app.kubernetes.io/name: {{ include "metering.name" . }}
+      {{- include "metering.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:
     - from:
       - namespaceSelector:
-          matchLabels:
-            metrics: enabled
+          {{- toYaml (($np.metrics | default dict).namespaceSelector | default dict) | nindent 10 }}
       ports:
         - port: {{ $metrics.port | default 8443 }}
           protocol: TCP

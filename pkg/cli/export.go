@@ -17,7 +17,8 @@ limitations under the License.
 package cli
 
 import (
-	"encoding/csv"
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,173 +26,173 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
-
 	"github.com/scclabs/metering/pkg/exporter"
 )
 
 const (
 	formatJSONL = "jsonl"
 	formatCSV   = "csv"
-	formatFOCUS = exporter.FormatFOCUS
 )
 
-type exportOptions struct {
-	selection SelectionFlags
-	format    string
+const exportUsage = `Stream metering records in a machine-readable format (API list order, one page at a time).
+
+Usage:
+  kubectl-metering export [flags]
+
+Export flags:
+      --format FORMAT     json        JSON array of ExportRecord objects
+                          jsonl       one ExportRecord per line (default)
+                          cloudevents one CloudEvents v1.0 envelope per line
+                          focus       one vendor-neutral FOCUS-style usage rows usage row per line
+                          csv         one flat row per record with the same usage columns as
+                                      "query -o csv" (totalStorageGiBHours = pvc + snapshot)
+
+CSV columns:
+  recordType, cluster, namespace, name, meter, kind, resourceName, workloadKind, workloadName,
+  windowStart, windowEnd, activeSeconds, records, cpuCoreHours, memoryGiBHours,
+  ephemeralGiBHours, pvcStorageGiBHours, snapshotGiBHours, totalStorageGiBHours,
+  extendedUnitsHours, dimensions
+
+` + selectionUsage
+
+func exportCSVHeader() []string {
+	cols := []string{
+		"recordType", "cluster", "namespace", "name", "meter", "kind", "resourceName",
+		"workloadKind", "workloadName", "windowStart", "windowEnd", "activeSeconds", "records",
+	}
+	cols = append(cols, usageColumns...)
+	return append(cols, "dimensions")
 }
 
-func newExportCommand(rc *rootContext) *cobra.Command {
-	opts := &exportOptions{
-		format: formatJSONL,
+func runExport(ctx context.Context, opts Options, g *globalFlags, args []string) error {
+	var sf SelectionFlags
+	format := formatJSONL
+	fs := newFlagSet("export")
+	g.register(fs)
+	sf.register(fs)
+	fs.StringVar(&format, "format", formatJSONL, "export format")
+	if err := parseSubcommand(fs, args); err != nil {
+		return helpOrErr(err, opts.Out, exportUsage)
 	}
 
-	cmd := &cobra.Command{
-		Use:   "export",
-		Short: "Export resource metering records in JSONL, CSV, or FinOps FOCUS format",
-		Long: "Export filtered ResourceUsage or ResourceUsageSummary records as newline-delimited " +
-			"normalized JSONL, flat CSV, or billing-neutral FinOps FOCUS JSONL usage rows.",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			cmd.SilenceUsage = true
-			return runExport(cmd, rc, opts)
-		},
-	}
-
-	addSelectionFlags(cmd, &opts.selection)
-	cmd.Flags().StringVar(
-		&opts.format,
-		"format",
-		formatJSONL,
-		"Export format: jsonl, csv, or focus",
-	)
-	return cmd
-}
-
-func runExport(cmd *cobra.Command, rc *rootContext, opts *exportOptions) error {
-	exportFmt, err := normalizeExportFormat(opts.format)
+	bw := bufio.NewWriter(opts.Out)
+	rw, err := newRecordWriter(bw, format)
 	if err != nil {
 		return err
 	}
-
-	records, err := loadFilteredRecords(cmd.Context(), rc, opts.selection)
-	if err != nil {
+	if err := forEachRecord(ctx, opts, g, sf, rw.write); err != nil {
+		_ = bw.Flush()
 		return err
 	}
-
-	return renderExportOutput(cmd.OutOrStdout(), exportFmt, records)
+	if err := rw.close(); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
-func normalizeExportFormat(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", formatJSONL:
-		return formatJSONL, nil
-	case formatCSV:
-		return formatCSV, nil
-	case formatFOCUS:
-		return formatFOCUS, nil
-	default:
-		return "", fmt.Errorf(
-			"unsupported --format %q: must be %q, %q, or %q",
-			raw,
-			formatJSONL,
-			formatCSV,
-			formatFOCUS,
-		)
-	}
+// recordWriter serializes streamed records one at a time.
+type recordWriter interface {
+	write(rec exporter.ExportRecord) error
+	close() error
 }
 
-func renderExportOutput(w io.Writer, format string, records []UsageRecord) error {
-	exportRecs := make([]exporter.ExportRecord, len(records))
-	for i := range records {
-		exportRecs[i] = records[i].Export
-	}
-
-	switch format {
+func newRecordWriter(w io.Writer, format string) (recordWriter, error) {
+	switch norm := strings.ToLower(strings.TrimSpace(format)); norm {
 	case formatJSONL:
-		return writeExportJSONL(w, exporter.FormatJSON, exportRecs)
-	case formatFOCUS:
-		return writeExportJSONL(w, exporter.FormatFOCUS, exportRecs)
+		return &jsonlWriter{w: w, format: exporter.FormatJSON}, nil
+	case exporter.FormatCloudEvents, exporter.FormatFOCUS:
+		return &jsonlWriter{w: w, format: norm}, nil
+	case exporter.FormatJSON:
+		return &jsonArrayWriter{w: w}, nil
 	case formatCSV:
-		return renderExportCSV(w, exportRecs)
+		cw := newSafeCSVWriter(w)
+		if err := cw.Write(exportCSVHeader()); err != nil {
+			return nil, err
+		}
+		return &csvRecordWriter{cw: cw}, nil
 	default:
-		return fmt.Errorf("unsupported export format %q", format)
+		return nil, fmt.Errorf(
+			"unsupported --format %q: must be json, jsonl, cloudevents, focus or csv", format)
 	}
 }
 
-func writeExportJSONL(w io.Writer, exporterFormat string, recs []exporter.ExportRecord) error {
-	payload, err := exporter.FormatJSONL(exporterFormat, recs)
+type jsonlWriter struct {
+	w      io.Writer
+	format string
+}
+
+func (j *jsonlWriter) write(rec exporter.ExportRecord) error {
+	payload, err := exporter.FormatJSONL(j.format, []exporter.ExportRecord{rec})
 	if err != nil {
 		return err
 	}
-	if len(payload) == 0 {
-		return nil
-	}
-	_, err = w.Write(payload)
+	_, err = j.w.Write(payload)
 	return err
 }
 
-func renderExportCSV(w io.Writer, recs []exporter.ExportRecord) error {
-	cw := csv.NewWriter(w)
-	headers := []string{
-		"namespace",
-		"name",
-		"meter",
-		"kind",
-		"workloadKind",
-		"workloadName",
-		"windowStart",
-		"windowEnd",
-		"activeSeconds",
-		"cpuCoreHours",
-		"memGiBHours",
-		"storageGiBHours",
-		"snapshotGiBHours",
-		"extendedUnitsHours",
-		"dimensions",
-	}
-	if err := cw.Write(headers); err != nil {
+func (j *jsonlWriter) close() error { return nil }
+
+type jsonArrayWriter struct {
+	w     io.Writer
+	count int
+}
+
+func (j *jsonArrayWriter) write(rec exporter.ExportRecord) error {
+	payload, _, err := exporter.FormatRecord(exporter.FormatJSON, rec)
+	if err != nil {
 		return err
 	}
+	sep := ",\n"
+	if j.count == 0 {
+		sep = "[\n"
+	}
+	j.count++
+	if _, err := io.WriteString(j.w, sep); err != nil {
+		return err
+	}
+	_, err = j.w.Write(payload)
+	return err
+}
 
-	for i := range recs {
-		rec := recs[i]
-		dimsJSON, err := marshalDimensionsJSON(rec.Dimensions)
+func (j *jsonArrayWriter) close() error {
+	end := "\n]\n"
+	if j.count == 0 {
+		end = "[]\n"
+	}
+	_, err := io.WriteString(j.w, end)
+	return err
+}
+
+type csvRecordWriter struct {
+	cw *safeCSVWriter
+}
+
+func (c *csvRecordWriter) write(rec exporter.ExportRecord) error {
+	dims := "{}"
+	if len(rec.Dimensions) > 0 {
+		raw, err := json.Marshal(rec.Dimensions)
 		if err != nil {
-			return err
+			return fmt.Errorf("marshal dimensions: %w", err)
 		}
-		storageBytes := rec.Usage.StorageByteSeconds + rec.Usage.EphemeralStorageByteSeconds
-		row := []string{
-			rec.Namespace,
-			rec.Name,
-			rec.MeterRef,
-			rec.ResourceRef.Kind,
-			rec.WorkloadRef.Kind,
-			rec.WorkloadRef.Name,
-			rec.WindowStart.UTC().Format(time.RFC3339),
-			rec.WindowEnd.UTC().Format(time.RFC3339),
-			strconv.FormatInt(rec.ActiveSeconds, 10),
-			formatFloat(float64(rec.Usage.CPUMilliCoreSeconds) / milliCoreSecondsPerCoreHour),
-			formatFloat(float64(rec.Usage.MemoryByteSeconds) / byteSecondsPerGiBHour),
-			formatFloat(float64(storageBytes) / byteSecondsPerGiBHour),
-			formatFloat(float64(rec.Usage.SnapshotStorageByteSeconds) / byteSecondsPerGiBHour),
-			FormatExtendedUnitsHours(rec.Usage.ExtendedSeconds),
-			dimsJSON,
-		}
-		if err := cw.Write(row); err != nil {
-			return err
-		}
+		dims = string(raw)
 	}
-	cw.Flush()
-	return cw.Error()
+	row := []string{
+		rec.RecordType,
+		rec.ClusterName,
+		rec.Namespace,
+		rec.Name,
+		rec.MeterRef,
+		rec.ResourceRef.Kind,
+		rec.ResourceRef.Name,
+		rec.WorkloadRef.Kind,
+		rec.WorkloadRef.Name,
+		rec.WindowStart.UTC().Format(time.RFC3339),
+		rec.WindowEnd.UTC().Format(time.RFC3339),
+		strconv.FormatInt(rec.ActiveSeconds, 10),
+		strconv.FormatInt(recordCount(rec), 10),
+	}
+	row = append(row, ToUsageHours(rec.Usage).cells(-1, ";")...)
+	return c.cw.Write(append(row, dims))
 }
 
-func marshalDimensionsJSON(dims map[string]string) (string, error) {
-	if len(dims) == 0 {
-		return "{}", nil
-	}
-	raw, err := json.Marshal(dims)
-	if err != nil {
-		return "", fmt.Errorf("marshal dimensions JSON: %w", err)
-	}
-	return string(raw), nil
-}
+func (c *csvRecordWriter) close() error { return c.cw.Flush() }

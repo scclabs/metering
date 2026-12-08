@@ -7,5 +7,4 @@ spec:
     resourceTypes:
       - PersistentVolumeClaim
   windowDuration: 1h
-  collectionInterval: 5m
   retentionPeriod: 720h

@@ -28,7 +28,7 @@ spec:
     - apiGroups:
       - metering.scclabs.dev
       apiVersions:
-      - v1alpha1
+      - "*"
       operations:
       - CREATE
       - UPDATE

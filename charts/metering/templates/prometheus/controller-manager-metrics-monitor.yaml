@@ -1,14 +1,13 @@
 {{- $prom := .Values.prometheus | default dict }}
 {{- $metrics := .Values.metrics | default dict }}
-{{- if $prom.enabled }}
+{{- $tls := $metrics.tls | default dict }}
+{{- if and $prom.enabled $metrics.enabled }}
+{{- $secure := ne $metrics.secure false }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
     control-plane: controller-manager
     {{- with $prom.labels }}
     {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
@@ -23,33 +22,26 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   endpoints:
-  - {{- if $metrics.secure }}
+  - path: /metrics
+    port: {{ if $secure }}https{{ else }}http{{ end }}
+    scheme: {{ if $secure }}https{{ else }}http{{ end }}
+    {{- if $secure }}
+    # Authenticated by the Prometheus ServiceAccount token (TokenReview + SubjectAccessReview on /metrics).
+    # No client certificate / private key is ever referenced.
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-    {{- end }}
-    path: /metrics
-    port: {{ if $metrics.secure }}https{{ else }}http{{ end }}
-    scheme: {{ if $metrics.secure }}https{{ else }}http{{ end }}
-    {{- if $metrics.secure }}
     tlsConfig:
       serverName: {{ include "metering.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}.{{ .Release.Namespace }}.svc
-      {{- if (.Values.certManager | default dict).enabled }}
+      {{- if and $tls.existingSecret $tls.caCertKey }}
       ca:
         secret:
-          name: metrics-server-cert
-          key: ca.crt
-      cert:
-        secret:
-          name: metrics-server-cert
-          key: tls.crt
-      keySecret:
-        name: metrics-server-cert
-        key: tls.key
+          name: {{ $tls.existingSecret }}
+          key: {{ $tls.caCertKey }}
       {{- else }}
+      # No CA configured (metrics.tls.existingSecret / caCertKey): certificate verification is skipped.
       insecureSkipVerify: true
       {{- end }}
     {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "metering.name" . }}
-      control-plane: controller-manager
+      {{- include "metering.selectorLabels" . | nindent 6 }}
 {{- end }}

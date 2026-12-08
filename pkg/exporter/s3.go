@@ -18,6 +18,7 @@ package exporter
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -44,159 +46,199 @@ const (
 	headerAmzDate          = "X-Amz-Date"
 	headerAmzContentSHA256 = "X-Amz-Content-Sha256"
 	headerAmzSecurityToken = "X-Amz-Security-Token"
+	headerContentEncoding  = "Content-Encoding"
 	headerHostLower        = "host"
+
+	gzipExtension = ".gz"
 )
 
-// S3Sink uploads JSONL/NDJSON objects to S3-compatible object storage using zero-dependency AWS SigV4.
+// S3Sink uploads JSONL objects to S3-compatible object storage (AWS S3, MinIO, Ceph RGW,
+// SeaweedFS, ...) using dependency-free AWS SigV4. Instances are built by BuildSinksFromExportSpec.
+//
+// Each Export call writes one object per partition (cluster, record kind, window start), split
+// into chunks of at most maxBatchRecords records, under
+//
+//	<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<windowStamp>-<batchhash>.jsonl[.gz]
+//
+// where batchhash is derived from the sorted record UIDs, so retrying the same batch overwrites
+// the same object (idempotent). Chunks producing no lines (zero-usage FOCUS) are skipped.
 type S3Sink struct {
-	Endpoint     string
-	Region       string
-	Bucket       string
-	Prefix       string
-	UsePathStyle bool
-	Format       ExportFormat
-	Credentials  Credentials
-	Timeout      time.Duration
-	HTTPClient   *http.Client
-	Now          func() time.Time
+	endpoint  *url.URL
+	region    string
+	bucket    string
+	prefix    []string
+	pathStyle bool
+	format    string
+	gzip      bool
+	creds     Credentials
+	client    *http.Client
+	now       func() time.Time
 }
 
 // Name returns the sink identifier.
-func (s *S3Sink) Name() string {
-	return "s3"
-}
+func (s *S3Sink) Name() string { return SinkS3 }
 
-// Export partitions records by cluster and UTC hour and uploads each partition as a JSONL object.
+// Export partitions records and PUTs one object per partition chunk.
 func (s *S3Sink) Export(ctx context.Context, records []ExportRecord) error {
-	if len(records) == 0 {
-		return nil
-	}
-
-	bucket := strings.TrimSpace(s.Bucket)
-	if bucket == "" {
-		return errors.New("s3 bucket is required")
-	}
-	if strings.ContainsAny(bucket, "/\\\x00") || bucket == "." || bucket == ".." {
-		return fmt.Errorf("invalid s3 bucket %q", s.Bucket)
-	}
-	if s.Credentials.AccessKeyID == "" || s.Credentials.SecretAccessKey == "" {
-		return errors.New("s3 accessKeyID and secretAccessKey are required")
-	}
-	if _, err := NormalizeFormat(s.Format); err != nil {
-		return err
-	}
-
-	region := strings.TrimSpace(s.Region)
-	if region == "" {
-		region = defaultS3Region
-	}
-
-	endpointURL, err := resolveS3Endpoint(s.Endpoint, region)
-	if err != nil {
-		return err
-	}
-
-	prefixSegments, err := sanitizeS3Prefix(s.Prefix)
-	if err != nil {
-		return err
-	}
-
-	groups := groupRecordsBy(records, func(rec ExportRecord) string {
-		cluster := sanitizeKeyComponent(effectiveClusterName(rec))
-		ts := effectiveRecordTimestamp(rec)
-		return cluster + "/" + ts.Format("2006/01/02/15")
-	})
-
-	httpClient, cleanup := resolveHTTPClient(s.HTTPClient, s.Timeout, defaultS3Timeout, false)
-	defer cleanup()
-
-	nowFn := s.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	for _, g := range groups {
-		payload, err := FormatJSONL(s.Format, g.records)
-		if err != nil {
-			return err
-		}
-		if len(payload) == 0 {
-			continue
-		}
-
-		objectKey := buildS3ObjectKey(prefixSegments, g.key, buildPartitionFileStem(g.records)+jsonlExtension)
-		if err := s.putObject(ctx, httpClient, endpointURL, region, bucket, objectKey, payload, nowFn()); err != nil {
-			return err
+	for _, part := range partitionRecords(records, func(rec ExportRecord) string {
+		return sanitizeKeyComponent(effectiveClusterName(rec)) + "\x00" + recordKind(rec) + "\x00" + windowStamp(rec)
+	}) {
+		slices.SortFunc(part, func(a, b ExportRecord) int {
+			return strings.Compare(a.UID+"/"+a.Namespace+"/"+a.Name, b.UID+"/"+b.Namespace+"/"+b.Name)
+		})
+		for chunk := range slices.Chunk(part, maxBatchRecords) {
+			if err := s.putChunk(ctx, chunk); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func (s *S3Sink) putObject(
-	ctx context.Context,
-	httpClient *http.Client,
-	endpointURL *url.URL,
-	region, bucket, objectKey string,
-	payload []byte,
-	now time.Time,
-) error {
-	targetURL := buildS3TargetURL(endpointURL, bucket, objectKey, s.UsePathStyle)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpointURL.String(), bytes.NewReader(payload))
+func (s *S3Sink) putChunk(ctx context.Context, chunk []ExportRecord) error {
+	payload, err := FormatJSONL(s.format, chunk)
 	if err != nil {
-		return fmt.Errorf("build s3 PUT request: %w", err)
+		return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
 	}
-	req.URL = targetURL
-	req.Host = targetURL.Host
-	req.Header.Set(headerContentType, ContentTypeNDJSON)
-
-	signS3Request(req, payload, region, s.Credentials, now)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("s3 PUT %s failed: %w", objectKey, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		drainResponseBody(resp.Body)
+	if len(payload) == 0 {
 		return nil
 	}
-
-	snippet := readErrorSnippet(resp.Body)
-	if snippet == "" {
-		return fmt.Errorf("s3 PUT %s returned HTTP %d", objectKey, resp.StatusCode)
+	key := s.objectKey(chunk)
+	if s.gzip {
+		if payload, err = gzipBytes(payload); err != nil {
+			return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
+		}
 	}
-	return fmt.Errorf("s3 PUT %s returned HTTP %d: %s", objectKey, resp.StatusCode, snippet)
+
+	target := s.targetURL(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(payload))
+	if err != nil {
+		return &ExportError{Sink: SinkS3, Class: ClassConfig, Detail: "build request: " + redactURL(target)}
+	}
+	req.URL = target
+	req.Host = target.Host
+	req.Header.Set(headerContentType, ContentTypeNDJSON)
+	if s.gzip {
+		req.Header.Set(headerContentEncoding, "gzip")
+	}
+	signS3Request(req, payload, s.region, s.creds, s.now())
+	return doRequest(s.client, req, SinkS3)
 }
 
-func resolveS3Endpoint(rawEndpoint, region string) (*url.URL, error) {
+// objectKey builds the deterministic partition object key for chunk (all records share a partition).
+func (s *S3Sink) objectKey(chunk []ExportRecord) string {
+	first := chunk[0]
+	ts := effectiveRecordTimestamp(first)
+	h := sha256.New()
+	for _, rec := range chunk {
+		id := rec.UID
+		if id == "" {
+			id = rec.Namespace + "/" + rec.Name
+		}
+		_, _ = h.Write([]byte(id))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	name := recordKind(first) + "-" + windowStamp(first) + "-" + hex.EncodeToString(h.Sum(nil)[:8]) + jsonlExtension
+	if s.gzip {
+		name += gzipExtension
+	}
+	parts := append(slices.Clone(s.prefix),
+		"cluster="+sanitizeKeyComponent(effectiveClusterName(first)),
+		"date="+ts.Format(time.DateOnly),
+		"hour="+ts.Format("15"),
+		name,
+	)
+	return strings.Join(parts, "/")
+}
+
+func (s *S3Sink) targetURL(key string) *url.URL {
+	target := *s.endpoint
+	base := strings.TrimSuffix(s.endpoint.Path, "/")
+	if s.pathStyle {
+		target.Path = base + "/" + s.bucket + "/" + key
+	} else {
+		target.Host = s.bucket + "." + s.endpoint.Host
+		target.Path = base + "/" + key
+	}
+	target.RawPath = ""
+	if encoded := awsURIEncode(target.Path, false); encoded != target.Path {
+		target.RawPath = encoded
+	}
+	return &target
+}
+
+func gzipBytes(payload []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(len(payload) / 4)
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(payload); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// resolveS3Endpoint returns the endpoint URL, signing region and whether path-style addressing is
+// mandatory. An empty endpoint selects the AWS regional endpoint (region required); an explicit
+// endpoint defaults the signing region to us-east-1. IP-literal hosts force path-style addressing.
+func resolveS3Endpoint(rawEndpoint, rawRegion string, p Policy) (*url.URL, string, bool, error) {
+	region := strings.TrimSpace(rawRegion)
+	if region != "" && !isS3Name(region, false) {
+		return nil, "", false, errors.New("invalid s3 region")
+	}
 	ep := strings.TrimSpace(rawEndpoint)
-	if ep == "" {
-		ep = fmt.Sprintf("%s://s3.%s.amazonaws.com", schemeHTTPS, region)
-	} else if !strings.Contains(ep, "://") {
+	switch {
+	case ep == "" && region == "":
+		return nil, "", false, errors.New("s3 region is required when endpoint is empty")
+	case ep == "":
+		ep = schemeHTTPS + "://s3." + region + ".amazonaws.com"
+	case !strings.Contains(ep, "://"):
 		ep = schemeHTTPS + "://" + ep
 	}
-
-	parsedURL, err := parseHTTPURL(ep)
-	if err != nil {
-		return nil, fmt.Errorf("invalid s3 endpoint %q: %w", rawEndpoint, err)
+	if region == "" {
+		region = defaultS3Region
 	}
-	return parsedURL, nil
+	u, err := parseSinkURL(ep, p)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("invalid s3 endpoint: %w", err)
+	}
+	if u.RawQuery != "" {
+		return nil, "", false, errors.New("invalid s3 endpoint: query string not allowed")
+	}
+	_, ipErr := netip.ParseAddr(u.Hostname())
+	return u, region, ipErr == nil, nil
+}
+
+// isS3Name validates bucket/region names against a conservative S3-compatible character set,
+// which also prevents host injection in virtual-hosted-style URLs.
+func isS3Name(name string, allowDots bool) bool {
+	if name == "" || len(name) > 255 || strings.Contains(name, "..") {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || (allowDots && c == '.')
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeS3Prefix(prefix string) ([]string, error) {
-	trimmed := strings.Trim(strings.TrimSpace(prefix), "/")
-	if trimmed == "" {
-		return nil, nil
-	}
-	rawParts := strings.Split(trimmed, "/")
-	out := make([]string, 0, len(rawParts))
-	for _, part := range rawParts {
+	var out []string
+	for part := range strings.SplitSeq(strings.TrimSpace(prefix), "/") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
-		if part == "." || part == ".." || strings.Contains(part, "..") || strings.ContainsAny(part, "\\\x00") {
+		if part == "." || strings.Contains(part, "..") || strings.ContainsAny(part, "\\\x00") {
 			return nil, fmt.Errorf("unsafe s3 prefix segment %q", part)
 		}
 		out = append(out, sanitizeKeyComponent(part))
@@ -204,30 +246,20 @@ func sanitizeS3Prefix(prefix string) ([]string, error) {
 	return out, nil
 }
 
-func buildS3ObjectKey(prefixSegments []string, partitionPath, fileName string) string {
-	parts := make([]string, 0, len(prefixSegments)+2)
-	parts = append(parts, prefixSegments...)
-	parts = append(parts, partitionPath, fileName)
-	return strings.Join(parts, "/")
-}
-
-func buildS3TargetURL(endpointURL *url.URL, bucket, objectKey string, usePathStyle bool) *url.URL {
-	targetURL := *endpointURL
-	basePath := strings.TrimSuffix(endpointURL.Path, "/")
-	if usePathStyle {
-		targetURL.Host = endpointURL.Host
-		targetURL.Path = basePath + "/" + bucket + "/" + objectKey
-	} else {
-		targetURL.Host = bucket + "." + endpointURL.Host
-		targetURL.Path = basePath + "/" + objectKey
+// partitionRecords groups records by key preserving first-appearance order.
+func partitionRecords(recs []ExportRecord, keyFn func(ExportRecord) string) [][]ExportRecord {
+	var groups [][]ExportRecord
+	index := make(map[string]int)
+	for _, rec := range recs {
+		k := keyFn(rec)
+		if i, ok := index[k]; ok {
+			groups[i] = append(groups[i], rec)
+			continue
+		}
+		index[k] = len(groups)
+		groups = append(groups, []ExportRecord{rec})
 	}
-	encoded := awsURIEncode(targetURL.Path, false)
-	if encoded != targetURL.Path {
-		targetURL.RawPath = encoded
-	} else {
-		targetURL.RawPath = ""
-	}
-	return &targetURL
+	return groups
 }
 
 func signS3Request(

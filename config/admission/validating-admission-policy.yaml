@@ -1,15 +1,16 @@
-# ValidatingAdmissionPolicy protecting ResourceUsage and ResourceUsageSummary ledgers
-# from unauthorized tenant mutations (requires Kubernetes 1.30+ with admissionregistration.k8s.io/v1).
+# ValidatingAdmissionPolicy protecting ResourceUsage and ResourceUsageSummary ledgers from tenant
+# mutation (Kubernetes 1.30+, admissionregistration.k8s.io/v1). Included in config/default and dist/install.yaml.
 #
-# Adjust the controller ServiceAccount username below if deploying into a namespace
-# other than "metering-system" or using a ServiceAccount name other than "metering-controller-manager".
+# Only the controller ServiceAccount, members of system:masters, and the namespace lifecycle controller
+# (DELETE only, so Namespace deletion is never blocked) may write ledgers. Adjust the ServiceAccount
+# username below when deploying into a namespace other than "metering-system".
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   labels:
     app.kubernetes.io/name: metering
     app.kubernetes.io/managed-by: kustomize
-  name: metering-protect-usage-records
+  name: protect-usage-records
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -17,7 +18,7 @@ spec:
     - apiGroups:
       - metering.scclabs.dev
       apiVersions:
-      - v1alpha1
+      - "*"
       operations:
       - CREATE
       - UPDATE
@@ -39,8 +40,8 @@ metadata:
   labels:
     app.kubernetes.io/name: metering
     app.kubernetes.io/managed-by: kustomize
-  name: metering-protect-usage-records-binding
+  name: protect-usage-records-binding
 spec:
-  policyName: metering-protect-usage-records
+  policyName: protect-usage-records
   validationActions:
   - Deny

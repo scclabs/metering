@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package metering provides deterministic UTC bucket slicing, KEP-753 pod
-// resource request calculation, generic ownerReference workload resolution,
-// and lossless watermark usage integration.
+// Package metering provides the in-memory slot engine that integrates lossless resource-seconds on
+// UTC-aligned windows, KEP-753 pod request calculation, generic ownerReference workload resolution,
+// declarative dimension extraction and deterministic ledger record naming.
 package metering
 
 import (
@@ -26,113 +26,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-const (
-	maxK8sNameLength = 63
-	maxWindowSlices  = 10000
-)
-
-// WindowSlice represents one aligned UTC bucket [BucketStart, BucketEnd)
-// together with a resource's active overlap [ActiveStart, ActiveEnd).
-type WindowSlice struct {
-	BucketStart time.Time
-	BucketEnd   time.Time
-	ActiveStart time.Time
-	ActiveEnd   time.Time
-	Closed      bool
-}
-
-// SliceWindows slices [activeStart, activeEnd) into UTC-aligned buckets of size step.
-// If floor is non-zero, intervals strictly before floor are skipped to bound historical backfill.
-func SliceWindows(
-	activeStart time.Time,
-	activeEnd *time.Time,
-	floor time.Time,
-	now time.Time,
-	step time.Duration,
-) []WindowSlice {
-	if step <= 0 {
-		step = time.Hour
-	} else if step < time.Minute {
-		step = time.Minute
-	}
-	startUTC := activeStart.UTC()
-	if !floor.IsZero() && startUTC.Before(floor.UTC()) {
-		startUTC = floor.UTC()
-	}
-
-	nowUTC := now.UTC()
-	effectiveEnd := nowUTC
-	terminated := false
-	if activeEnd != nil && !activeEnd.IsZero() {
-		endUTC := activeEnd.UTC()
-		if !endUTC.After(nowUTC) {
-			terminated = true
-		}
-		if endUTC.Before(effectiveEnd) {
-			effectiveEnd = endUTC
-		}
-	}
-
-	if effectiveEnd.Before(startUTC) {
-		return nil
-	}
-	if terminated && effectiveEnd.Equal(startUTC) {
-		return nil
-	}
-
-	// Special case: a resource just became active at exact nowUTC (0s elapsed so far, still running).
-	if !terminated && effectiveEnd.Equal(startUTC) {
-		bStart := startUTC.Truncate(step)
-		bEnd := bStart.Add(step)
-		return []WindowSlice{{
-			BucketStart: bStart,
-			BucketEnd:   bEnd,
-			ActiveStart: startUTC,
-			ActiveEnd:   startUTC,
-			Closed:      false,
-		}}
-	}
-
-	maxSpan := time.Duration(maxWindowSlices-1) * step
-	if effectiveEnd.Sub(startUTC) > maxSpan {
-		clampedStart := effectiveEnd.Add(-maxSpan).Truncate(step)
-		if clampedStart.After(startUTC) {
-			startUTC = clampedStart
-		}
-	}
-
-	est := min(int(effectiveEnd.Sub(startUTC)/step)+2, maxWindowSlices)
-	windows := make([]WindowSlice, 0, est)
-	cur := startUTC
-	for cur.Before(effectiveEnd) && len(windows) < maxWindowSlices {
-		bStart := cur.Truncate(step)
-		bEnd := bStart.Add(step)
-
-		aEnd := bEnd
-		closed := !nowUTC.Before(bEnd)
-		if effectiveEnd.Before(bEnd) {
-			aEnd = effectiveEnd
-			closed = terminated && !nowUTC.Before(effectiveEnd)
-		}
-		if aEnd.Before(cur) {
-			break
-		}
-		windows = append(windows, WindowSlice{
-			BucketStart: bStart,
-			BucketEnd:   bEnd,
-			ActiveStart: cur,
-			ActiveEnd:   aEnd,
-			Closed:      closed,
-		})
-		cur = bEnd
-	}
-	return windows
-}
+const maxK8sNameLength = 63
 
 // WindowStamp formats a UTC bucket boundary as YYYYMMDDHHMM for labels and object names.
 func WindowStamp(bucketStart time.Time) string {
@@ -141,8 +39,8 @@ func WindowStamp(bucketStart time.Time) string {
 }
 
 // WindowRecordName returns a deterministic <=63 char DNS-1123 name for one resource window slice.
-// Incorporating a short UID prefix prevents collisions when identically named resources
-// are deleted and recreated within the same UTC window.
+// The 16-hex fingerprint of (meter, uid) is always kept, so truncating long meter or resource names
+// never makes two resources (or a deleted and recreated one with the same name) collide.
 func WindowRecordName(
 	meterName string,
 	kind meteringv1alpha1.MeteredResourceKind,
@@ -150,25 +48,24 @@ func WindowRecordName(
 	bucketStart time.Time,
 ) string {
 	stamp := WindowStamp(bucketStart)
-	kindShort := shortKindPrefix(kind)
+	sum := sha256.Sum256([]byte(meterName + "/" + string(kind) + "/" + resourceName + "/" + uid))
+	var fp [16]byte
+	hex.Encode(fp[:], sum[:8])
+	suffix := "-" + string(fp[:]) + "-" + stamp
 
 	var b strings.Builder
-	b.Grow(len(meterName) + len(kindShort) + len(resourceName) + 24)
+	b.Grow(len(meterName) + len(resourceName) + 8)
 	appendSanitizedDNS(&b, meterName)
-	appendSanitizedPart(&b, kindShort)
+	appendSanitizedPart(&b, shortKindPrefix(kind))
 	appendSanitizedPart(&b, resourceName)
-	if uid != "" {
-		appendSanitizedPartMax(&b, uid, 6)
+	prefix := b.String()
+	if maxPrefix := maxK8sNameLength - len(suffix); len(prefix) > maxPrefix {
+		prefix = strings.Trim(prefix[:maxPrefix], "-")
 	}
-
-	prefixLen := b.Len()
-	if prefixLen > 0 && prefixLen+1+len(stamp) <= maxK8sNameLength {
-		b.WriteByte('-')
-		b.WriteString(stamp)
-		return b.String()
+	if prefix == "" {
+		prefix = "ru"
 	}
-
-	return buildHashedName(b.String(), "ru", stamp, meterName, string(kind), resourceName, uid)
+	return prefix + suffix
 }
 
 // SummaryRecordName returns a deterministic <=63 char DNS-1123 name for one ResourceUsageSummary bucket.
@@ -358,118 +255,13 @@ func isASCIIAlnumByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// IntegrateWindow advances the watermark of a ResourceUsageStatus over win using lossless integer math,
-// returning the newly accumulated UsageQuantities delta for metrics reporting.
-func IntegrateWindow(
-	status *meteringv1alpha1.ResourceUsageStatus,
-	kind meteringv1alpha1.MeteredResourceKind,
-	win WindowSlice,
-	currentReqs corev1.ResourceList,
-) meteringv1alpha1.UsageQuantities {
-	if status.ActiveRange == nil {
-		deltaSecs := max(int64(win.ActiveEnd.Sub(win.ActiveStart).Seconds()), 0)
-		sampleTime := win.ActiveStart.Add(time.Duration(deltaSecs) * time.Second)
-
-		ar := &meteringv1alpha1.ActiveTimeRange{
-			StartTime:      metav1.NewTime(win.ActiveStart),
-			LastSampleTime: metav1.NewTime(sampleTime),
-		}
-		if win.Closed {
-			endMeta := metav1.NewTime(win.ActiveEnd)
-			ar.EndTime = &endMeta
-			ar.LastSampleTime = endMeta
-		}
-		status.ActiveRange = ar
-
-		delta := MultiplyRequestsBySeconds(kind, currentReqs, deltaSecs)
-		AddUsage(&status.Usage, delta)
-		status.ActiveSeconds = deltaSecs
-		status.Requests = cloneResourceList(currentReqs)
-		status.WindowClosed = win.Closed
-		return delta
-	}
-
-	prevSample := status.ActiveRange.LastSampleTime.UTC()
-	prevReqs := status.Requests
-	if len(prevReqs) == 0 {
-		prevReqs = currentReqs
-	}
-
-	var deltaSecs int64
-	if win.ActiveEnd.After(prevSample) {
-		deltaSecs = int64(win.ActiveEnd.Sub(prevSample).Seconds())
-	}
-
-	var delta meteringv1alpha1.UsageQuantities
-	if deltaSecs > 0 {
-		delta = MultiplyRequestsBySeconds(kind, prevReqs, deltaSecs)
-		AddUsage(&status.Usage, delta)
-		status.ActiveSeconds += deltaSecs
-		status.ActiveRange.LastSampleTime = metav1.NewTime(prevSample.Add(time.Duration(deltaSecs) * time.Second))
-	}
-
-	if win.Closed {
-		endMeta := metav1.NewTime(win.ActiveEnd)
-		status.ActiveRange.EndTime = &endMeta
-		status.ActiveRange.LastSampleTime = endMeta
-		status.WindowClosed = true
-	}
-	if len(currentReqs) > 0 && !ResourceListsEqual(status.Requests, currentReqs) {
-		status.Requests = cloneResourceList(currentReqs)
-	}
-	return delta
-}
-
-// MultiplyRequestsBySeconds multiplies a ResourceList snapshot by seconds into UsageQuantities.
-func MultiplyRequestsBySeconds(
-	kind meteringv1alpha1.MeteredResourceKind,
-	reqs corev1.ResourceList,
-	secs int64,
-) meteringv1alpha1.UsageQuantities {
-	var u meteringv1alpha1.UsageQuantities
-	if secs <= 0 || len(reqs) == 0 {
-		return u
-	}
-
-	for name, q := range reqs {
-		if q.Sign() <= 0 {
-			continue
-		}
-		switch name {
-		case corev1.ResourceCPU:
-			u.CPUMilliCoreSeconds += q.MilliValue() * secs
-		case corev1.ResourceMemory:
-			u.MemoryByteSeconds += q.Value() * secs
-		case corev1.ResourceEphemeralStorage:
-			u.EphemeralStorageByteSeconds += q.Value() * secs
-		case corev1.ResourceStorage:
-			switch kind {
-			case meteringv1alpha1.MeteredKindPVC, meteringv1alpha1.MeteredKindResourceQuota:
-				u.StorageByteSeconds += q.Value() * secs
-			case meteringv1alpha1.MeteredKindVolumeSnapshot:
-				u.SnapshotStorageByteSeconds += q.Value() * secs
-			default:
-				u.EphemeralStorageByteSeconds += q.Value() * secs
-			}
-		default:
-			if val := q.Value(); val > 0 {
-				if u.ExtendedSeconds == nil {
-					u.ExtendedSeconds = make(map[string]int64)
-				}
-				u.ExtendedSeconds[string(name)] += val * secs
-			}
-		}
-	}
-	return u
-}
-
 // AddUsage adds src into dst in-place.
 func AddUsage(dst *meteringv1alpha1.UsageQuantities, src meteringv1alpha1.UsageQuantities) {
-	dst.CPUMilliCoreSeconds += src.CPUMilliCoreSeconds
-	dst.MemoryByteSeconds += src.MemoryByteSeconds
-	dst.EphemeralStorageByteSeconds += src.EphemeralStorageByteSeconds
-	dst.StorageByteSeconds += src.StorageByteSeconds
-	dst.SnapshotStorageByteSeconds += src.SnapshotStorageByteSeconds
+	dst.CPUMilliCoreSeconds = satAdd(dst.CPUMilliCoreSeconds, src.CPUMilliCoreSeconds)
+	dst.MemoryByteSeconds = satAdd(dst.MemoryByteSeconds, src.MemoryByteSeconds)
+	dst.EphemeralStorageByteSeconds = satAdd(dst.EphemeralStorageByteSeconds, src.EphemeralStorageByteSeconds)
+	dst.StorageByteSeconds = satAdd(dst.StorageByteSeconds, src.StorageByteSeconds)
+	dst.SnapshotStorageByteSeconds = satAdd(dst.SnapshotStorageByteSeconds, src.SnapshotStorageByteSeconds)
 	for k, v := range src.ExtendedSeconds {
 		if v <= 0 {
 			continue
@@ -477,7 +269,7 @@ func AddUsage(dst *meteringv1alpha1.UsageQuantities, src meteringv1alpha1.UsageQ
 		if dst.ExtendedSeconds == nil {
 			dst.ExtendedSeconds = make(map[string]int64, len(src.ExtendedSeconds))
 		}
-		dst.ExtendedSeconds[k] += v
+		dst.ExtendedSeconds[k] = satAdd(dst.ExtendedSeconds[k], v)
 	}
 }
 

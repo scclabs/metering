@@ -1,3 +1,4 @@
+# Export sinks read credentials from Secrets in the controller namespace (metering-system) only.
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
@@ -6,14 +7,7 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: cluster-export-rollup
 spec:
-  selector:
-    excludeNamespaces:
-      - kube-system
-      - kube-public
-      - kube-node-lease
-      - metering-system
   windowDuration: 1h
-  collectionInterval: 1m
   retentionPeriod: 168h
   dimensions:
     namespaceLabels:
@@ -29,20 +23,17 @@ spec:
       headers:
         X-Source-Env: production
       secretRef:
-        name: metering-webhook-secret
-        namespace: metering-system
+        name: metering-webhook-secret   # keys: bearerToken and/or hmacSecret
       timeout: 10s
-      insecureSkipVerify: false
     s3:
       endpoint: https://s3.us-east-1.amazonaws.com
       region: us-east-1
       bucket: cluster-metering-archive
       prefix: metering/v1alpha1
-      usePathStyle: false
-      format: focus
+      format: json
+      compression: gzip
       secretRef:
-        name: metering-s3-credentials
-        namespace: metering-system
+        name: metering-s3-credentials   # keys: accessKeyId, secretAccessKey, [sessionToken]
       timeout: 30s
     requireExportBeforeDelete: true
     exportMaxHoldPeriod: 24h
@@ -51,11 +42,9 @@ spec:
     enabled: true
     windowDuration: 24h
     groupBy:
-      - Namespace
       - Workload
     dimensionKeys:
       - team
       - node.kubernetes.io/instance-type
       - nvidia.com/gpu.product
     retentionPeriod: 720h
-    compactSourceAfterRollup: false

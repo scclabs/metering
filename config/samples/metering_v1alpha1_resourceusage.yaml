@@ -1,7 +1,10 @@
+# ResourceUsage objects are written by the controller only (the ValidatingAdmissionPolicy denies other writers),
+# so this file is intentionally not listed in kustomization.yaml;
+# this sample documents the shape of a sealed ledger record.
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceUsage
 metadata:
-  name: cluster-default-pod-worker-0-a1b2c3-202612061000
+  name: cluster-default-pod-worker-0-a1b2c3d4e5f60718-202612061000
   namespace: default
   labels:
     metering.scclabs.dev/meter: cluster-default
@@ -9,6 +12,7 @@ metadata:
     metering.scclabs.dev/workload-kind: Deployment
     metering.scclabs.dev/workload-name: infer-api
     metering.scclabs.dev/window-start: "202612061000"
+    metering.scclabs.dev/window-end: "202612061100"
     metering.scclabs.dev/window-closed: "true"
 spec:
   meterRef: cluster-default
@@ -24,4 +28,3 @@ spec:
     uid: d4c3b2a1-0000-0000-0000-000000000002
   windowStart: "2026-12-06T10:00:00Z"
   windowEnd: "2026-12-06T11:00:00Z"
-  retentionPeriod: 168h

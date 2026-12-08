@@ -20,15 +20,14 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
-	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
-	// to ensure that exec-entrypoint and run can make use of them.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
@@ -44,6 +43,7 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/internal/controller"
+	"github.com/scclabs/metering/pkg/exporter"
 	"github.com/scclabs/metering/pkg/metering"
 	// +kubebuilder:scaffold:imports
 )
@@ -55,225 +55,228 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-
 	utilruntime.Must(meteringv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
-// nolint:gocyclo
-func main() {
-	var metricsAddr string
-	var metricsCertPath, metricsCertName, metricsCertKey string
-	var enableLeaderElection bool
-	var probeAddr string
-	var secureMetrics bool
-	var enableHTTP2 bool
-	var kubeAPIQPS float64
-	var kubeAPIBurst int
-	var meterConcurrency int
-	var usageConcurrency int
-	var clusterName string
-	var tlsOpts []func(*tls.Config)
+type flags struct {
+	metricsAddr, probeAddr                           string
+	metricsCertPath, metricsCertName, metricsCertKey string
+	enableLeaderElection, secureMetrics, enableHTTP2 bool
+	kubeAPIQPS                                       float64
+	kubeAPIBurst                                     int
+	clusterName                                      string
+	workers, shardIndex, shardTotal                  int
+	exportAllowHTTP                                  bool
+	exportAllowCIDRs, exportFileRoot                 string
+	exportBatchSize                                  int
+	exportFlushInterval, gcInterval                  time.Duration
+}
 
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
+func parseFlags() (*flags, zap.Options) {
+	f := &flags{}
+	flag.StringVar(&f.metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
-		"Enable leader election for controller manager. "+
-			"Enabling this will ensure there is only one active controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
+	flag.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.BoolVar(&f.enableLeaderElection, "leader-elect", false,
+		"Enable leader election (one active replica per shard).")
+	flag.BoolVar(&f.secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
+	flag.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
-	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
-	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics server.")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50, "Maximum queries per second to the Kubernetes API server.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle to the Kubernetes API server.")
-	flag.IntVar(&meterConcurrency, "resourcemeter-concurrency", 4, "Maximum concurrent reconciles for ResourceMeter.")
-	flag.IntVar(&usageConcurrency, "resourceusage-concurrency", 4, "Maximum concurrent reconciles for ResourceUsage.")
-	flag.StringVar(&clusterName, "cluster-name", "",
+	flag.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
+	flag.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
+	flag.BoolVar(&f.enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server.")
+	flag.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50, "Maximum queries per second to the Kubernetes API server.")
+	flag.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle to the Kubernetes API server.")
+	flag.StringVar(&f.clusterName, "cluster-name", "",
 		"Cluster identifier stamped onto usage records, exports, and Prometheus metrics.")
-
-	opts := zap.Options{
-		Development: false,
-	}
+	flag.IntVar(&f.workers, "workers", 4, "Concurrent reconciles and ledger writers per controller.")
+	flag.IntVar(&f.shardIndex, "shard-index", -1,
+		"Shard index of this replica; -1 derives it from the StatefulSet ordinal of POD_NAME or the hostname.")
+	flag.IntVar(&f.shardTotal, "shard-total", 1, "Total number of tenant Namespace shards.")
+	flag.BoolVar(&f.exportAllowHTTP, "export-allow-insecure-http", false, "Allow plain http:// export destinations.")
+	flag.StringVar(&f.exportAllowCIDRs, "export-allow-cidrs", "",
+		"Comma separated CIDRs re-allowed as export destinations (private ranges are denied by default).")
+	flag.StringVar(&f.exportFileRoot, "export-file-root", "", "Sandbox root for the file sink; empty disables it.")
+	flag.IntVar(&f.exportBatchSize, "export-batch-size", 5000, "Maximum records per export batch.")
+	flag.DurationVar(&f.exportFlushInterval, "export-flush-interval", 2*time.Second, "Export batch flush interval.")
+	flag.DurationVar(&f.gcInterval, "gc-interval", 15*time.Minute, "Ledger TTL and export-retry sweep interval.")
+	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+	return f, opts
+}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+// shardOrdinal parses the trailing StatefulSet ordinal of POD_NAME (or the hostname).
+func shardOrdinal() (int, error) {
+	name := strings.TrimSpace(os.Getenv("POD_NAME"))
+	if name == "" {
+		var err error
+		if name, err = os.Hostname(); err != nil {
+			return 0, err
+		}
+	}
+	i := strings.LastIndexByte(name, '-')
+	if i < 0 {
+		return 0, fmt.Errorf("cannot derive shard ordinal from %q", name)
+	}
+	return strconv.Atoi(name[i+1:])
+}
 
-	// if the enable-http2 flag is false (the default), http/2 should be disabled
-	// due to its vulnerabilities. More specifically, disabling http/2 will
-	// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
-	// Rapid Reset CVEs. For more information see:
-	// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
-	// - https://github.com/advisories/GHSA-4374-p667-p6c8
-	if !enableHTTP2 {
-		tlsOpts = append(tlsOpts, func(c *tls.Config) {
-			setupLog.Info("Disabling HTTP/2")
-			c.NextProtos = []string{"http/1.1"}
-		})
+func main() {
+	f, zopts := parseFlags()
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zopts)))
+	if err := run(f); err != nil {
+		setupLog.Error(err, "Manager exited with error")
+		os.Exit(1)
+	}
+}
+
+func run(f *flags) error {
+	if f.shardTotal < 1 {
+		return fmt.Errorf("--shard-total must be >= 1")
+	}
+	if f.shardIndex < 0 {
+		if f.shardTotal == 1 {
+			f.shardIndex = 0
+		} else {
+			idx, err := shardOrdinal()
+			if err != nil {
+				return err
+			}
+			f.shardIndex = idx
+		}
+	}
+	if f.shardIndex >= f.shardTotal {
+		return fmt.Errorf("--shard-index %d out of range for --shard-total %d", f.shardIndex, f.shardTotal)
+	}
+	cidrs, err := exporter.ParseCIDRList(f.exportAllowCIDRs)
+	if err != nil {
+		return fmt.Errorf("--export-allow-cidrs: %w", err)
 	}
 
-	metricsServerOptions := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
-		TLSOpts:       tlsOpts,
+	var tlsOpts []func(*tls.Config)
+	// HTTP/2 stays disabled by default (HTTP/2 Stream Cancellation and Rapid Reset CVEs).
+	if !f.enableHTTP2 {
+		tlsOpts = append(tlsOpts, func(c *tls.Config) { c.NextProtos = []string{"http/1.1"} })
 	}
-
-	if secureMetrics {
-		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
+	metricsOpts := metricsserver.Options{BindAddress: f.metricsAddr, SecureServing: f.secureMetrics, TLSOpts: tlsOpts}
+	if f.secureMetrics {
+		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
-
-	if len(metricsCertPath) > 0 {
-		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
-
-		metricsServerOptions.CertDir = metricsCertPath
-		metricsServerOptions.CertName = metricsCertName
-		metricsServerOptions.KeyName = metricsCertKey
+	if f.metricsCertPath != "" {
+		metricsOpts.CertDir, metricsOpts.CertName = f.metricsCertPath, f.metricsCertName
+		metricsOpts.KeyName = f.metricsCertKey
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
-	if kubeAPIQPS > 0 {
-		restConfig.QPS = float32(kubeAPIQPS)
+	if f.kubeAPIQPS > 0 {
+		restConfig.QPS = float32(f.kubeAPIQPS)
 	}
-	if kubeAPIBurst > 0 {
-		restConfig.Burst = kubeAPIBurst
+	if f.kubeAPIBurst > 0 {
+		restConfig.Burst = f.kubeAPIBurst
+	}
+	controllerNS := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	if controllerNS == "" {
+		controllerNS = "metering-system"
 	}
 
-	defaultSecretNamespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
-	if defaultSecretNamespace == "" {
-		defaultSecretNamespace = "metering-system"
-	}
+	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
+	defer cancel()
+	loadAnnotationWhitelist(ctx, restConfig)
 
-	enableVolumeSnapshots := detectVolumeSnapshotCRD(restConfig)
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Pod{}:                   {Transform: metering.CompactPodForCache, UnsafeDisableDeepCopy: new(true)},
+		&corev1.PersistentVolumeClaim{}: {Transform: metering.CompactPVCForCache, UnsafeDisableDeepCopy: new(true)},
+		&corev1.Node{}:                  {Transform: metering.CompactNodeForCache, UnsafeDisableDeepCopy: new(true)},
+		&corev1.Namespace{}:             {Transform: metering.CompactNamespaceForCache, UnsafeDisableDeepCopy: new(true)},
+		&corev1.Service{}:               {Transform: metering.CompactServiceForCache, UnsafeDisableDeepCopy: new(true)},
+		&corev1.ResourceQuota{}:         {Transform: metering.CompactResourceQuotaForCache, UnsafeDisableDeepCopy: new(true)},
+	}
+	if volumeSnapshotsServed(restConfig) {
+		vs := &unstructured.Unstructured{}
+		vs.SetGroupVersionKind(metering.VolumeSnapshotGVK)
+		byObject[vs] = cache.ByObject{Transform: metering.CompactVolumeSnapshotForCache}
+	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "metering.scclabs.dev",
-		Cache: cache.Options{
-			DefaultTransform: metering.StripMetadataForCache,
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Pod{}: {
-					Transform:             metering.CompactPodForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
-				&corev1.PersistentVolumeClaim{}: {
-					Transform:             metering.CompactPVCForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
-				&corev1.Node{}: {
-					Transform:             metering.CompactNodeForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
-				&corev1.Namespace{}: {
-					Transform:             metering.CompactNamespaceForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
-				&corev1.Service{}: {
-					Transform:             metering.CompactServiceForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
-				&corev1.ResourceQuota{}: {
-					Transform:             metering.CompactResourceQuotaForCache,
-					UnsafeDisableDeepCopy: new(true),
-				},
+		Scheme:                        scheme,
+		Metrics:                       metricsOpts,
+		HealthProbeBindAddress:        f.probeAddr,
+		LeaderElection:                f.enableLeaderElection,
+		LeaderElectionID:              fmt.Sprintf("metering.scclabs.dev-shard-%d", f.shardIndex),
+		LeaderElectionNamespace:       controllerNS,
+		LeaderElectionReleaseOnCancel: true,
+		Cache:                         cache.Options{DefaultTransform: metering.StripMetadataForCache, ByObject: byObject},
+		Client: client.Options{Cache: &client.CacheOptions{
+			// Ledger objects and Secrets are never cached: they are read page-wise or on demand.
+			DisableFor: []client.Object{
+				&meteringv1alpha1.ResourceUsage{}, &meteringv1alpha1.ResourceUsageSummary{}, &corev1.Secret{},
 			},
-		},
+			Unstructured: true,
+		}},
 	})
 	if err != nil {
-		setupLog.Error(err, "Failed to start manager")
-		os.Exit(1)
+		return fmt.Errorf("creating manager: %w", err)
 	}
 
-	recorder := mgr.GetEventRecorder("metering-controller")
-	meterReconciler := &controller.ResourceMeterReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		MaxConcurrentReconciles: meterConcurrency,
-		ClusterName:             clusterName,
-		Recorder:                recorder,
-		EnableVolumeSnapshots:   enableVolumeSnapshots,
-		DefaultSecretNamespace:  defaultSecretNamespace,
-	}
-	if err := meterReconciler.SetupWithManager(mgr); err != nil {
-		logSetupControllerErr(err, "resourcemeter")
-		os.Exit(1)
-	}
-	if err := (&controller.ResourceUsageReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		MaxConcurrentReconciles: usageConcurrency,
-		ClusterName:             clusterName,
-		Recorder:                recorder,
-		DefaultSecretNamespace:  defaultSecretNamespace,
-	}).SetupWithManager(mgr); err != nil {
-		logSetupControllerErr(err, "resourceusage")
-		os.Exit(1)
-	}
-	if err := (&controller.ResourceUsageSummaryReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		MaxConcurrentReconciles: usageConcurrency,
-		ClusterName:             clusterName,
-		Recorder:                recorder,
-		DefaultSecretNamespace:  defaultSecretNamespace,
-	}).SetupWithManager(mgr); err != nil {
-		logSetupControllerErr(err, "resourceusagesummary")
-		os.Exit(1)
+	m := controller.New(mgr, controller.Options{
+		ClusterName: f.clusterName, Workers: f.workers,
+		ShardIndex: f.shardIndex, ShardTotal: f.shardTotal, ControllerNamespace: controllerNS,
+		ExportPolicy: exporter.Policy{AllowInsecureHTTP: f.exportAllowHTTP, AllowCIDRs: cidrs,
+			FileRoot: strings.TrimSpace(f.exportFileRoot)},
+		ExportBatchSize: f.exportBatchSize, ExportFlushInterval: f.exportFlushInterval, GCInterval: f.gcInterval,
+		RequestRestart: func() {
+			setupLog.Info("Restarting to widen the informer annotation projection")
+			cancel()
+		},
+	})
+	if err := m.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up controllers: %w", err)
 	}
 	// +kubebuilder:scaffold:builder
-
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		setupLog.Error(err, "Failed to set up health check")
-		os.Exit(1)
+		return err
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "Failed to set up ready check")
-		os.Exit(1)
+		return err
 	}
 
-	setupLog.Info("Starting manager", "cluster", clusterName, "volumeSnapshots", enableVolumeSnapshots)
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		setupLog.Error(err, "Failed to run manager")
-		os.Exit(1)
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := meterReconciler.FlushPendingDeleted(shutdownCtx); err != nil {
-		setupLog.Error(err, "Failed to flush pending deleted snapshots during shutdown")
-	}
+	setupLog.Info("Starting manager", "cluster", f.clusterName, "shard", f.shardIndex, "shards", f.shardTotal)
+	return mgr.Start(ctx)
 }
 
-func logSetupControllerErr(err error, name string) {
-	setupLog.Error(err, "Failed to create controller", "controller", name)
+// loadAnnotationWhitelist projects only the annotation keys referenced by existing meters into the
+// informer caches. Meters referencing new keys later trigger a graceful restart.
+func loadAnnotationWhitelist(ctx context.Context, cfg *rest.Config) {
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "Building bootstrap client failed; caching no annotations")
+		return
+	}
+	var meters meteringv1alpha1.ResourceMeterList
+	if err := c.List(ctx, &meters); err != nil {
+		setupLog.Error(err, "Listing ResourceMeters failed; caching no annotations")
+		return
+	}
+	keys := metering.AnnotationKeysForMeters(meters.Items)
+	metering.SetAnnotationWhitelist(keys)
+	setupLog.Info("Annotation cache projection configured", "keys", len(keys))
 }
 
-func detectVolumeSnapshotCRD(cfg *rest.Config) bool {
+func volumeSnapshotsServed(cfg *rest.Config) bool {
 	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
-		setupLog.Info("Discovery client unavailable; VolumeSnapshot metering disabled", "reason", err.Error())
 		return false
 	}
-	resList, err := dc.ServerResourcesForGroupVersion("snapshot.storage.k8s.io/v1")
+	resList, err := dc.ServerResourcesForGroupVersion(metering.VolumeSnapshotAPIVersion)
 	if err != nil || resList == nil {
-		setupLog.Info("VolumeSnapshot API not detected; VolumeSnapshot metering disabled")
+		setupLog.Info("VolumeSnapshot API not served; VolumeSnapshot metering disabled")
 		return false
 	}
 	for i := range resList.APIResources {
-		res := &resList.APIResources[i]
-		if res.Kind == "VolumeSnapshot" && !strings.Contains(res.Name, "/") {
-			setupLog.Info("Detected snapshot.storage.k8s.io/v1 VolumeSnapshot CRD; enabling VolumeSnapshot metering")
+		if res := &resList.APIResources[i]; res.Kind == "VolumeSnapshot" && !strings.Contains(res.Name, "/") {
 			return true
 		}
 	}

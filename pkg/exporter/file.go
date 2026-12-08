@@ -18,6 +18,8 @@ package exporter
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -30,176 +32,120 @@ const (
 	fileDataPerm = 0o640
 )
 
-// FileSink exports metering records as atomic JSONL files partitioned by YYYYMMDDHH.
+// FileSink writes JSONL files inside the --export-file-root sandbox. Every filesystem operation
+// goes through an *os.Root, so ".." components and symlinks resolving outside the root are
+// rejected by the kernel-backed root API (immune to symlink/TOCTOU escapes).
+//
+// Layout: one file per record (idempotent: retries atomically overwrite the same file):
+//
+//	<directory>/<cluster>/<namespace>/<kind>/<windowStamp>/<name>-<uid16>.jsonl
+//
+// Each component is sanitized; uid16 makes names collision-free across tenants
+// (ns=team,name=a-foo and ns=team-a,name=foo land in different directories anyway).
+// Records producing no lines (zero-usage FOCUS) are skipped.
 type FileSink struct {
-	Directory string
-	Format    ExportFormat
+	root      string
+	directory string
+	format    string
 }
 
 // Name returns the sink identifier.
-func (f *FileSink) Name() string {
-	return "file"
-}
+func (f *FileSink) Name() string { return SinkFile }
 
-// Export partitions records by UTC hour and writes each partition atomically under Directory.
+// Export atomically writes one JSONL file per record.
 func (f *FileSink) Export(ctx context.Context, records []ExportRecord) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if len(records) == 0 {
 		return nil
 	}
-
-	rawDir := strings.TrimSpace(f.Directory)
-	if rawDir == "" {
-		return errors.New("file sink directory is required")
+	root, err := os.OpenRoot(f.root)
+	if err != nil {
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "open export root: " + err.Error(), Err: err}
 	}
-	if _, err := NormalizeFormat(f.Format); err != nil {
-		return err
-	}
+	defer func() { _ = root.Close() }()
 
+	madeDirs := make(map[string]struct{})
 	for _, rec := range records {
-		if err := validateRecordPathSafety(rec); err != nil {
-			return err
-		}
-	}
-
-	cleanBase := filepath.Clean(rawDir)
-	groups := groupRecordsBy(records, func(rec ExportRecord) string {
-		return effectiveRecordTimestamp(rec).Format("2006010215")
-	})
-
-	for _, g := range groups {
 		if err := ctx.Err(); err != nil {
-			return err
+			return &ExportError{Sink: SinkFile, Class: classifyError(err), Err: err}
 		}
-		payload, err := FormatJSONL(f.Format, g.records)
+		payload, err := FormatJSONL(f.format, []ExportRecord{rec})
 		if err != nil {
-			return err
+			return &ExportError{Sink: SinkFile, Class: ClassEncode, Detail: err.Error()}
 		}
 		if len(payload) == 0 {
 			continue
 		}
-
-		fileName := buildPartitionFileStem(g.records) + jsonlExtension
-		targetPath, err := SafeFilePath(cleanBase, g.key, fileName)
-		if err != nil {
-			return err
+		dir, name := recordFilePath(f.directory, rec)
+		if _, ok := madeDirs[dir]; !ok {
+			if err := root.MkdirAll(dir, fileDirPerm); err != nil {
+				return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "create export directory: " + err.Error(), Err: err}
+			}
+			madeDirs[dir] = struct{}{}
 		}
-
-		if err := writeFileAtomically(cleanBase, targetPath, payload); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// SafeFilePath resolves and validates that baseDir/subDir/fileName remains strictly inside baseDir.
-func SafeFilePath(baseDir, subDir, fileName string) (string, error) {
-	trimmedBase := strings.TrimSpace(baseDir)
-	if trimmedBase == "" {
-		return "", errors.New("base directory is required")
-	}
-	cleanBase := filepath.Clean(trimmedBase)
-	if subDir == "" || fileName == "" {
-		return "", errors.New("partition subdirectory and filename are required")
-	}
-	if filepath.IsAbs(subDir) || filepath.IsAbs(fileName) {
-		return "", fmt.Errorf("path traversal rejected: absolute path component %q/%q", subDir, fileName)
-	}
-	if hasUnsafePathComponent(subDir) || hasUnsafePathComponent(fileName) {
-		return "", fmt.Errorf("path traversal rejected: unsafe component %q/%q", subDir, fileName)
-	}
-
-	joined := filepath.Clean(filepath.Join(cleanBase, subDir, fileName))
-	if err := ensureContainedPath(cleanBase, joined); err != nil {
-		return "", err
-	}
-	return joined, nil
-}
-
-func validateRecordPathSafety(rec ExportRecord) error {
-	for _, field := range []struct {
-		label string
-		val   string
-	}{
-		{label: "name", val: rec.Name},
-		{label: "namespace", val: rec.Namespace},
-		{label: "clusterName", val: rec.ClusterName},
-	} {
-		if hasUnsafePathComponent(field.val) {
-			return fmt.Errorf("path traversal rejected: unsafe %s %q", field.label, field.val)
+		if err := writeFileAtomically(root, filepath.Join(dir, name), payload); err != nil {
+			return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "write export file: " + err.Error(), Err: err}
 		}
 	}
 	return nil
 }
 
-func ensureContainedPath(baseDir, targetPath string) error {
-	absBase, err := filepath.Abs(filepath.Clean(baseDir))
-	if err != nil {
-		return fmt.Errorf("resolve base directory: %w", err)
-	}
-	absTarget, err := filepath.Abs(filepath.Clean(targetPath))
-	if err != nil {
-		return fmt.Errorf("resolve target path: %w", err)
-	}
-
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil {
-		return fmt.Errorf("check path containment: %w", err)
-	}
-	if rel == "." || rel == ".." ||
-		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
-		filepath.IsAbs(rel) {
-		return fmt.Errorf("path traversal rejected: %q escapes %q", targetPath, baseDir)
-	}
-	return nil
+// recordFilePath returns the sandbox-relative directory and file name for rec.
+func recordFilePath(directory string, rec ExportRecord) (dir, name string) {
+	dir = filepath.Join(
+		directory,
+		sanitizeKeyComponent(effectiveClusterName(rec)),
+		sanitizeKeyComponent(rec.Namespace),
+		recordKind(rec),
+		windowStamp(rec),
+	)
+	return dir, sanitizeKeyComponent(rec.Name) + "-" + uid16(rec) + jsonlExtension
 }
 
-func writeFileAtomically(baseDir, targetPath string, payload []byte) error {
-	targetDir := filepath.Dir(targetPath)
-	if err := ensureContainedPath(baseDir, targetDir); err != nil {
+// validateFileDirectory checks that dir is a non-empty local relative path (no absolute paths,
+// no ".." components) and returns its cleaned form.
+func validateFileDirectory(dir string) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", errors.New("file sink directory is required")
+	}
+	if filepath.IsAbs(dir) || strings.HasPrefix(dir, "/") || !filepath.IsLocal(dir) ||
+		strings.ContainsRune(dir, 0) {
+		return "", fmt.Errorf("file sink directory %q must be a relative path inside the export root", dir)
+	}
+	for part := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
+		if part == ".." {
+			return "", fmt.Errorf("file sink directory %q must not contain '..'", dir)
+		}
+	}
+	return filepath.Clean(dir), nil
+}
+
+func writeFileAtomically(root *os.Root, target string, payload []byte) error {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmp := filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+"."+hex.EncodeToString(rnd[:])+".tmp")
+
+	fh, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileDataPerm)
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(targetDir, fileDirPerm); err != nil {
-		return fmt.Errorf("create export directory %s: %w", targetDir, err)
-	}
-
-	tmpFile, err := os.CreateTemp(targetDir, "."+filepath.Base(targetPath)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp export file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	if err := ensureContainedPath(baseDir, tmpPath); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
+	if _, err := fh.Write(payload); err != nil {
+		_ = fh.Close()
+		_ = root.Remove(tmp)
 		return err
 	}
-
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		_ = root.Remove(tmp)
+		return err
 	}
-
-	if _, err := tmpFile.Write(payload); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("write temp export file: %w", err)
+	if err := fh.Close(); err != nil {
+		_ = root.Remove(tmp)
+		return err
 	}
-	if err := tmpFile.Chmod(fileDataPerm); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("chmod temp export file: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("sync temp export file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp export file: %w", err)
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename export file: %w", err)
+	if err := root.Rename(tmp, target); err != nil {
+		_ = root.Remove(tmp)
+		return err
 	}
 	return nil
 }

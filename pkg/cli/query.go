@@ -17,15 +17,16 @@ limitations under the License.
 package cli
 
 import (
-	"encoding/csv"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
-	"github.com/spf13/cobra"
+	"github.com/scclabs/metering/pkg/exporter"
 )
 
 const (
@@ -35,201 +36,142 @@ const (
 	emptyCell   = "-"
 )
 
-type queryOptions struct {
-	selection SelectionFlags
-	groupBy   []string
-	output    string
+const queryUsage = `Aggregate metering records into Core·h, GiB·h and Unit·h.
+
+Usage:
+  kubectl-metering query [flags]      (alias: summary)
+
+Query flags:
+      --group-by KEYS     Grouping keys, comma-separated or repeated:
+                          namespace, workload, kind, dimension:<key> (default namespace,workload)
+  -o, --output FORMAT     table, json or csv (default table)
+
+Columns (identical names in table, csv and json):
+  <group keys>, records, [activeHours], cpuCoreHours, memoryGiBHours, ephemeralGiBHours,
+  pvcStorageGiBHours, snapshotGiBHours, totalStorageGiBHours, extendedUnitsHours
+  records               number of underlying ResourceUsage windows (summaries count recordCount)
+  activeHours           summed active hours; only emitted with --group-by kind, since active
+                        time of different kinds (Pods, PVCs, ...) cannot be added together
+  totalStorageGiBHours  pvcStorageGiBHours + snapshotGiBHours (ephemeral is reported separately)
+
+` + selectionUsage
+
+// stringList is a flag.Value collecting repeated (and comma-separated) values.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
-func newQueryCommand(rc *rootContext) *cobra.Command {
-	opts := &queryOptions{
-		output: outputTable,
-	}
-
-	cmd := &cobra.Command{
-		Use:     "query",
-		Aliases: []string{"summary"},
-		Short:   "Query and aggregate Kubernetes resource metering records",
-		Long: "List ResourceUsage or ResourceUsageSummary records, filter by policy, " +
-			"workload, kind, or time window overlap, and aggregate into Core·h, GiB·h, and Unit·h.",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			cmd.SilenceUsage = true
-			return runQuery(cmd, rc, opts)
-		},
-	}
-
-	addSelectionFlags(cmd, &opts.selection)
-	flags := cmd.Flags()
-	flags.StringSliceVar(
-		&opts.groupBy,
-		"group-by",
-		[]string{GroupNamespace, GroupWorkload},
-		"Grouping keys (comma-separated or repeated: namespace, workload, kind, dimension:<key>)",
+func runQuery(ctx context.Context, opts Options, g *globalFlags, args []string) error {
+	var (
+		sf      SelectionFlags
+		groupBy stringList
+		output  = outputTable
 	)
-	flags.StringVarP(&opts.output, "output", "o", outputTable, "Output format: table, json, or csv")
-	return cmd
-}
+	fs := newFlagSet("query")
+	g.register(fs)
+	sf.register(fs)
+	fs.Var(&groupBy, "group-by", "grouping keys")
+	fs.StringVar(&output, "output", outputTable, "output format")
+	fs.StringVar(&output, "o", outputTable, "shorthand for --output")
+	if err := parseSubcommand(fs, args); err != nil {
+		return helpOrErr(err, opts.Out, queryUsage)
+	}
 
-func runQuery(cmd *cobra.Command, rc *rootContext, opts *queryOptions) error {
-	outputFmt, err := normalizeQueryOutput(opts.output)
+	output = strings.ToLower(strings.TrimSpace(output))
+	if output != outputTable && output != outputJSON && output != outputCSV {
+		return fmt.Errorf("unsupported --output %q: must be table, json or csv", output)
+	}
+	specs, err := ParseGroupBy(groupBy)
 	if err != nil {
 		return err
 	}
-	groupBy, err := ParseGroupBy(opts.groupBy)
+
+	agg := NewAggregator(specs)
+	err = forEachRecord(ctx, opts, g, sf, func(rec exporter.ExportRecord) error {
+		agg.Add(rec)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-
-	records, err := loadFilteredRecords(cmd.Context(), rc, opts.selection)
-	if err != nil {
-		return err
-	}
-
-	rows := Aggregate(records, groupBy)
-	return renderQueryOutput(cmd.OutOrStdout(), outputFmt, groupBy, rows)
+	return renderQuery(opts.Out, output, specs, agg.Rows())
 }
 
-func normalizeQueryOutput(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", outputTable:
-		return outputTable, nil
-	case outputJSON:
-		return outputJSON, nil
-	case outputCSV:
-		return outputCSV, nil
-	default:
-		return "", fmt.Errorf(
-			"unsupported --output %q: must be %q, %q, or %q",
-			raw,
-			outputTable,
-			outputJSON,
-			outputCSV,
-		)
-	}
-}
-
-func renderQueryOutput(
-	w io.Writer,
-	format string,
-	groupBy []GroupBySpec,
-	rows []AggregateRow,
-) error {
+func renderQuery(w io.Writer, format string, groupBy []GroupBySpec, rows []AggregateRow) error {
 	switch format {
-	case outputTable:
-		return renderQueryTable(w, groupBy, rows)
 	case outputJSON:
-		return renderQueryJSON(w, rows)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rows)
 	case outputCSV:
-		return renderQueryCSV(w, groupBy, rows)
-	default:
-		return fmt.Errorf("unsupported output format %q", format)
-	}
-}
-
-func renderQueryTable(w io.Writer, groupBy []GroupBySpec, rows []AggregateRow) error {
-	if len(rows) == 0 {
-		_, err := fmt.Fprintln(w, "No metering records found.")
-		return err
-	}
-
-	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	headers := make([]string, 0, len(groupBy)+6)
-	for _, g := range groupBy {
-		headers = append(headers, g.Header())
-	}
-	headers = append(
-		headers,
-		"RECORDS",
-		"ACTIVE (h)",
-		"CPU (Core·h)",
-		"MEMORY (GiB·h)",
-		"STORAGE (GiB·h)",
-		"EXTENDED (Unit·h)",
-	)
-	if _, err := fmt.Fprintln(tw, strings.Join(headers, "\t")); err != nil {
-		return err
-	}
-
-	cols := make([]string, len(groupBy)+6)
-	for i := range rows {
-		row := rows[i]
-		for j, g := range groupBy {
-			val := g.RowValue(row)
-			if val == "" {
-				val = emptyCell
+		cw := newSafeCSVWriter(w)
+		if err := cw.Write(queryHeader(groupBy)); err != nil {
+			return err
+		}
+		for i := range rows {
+			if err := cw.Write(queryCells(groupBy, rows[i], -1, ";", "")); err != nil {
+				return err
 			}
-			cols[j] = val
 		}
-		offset := len(groupBy)
-		cols[offset] = strconv.FormatInt(row.Records, 10)
-		cols[offset+1] = formatTableFloat(row.ActiveHours)
-		cols[offset+2] = formatTableFloat(row.CPUCoreHours)
-		cols[offset+3] = formatTableFloat(row.MemoryGiBHours)
-		cols[offset+4] = formatTableFloat(row.StorageGiBHours)
-		ext := FormatExtendedUnitsHours(row.ExtendedSeconds)
-		if ext == "" {
-			ext = emptyCell
-		}
-		cols[offset+5] = ext
-		if _, err := fmt.Fprintln(tw, strings.Join(cols, "\t")); err != nil {
+		return cw.Flush()
+	default:
+		if len(rows) == 0 {
+			_, err := fmt.Fprintln(w, "No metering records found.")
 			return err
 		}
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		if _, err := fmt.Fprintln(tw, strings.Join(queryHeader(groupBy), "\t")); err != nil {
+			return err
+		}
+		for i := range rows {
+			if _, err := fmt.Fprintln(tw, strings.Join(queryCells(groupBy, rows[i], 2, ",", emptyCell), "\t")); err != nil {
+				return err
+			}
+		}
+		return tw.Flush()
 	}
-	return tw.Flush()
 }
 
-func formatTableFloat(val float64) string {
-	return fmt.Sprintf("%.2f", val)
+func hasKindGroup(groupBy []GroupBySpec) bool {
+	return slices.ContainsFunc(groupBy, func(g GroupBySpec) bool { return g.Field == GroupKind })
 }
 
-func renderQueryJSON(w io.Writer, rows []AggregateRow) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(rows)
-}
-
-func renderQueryCSV(w io.Writer, groupBy []GroupBySpec, rows []AggregateRow) error {
-	cw := csv.NewWriter(w)
-	headers := make([]string, 0, len(groupBy)+9)
+func queryHeader(groupBy []GroupBySpec) []string {
+	cols := make([]string, 0, len(groupBy)+2+len(usageColumns))
 	for _, g := range groupBy {
-		headers = append(headers, g.CSVHeader())
+		cols = append(cols, g.Column())
 	}
-	headers = append(
-		headers,
-		"records",
-		"activeHours",
-		"cpuCoreHours",
-		"memoryGiBHours",
-		"storageGiBHours",
-		"pvcStorageGiBHours",
-		"ephemeralGiBHours",
-		"snapshotGiBHours",
-		"extendedUnitsHours",
-	)
-	if err := cw.Write(headers); err != nil {
-		return err
+	cols = append(cols, "records")
+	if hasKindGroup(groupBy) {
+		cols = append(cols, "activeHours")
 	}
+	return append(cols, usageColumns...)
+}
 
-	line := make([]string, len(groupBy)+9)
-	for i := range rows {
-		row := rows[i]
-		for j, g := range groupBy {
-			line[j] = g.RowValue(row)
+// queryCells renders one row; empty cells are replaced with blank (e.g. "-" for tables).
+func queryCells(groupBy []GroupBySpec, row AggregateRow, prec int, extSep, blank string) []string {
+	cells := make([]string, 0, len(groupBy)+2+len(usageColumns))
+	for _, g := range groupBy {
+		cells = append(cells, row.Group[g.Column()])
+	}
+	cells = append(cells, strconv.FormatInt(row.Records, 10))
+	if hasKindGroup(groupBy) {
+		active := ""
+		if row.ActiveHours != nil {
+			active = formatFloat(*row.ActiveHours, prec)
 		}
-		offset := len(groupBy)
-		line[offset] = strconv.FormatInt(row.Records, 10)
-		line[offset+1] = formatFloat(row.ActiveHours)
-		line[offset+2] = formatFloat(row.CPUCoreHours)
-		line[offset+3] = formatFloat(row.MemoryGiBHours)
-		line[offset+4] = formatFloat(row.StorageGiBHours)
-		line[offset+5] = formatFloat(row.PVCStorageGiBHours)
-		line[offset+6] = formatFloat(row.EphemeralGiBHours)
-		line[offset+7] = formatFloat(row.SnapshotGiBHours)
-		line[offset+8] = FormatExtendedUnitsHours(row.ExtendedSeconds)
-		if err := cw.Write(line); err != nil {
-			return err
+		cells = append(cells, active)
+	}
+	cells = append(cells, row.cells(prec, extSep)...)
+	for i := range cells {
+		if cells[i] == "" {
+			cells[i] = blank
 		}
 	}
-	cw.Flush()
-	return cw.Error()
+	return cells
 }
