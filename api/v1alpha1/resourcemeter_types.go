@@ -173,6 +173,15 @@ const (
 	ExportFormatFOCUS       ExportFormat = "focus"
 )
 
+// ExportCompression selects the payload compression for object storage sinks.
+// +kubebuilder:validation:Enum=none;gzip
+type ExportCompression string
+
+const (
+	ExportCompressionNone ExportCompression = "none"
+	ExportCompressionGzip ExportCompression = "gzip"
+)
+
 // SecretRef references a Kubernetes Secret in the controller's own Namespace.
 // Cross-namespace references are intentionally unsupported: the controller can only read
 // Secrets in its own Namespace through a Namespaced Role.
@@ -251,6 +260,12 @@ type S3SinkSpec struct {
 	// accessKeyId, secretAccessKey, and optional sessionToken keys.
 	// +required
 	SecretRef SecretRef `json:"secretRef"`
+
+	// Compression selects the object payload compression (none or gzip; defaults to none).
+	// gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+	// +optional
+	// +kubebuilder:default="none"
+	Compression ExportCompression `json:"compression,omitempty"`
 
 	// Timeout overrides the S3 HTTP PUT timeout.
 	// +optional

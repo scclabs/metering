@@ -180,6 +180,15 @@ spec:
                       bucket:
                         description: Bucket is the destination S3 bucket name.
                         type: string
+                      compression:
+                        default: none
+                        description: |-
+                          Compression selects the object payload compression (none or gzip; defaults to none).
+                          gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+                        enum:
+                        - none
+                        - gzip
+                        type: string
                       endpoint:
                         description: Endpoint is the optional custom S3 endpoint URL
                           (for example MinIO or Ceph RGW).
