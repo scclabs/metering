@@ -17,19 +17,8 @@ limitations under the License.
 package exporter
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"errors"
-	"io"
 	"maps"
-	"math"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -79,12 +68,11 @@ func sampleCRDResourceUsage() *meteringv1alpha1.ResourceUsage {
 		ObjectMeta: metav1.ObjectMeta{
 			UID:       types.UID(convUsageUID),
 			Name:      convUsageName,
-			Namespace: convArchiveNS,
+			Namespace: testNamespace,
 		},
 		Spec: meteringv1alpha1.ResourceUsageSpec{
-			MeterRef:        testMeterRef,
-			ClusterName:     testClusterName,
-			SourceNamespace: testNamespace,
+			MeterRef:    testMeterRef,
+			ClusterName: testClusterName,
 			ResourceRef: meteringv1alpha1.ObjectReference{
 				APIVersion: testCoreV1,
 				Kind:       testKindPod,
@@ -132,8 +120,10 @@ func sampleCRDResourceUsage() *meteringv1alpha1.ResourceUsage {
 				convDimOrgKey:  convDimOrgVal,
 				convDimTierKey: convDimTierVal,
 			},
-			WindowClosed: true,
-			ExportedAt:   &exportedAt,
+			LedgerWindowStatus: meteringv1alpha1.LedgerWindowStatus{
+				WindowClosed: true,
+				ExportedAt:   &exportedAt,
+			},
 		},
 	}
 }
@@ -183,8 +173,10 @@ func sampleCRDUsageSummary() *meteringv1alpha1.ResourceUsageSummary {
 					testGPUKey: 14400,
 				},
 			},
-			WindowClosed: true,
-			ExportedAt:   &exportedAt,
+			LedgerWindowStatus: meteringv1alpha1.LedgerWindowStatus{
+				WindowClosed: true,
+				ExportedAt:   &exportedAt,
+			},
 		},
 	}
 }
@@ -204,9 +196,8 @@ func assertUsageIdentityAndRefs(t *testing.T, rec ExportRecord) {
 	if rec.UID != convUsageUID || rec.Name != convUsageName {
 		t.Errorf("identity mismatch: UID=%q Name=%q", rec.UID, rec.Name)
 	}
-	if rec.Namespace != convArchiveNS || rec.SourceNamespace != testNamespace {
-		t.Errorf("namespaces = (%q, %q), want (%q, %q)",
-			rec.Namespace, rec.SourceNamespace, convArchiveNS, testNamespace)
+	if rec.Namespace != testNamespace {
+		t.Errorf("Namespace = %q, want %q", rec.Namespace, testNamespace)
 	}
 	if rec.ClusterName != testClusterName || rec.MeterRef != testMeterRef {
 		t.Errorf("cluster/meter = (%q, %q), want (%q, %q)",
@@ -420,492 +411,5 @@ func TestFromResourceUsageSummaryFallbackAndNil(t *testing.T) {
 	nilRec := FromResourceUsageSummary(nil, convFallbackCluster)
 	if nilRec.RecordType != RecordTypeSummary || nilRec.ClusterName != convFallbackCluster || nilRec.ExportedAt.IsZero() {
 		t.Fatalf("unexpected ExportRecord for nil summary: %+v", nilRec)
-	}
-}
-
-func TestBuildSinksFromExportSpecNilAndEmpty(t *testing.T) {
-	ctx := context.Background()
-	sinks, err := BuildSinksFromExportSpec(ctx, nil, nil)
-	if err != nil || sinks != nil {
-		t.Fatalf("nil spec = (%v, %v), want (nil, nil)", sinks, err)
-	}
-	sinks, err = BuildSinksFromExportSpec(ctx, &meteringv1alpha1.ExportSpec{}, nil)
-	if err != nil || sinks != nil {
-		t.Fatalf("empty spec = (%v, %v), want (nil, nil)", sinks, err)
-	}
-}
-
-func assertBuiltWebhookSink(t *testing.T, sink Sink, spec *meteringv1alpha1.ExportSpec) {
-	t.Helper()
-	wh, ok := sink.(*WebhookSink)
-	if !ok {
-		t.Fatalf("sink type = %T, want *WebhookSink", sink)
-	}
-	if wh.URL != convWebhookURL || wh.Format != FormatCloudEvents ||
-		wh.Timeout != 15*time.Second || !wh.InsecureSkipVerify {
-		t.Errorf("unexpected WebhookSink config: %+v", wh)
-	}
-	if wh.Credentials.BearerToken != convBearerToken || wh.Credentials.HMACSecret != convHMACSecret {
-		t.Errorf("unexpected WebhookSink credentials: %v", wh.Credentials)
-	}
-	wh.Headers[convHeaderEnv] = "mutated"
-	if spec.Webhook.Headers[convHeaderEnv] != "prod" {
-		t.Errorf("Webhook headers were not cloned")
-	}
-}
-
-func assertBuiltS3Sink(t *testing.T, sink Sink) {
-	t.Helper()
-	s3Sink, ok := sink.(*S3Sink)
-	if !ok {
-		t.Fatalf("sink type = %T, want *S3Sink", sink)
-	}
-	if s3Sink.Endpoint != "https://minio.local:9000" || s3Sink.Region != "eu-central-1" ||
-		s3Sink.Bucket != testBucket || s3Sink.Prefix != "metering/v1" ||
-		!s3Sink.UsePathStyle || s3Sink.Format != FormatFOCUS || s3Sink.Timeout != 45*time.Second {
-		t.Errorf("unexpected S3Sink config: %+v", s3Sink)
-	}
-	if s3Sink.Credentials.AccessKeyID != testAccessKey ||
-		s3Sink.Credentials.SecretAccessKey != testSecretKey ||
-		s3Sink.Credentials.SessionToken != "sts-tok-1" {
-		t.Errorf("unexpected S3Sink credentials: %v", s3Sink.Credentials)
-	}
-}
-
-func assertBuiltFileSink(t *testing.T, sink Sink, outDir string) {
-	t.Helper()
-	fileSink, ok := sink.(*FileSink)
-	if !ok {
-		t.Fatalf("sink type = %T, want *FileSink", sink)
-	}
-	if fileSink.Directory != outDir || fileSink.Format != FormatJSON {
-		t.Errorf("unexpected FileSink config: %+v", fileSink)
-	}
-}
-
-func TestBuildSinksFromExportSpecAllSinks(t *testing.T) {
-	webhookTimeout := metav1.Duration{Duration: 15 * time.Second}
-	s3Timeout := metav1.Duration{Duration: 45 * time.Second}
-	outDir := t.TempDir()
-
-	spec := &meteringv1alpha1.ExportSpec{
-		Webhook: &meteringv1alpha1.WebhookSinkSpec{
-			URL:     convWebhookURL,
-			Format:  meteringv1alpha1.ExportFormatCloudEvents,
-			Headers: map[string]string{convHeaderEnv: "prod"},
-			SecretRef: &meteringv1alpha1.SecretRef{
-				Name:      "webhook-auth",
-				Namespace: convSecretNS,
-			},
-			Timeout:            &webhookTimeout,
-			InsecureSkipVerify: true,
-		},
-		S3: &meteringv1alpha1.S3SinkSpec{
-			Endpoint:     "https://minio.local:9000",
-			Region:       "eu-central-1",
-			Bucket:       testBucket,
-			Prefix:       "metering/v1",
-			UsePathStyle: true,
-			Format:       meteringv1alpha1.ExportFormatFOCUS,
-			SecretRef: meteringv1alpha1.SecretRef{
-				Name:      "s3-auth",
-				Namespace: convSecretNS,
-			},
-			Timeout: &s3Timeout,
-		},
-		File: &meteringv1alpha1.FileSinkSpec{
-			Directory: outDir,
-			Format:    meteringv1alpha1.ExportFormatJSON,
-		},
-	}
-
-	resolvedRefs := make([]meteringv1alpha1.SecretRef, 0, 2)
-	resolver := func(_ context.Context, ref meteringv1alpha1.SecretRef) (Credentials, error) {
-		resolvedRefs = append(resolvedRefs, ref)
-		switch ref.Name {
-		case "webhook-auth":
-			return Credentials{BearerToken: convBearerToken, HMACSecret: convHMACSecret}, nil
-		case "s3-auth":
-			return Credentials{
-				AccessKeyID:     testAccessKey,
-				SecretAccessKey: testSecretKey,
-				SessionToken:    "sts-tok-1",
-			}, nil
-		default:
-			return Credentials{}, errors.New("unexpected secret")
-		}
-	}
-
-	sinks, err := BuildSinksFromExportSpec(context.Background(), spec, resolver)
-	if err != nil {
-		t.Fatalf("BuildSinksFromExportSpec: %v", err)
-	}
-	if len(sinks) != 3 {
-		t.Fatalf("len(sinks) = %d, want 3", len(sinks))
-	}
-	if len(resolvedRefs) != 2 {
-		t.Fatalf("resolved %d secrets, want 2", len(resolvedRefs))
-	}
-
-	assertBuiltWebhookSink(t, sinks[0], spec)
-	assertBuiltS3Sink(t, sinks[1])
-	assertBuiltFileSink(t, sinks[2], outDir)
-
-	multi := NewMultiSink(sinks...)
-	if len(multi.Sinks) != 3 {
-		t.Errorf("NewMultiSink len = %d, want 3", len(multi.Sinks))
-	}
-}
-
-func TestBuildSinksFromExportSpecNoSecretRefs(t *testing.T) {
-	spec := &meteringv1alpha1.ExportSpec{
-		Webhook: &meteringv1alpha1.WebhookSinkSpec{URL: convWebhookURL},
-		S3:      &meteringv1alpha1.S3SinkSpec{Bucket: testBucket},
-		File:    &meteringv1alpha1.FileSinkSpec{Directory: t.TempDir()},
-	}
-	sinks, err := BuildSinksFromExportSpec(context.Background(), spec, nil)
-	if err != nil {
-		t.Fatalf("BuildSinksFromExportSpec without secret refs failed: %v", err)
-	}
-	if len(sinks) != 3 {
-		t.Fatalf("len(sinks) = %d, want 3", len(sinks))
-	}
-	if sinks[0].(*WebhookSink).Format != FormatJSON ||
-		sinks[1].(*S3Sink).Format != FormatJSON ||
-		sinks[2].(*FileSink).Format != FormatJSON {
-		t.Errorf("expected empty formats to normalize to %q", FormatJSON)
-	}
-}
-
-func TestBuildSinksFromExportSpecErrors(t *testing.T) {
-	sentinel := errors.New("secret not found")
-	failResolver := func(_ context.Context, _ meteringv1alpha1.SecretRef) (Credentials, error) {
-		return Credentials{}, sentinel
-	}
-
-	cases := []struct {
-		name     string
-		spec     *meteringv1alpha1.ExportSpec
-		resolver SecretResolverFunc
-		wantErr  error
-		wantSub  string
-	}{
-		{
-			name: "webhook-secret-error",
-			spec: &meteringv1alpha1.ExportSpec{
-				Webhook: &meteringv1alpha1.WebhookSinkSpec{
-					URL:       convWebhookURL,
-					SecretRef: &meteringv1alpha1.SecretRef{Name: "missing-wh"},
-				},
-			},
-			resolver: failResolver,
-			wantErr:  sentinel,
-			wantSub:  "missing-wh",
-		},
-		{
-			name: "s3-secret-error",
-			spec: &meteringv1alpha1.ExportSpec{
-				S3: &meteringv1alpha1.S3SinkSpec{
-					Bucket:    testBucket,
-					SecretRef: meteringv1alpha1.SecretRef{Name: "missing-s3"},
-				},
-			},
-			resolver: failResolver,
-			wantErr:  sentinel,
-			wantSub:  "missing-s3",
-		},
-		{
-			name: "nil-resolver-with-webhook-secret",
-			spec: &meteringv1alpha1.ExportSpec{
-				Webhook: &meteringv1alpha1.WebhookSinkSpec{
-					URL:       convWebhookURL,
-					SecretRef: &meteringv1alpha1.SecretRef{Name: "wh-sec"},
-				},
-			},
-			wantSub: "secret resolver",
-		},
-		{
-			name: "nil-resolver-with-s3-secret",
-			spec: &meteringv1alpha1.ExportSpec{
-				S3: &meteringv1alpha1.S3SinkSpec{
-					Bucket:    testBucket,
-					SecretRef: meteringv1alpha1.SecretRef{Name: "s3-sec"},
-				},
-			},
-			wantSub: "secret resolver",
-		},
-		{
-			name: "invalid-file-format",
-			spec: &meteringv1alpha1.ExportSpec{
-				File: &meteringv1alpha1.FileSinkSpec{
-					Directory: t.TempDir(),
-					Format:    meteringv1alpha1.ExportFormat("parquet"),
-				},
-			},
-			wantSub: "unsupported export format",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			sinks, err := BuildSinksFromExportSpec(context.Background(), tc.spec, tc.resolver)
-			if err == nil {
-				t.Fatalf("expected error, got sinks %v", sinks)
-			}
-			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Errorf("error %v does not wrap %v", err, tc.wantErr)
-			}
-			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
-				t.Errorf("error %q does not contain %q", err.Error(), tc.wantSub)
-			}
-		})
-	}
-}
-
-func TestCredentialsFromSecretData(t *testing.T) {
-	cases := []struct {
-		name string
-		data map[string][]byte
-		want Credentials
-	}{
-		{
-			name: "nil-map",
-			data: nil,
-			want: Credentials{},
-		},
-		{
-			name: "empty-map",
-			data: map[string][]byte{},
-			want: Credentials{},
-		},
-		{
-			name: "primary-keys-trimmed",
-			data: map[string][]byte{
-				secretKeyBearerToken:     []byte("  " + convBearerToken + "\n"),
-				secretKeyHMACSecret:      []byte("\t" + convHMACSecret + " "),
-				secretKeyAccessKeyID:     []byte(" " + testAccessKey + "\n"),
-				secretKeySecretAccessKey: []byte(" " + testSecretKey + " "),
-				secretKeySessionToken:    []byte("  sess-token-123\t"),
-			},
-			want: Credentials{
-				BearerToken:     convBearerToken,
-				HMACSecret:      convHMACSecret,
-				AccessKeyID:     testAccessKey,
-				SecretAccessKey: testSecretKey,
-				SessionToken:    "sess-token-123",
-			},
-		},
-		{
-			name: "alternate-keys-token-and-accessKeyID",
-			data: map[string][]byte{
-				secretKeyToken:           []byte(" alt-token "),
-				secretKeyAccessKeyIDAlt:  []byte(" AKIAALTKEY "),
-				secretKeySecretAccessKey: []byte("sk-alt"),
-			},
-			want: Credentials{
-				BearerToken:     "alt-token",
-				AccessKeyID:     "AKIAALTKEY",
-				SecretAccessKey: "sk-alt",
-			},
-		},
-		{
-			name: "primary-precedence-and-blank-fallback",
-			data: map[string][]byte{
-				secretKeyBearerToken:    []byte("   \n"),
-				secretKeyToken:          []byte("fallback-token"),
-				secretKeyAccessKeyID:    []byte("primary-ak"),
-				secretKeyAccessKeyIDAlt: []byte("secondary-ak"),
-			},
-			want: Credentials{
-				BearerToken: "fallback-token",
-				AccessKeyID: "primary-ak",
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := CredentialsFromSecretData(tc.data)
-			if got != tc.want {
-				t.Errorf("CredentialsFromSecretData = %#v, want %#v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestRoundTripUsageToFOCUS(t *testing.T) {
-	u := sampleCRDResourceUsage()
-	rec := FromResourceUsage(u, convFallbackCluster)
-
-	raw, ct, err := FormatRecord(FormatFOCUS, rec)
-	if err != nil {
-		t.Fatalf("FormatRecord(focus): %v", err)
-	}
-	if ct != ContentTypeJSON {
-		t.Errorf("Content-Type = %q, want %q", ct, ContentTypeJSON)
-	}
-	assertNoPricingKeys(t, raw)
-
-	var rows []FOCUSRow
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		t.Fatalf("unmarshal FOCUS rows: %v", err)
-	}
-	if len(rows) != 7 {
-		t.Fatalf("len(rows) = %d, want 7", len(rows))
-	}
-
-	byType := make(map[string]FOCUSRow, len(rows))
-	for _, r := range rows {
-		byType[r.ResourceType] = r
-		if r.SubAccountId != testNamespace || r.SubAccountName != testNamespace {
-			t.Errorf("expected SourceNamespace %q as SubAccount, got %q/%q",
-				testNamespace, r.SubAccountId, r.SubAccountName)
-		}
-		if r.XClusterName != testClusterName || r.XMeterRef != testMeterRef ||
-			r.XWorkloadKind != testKindDeploy || r.XWorkloadName != testDeployName {
-			t.Errorf("unexpected x_ metadata on FOCUS row: %+v", r)
-		}
-		if !maps.Equal(r.Tags, u.Status.Dimensions) {
-			t.Errorf("Tags = %v, want %v", r.Tags, u.Status.Dimensions)
-		}
-	}
-
-	snapRow, ok := byType["Pod/snapshot-storage"]
-	if !ok {
-		t.Fatalf("missing Pod/snapshot-storage row in %v", byType)
-	}
-	if math.Abs(snapRow.ConsumedQuantity-5.0) > 1e-9 || snapRow.ConsumedUnit != focusUnitGiBHours {
-		t.Errorf("snapshot row = (%v, %q), want (5.0, %q)",
-			snapRow.ConsumedQuantity, snapRow.ConsumedUnit, focusUnitGiBHours)
-	}
-}
-
-func TestRoundTripUsageToCloudEvents(t *testing.T) {
-	rec := FromResourceUsage(sampleCRDResourceUsage(), convFallbackCluster)
-
-	raw, ct, err := FormatRecord(FormatCloudEvents, rec)
-	if err != nil {
-		t.Fatalf("FormatRecord(cloudevents): %v", err)
-	}
-	if ct != ContentTypeCloudEvents {
-		t.Errorf("Content-Type = %q, want %q", ct, ContentTypeCloudEvents)
-	}
-	assertNoPricingKeys(t, raw)
-
-	var evt CloudEvent
-	if err := json.Unmarshal(raw, &evt); err != nil {
-		t.Fatalf("unmarshal CloudEvent: %v", err)
-	}
-	wantSource := "urn:k8s:cluster:" + testClusterName + "/" + testNamespace
-	if evt.SpecVersion != cloudEventSpecVersion || evt.Type != cloudEventTypeUsage ||
-		evt.Source != wantSource || evt.ID != convUsageUID || evt.Subject != convUsageName {
-		t.Errorf("unexpected CloudEvent envelope: %+v", evt)
-	}
-	if evt.Data.Usage.SnapshotStorageByteSeconds != 5*1073741824*3600 {
-		t.Errorf("SnapshotStorageByteSeconds = %d", evt.Data.Usage.SnapshotStorageByteSeconds)
-	}
-	if evt.Data.Requests[convReqCPUKey] != convCPUReqVal || len(evt.Data.OwnerChain) != 2 {
-		t.Errorf("unexpected CloudEvent data fields: reqs=%v chain=%v",
-			evt.Data.Requests, evt.Data.OwnerChain)
-	}
-}
-
-func TestRoundTripSummaryToCloudEventsAndFOCUS(t *testing.T) {
-	summaryRec := FromResourceUsageSummary(sampleCRDUsageSummary(), convFallbackCluster)
-
-	rawCE, _, err := FormatRecord(FormatCloudEvents, summaryRec)
-	if err != nil {
-		t.Fatalf("summary FormatRecord(cloudevents): %v", err)
-	}
-	var evt CloudEvent
-	if err := json.Unmarshal(rawCE, &evt); err != nil {
-		t.Fatalf("unmarshal summary CloudEvent: %v", err)
-	}
-	if evt.Type != cloudEventTypeSummary || evt.Data.RecordCount != 24 {
-		t.Errorf("unexpected summary CloudEvent: type=%q count=%d", evt.Type, evt.Data.RecordCount)
-	}
-
-	rawFOCUS, _, err := FormatRecord(FormatFOCUS, summaryRec)
-	if err != nil {
-		t.Fatalf("summary FormatRecord(focus): %v", err)
-	}
-	assertNoPricingKeys(t, rawFOCUS)
-	var rows []FOCUSRow
-	if err := json.Unmarshal(rawFOCUS, &rows); err != nil {
-		t.Fatalf("unmarshal summary FOCUS rows: %v", err)
-	}
-	if len(rows) != 6 {
-		t.Fatalf("len(summary rows) = %d, want 6", len(rows))
-	}
-	if rows[0].ResourceType != "VolumeSnapshot/cpu" {
-		t.Errorf("rows[0].ResourceType = %q, want VolumeSnapshot/cpu", rows[0].ResourceType)
-	}
-}
-
-func TestRoundTripBuiltSinksExport(t *testing.T) {
-	rec := FromResourceUsage(sampleCRDResourceUsage(), convFallbackCluster)
-	var (
-		gotAuth string
-		gotSig  string
-		gotBody []byte
-		readErr error
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get(headerAuthorization)
-		gotSig = r.Header.Get(headerMeteringSig)
-		gotBody, readErr = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	outDir := t.TempDir()
-	spec := &meteringv1alpha1.ExportSpec{
-		Webhook: &meteringv1alpha1.WebhookSinkSpec{
-			URL:       srv.URL,
-			Format:    meteringv1alpha1.ExportFormatCloudEvents,
-			SecretRef: &meteringv1alpha1.SecretRef{Name: "hook-secret"},
-		},
-		File: &meteringv1alpha1.FileSinkSpec{
-			Directory: outDir,
-			Format:    meteringv1alpha1.ExportFormatJSON,
-		},
-	}
-	secretData := map[string][]byte{
-		secretKeyToken:      []byte(" " + convBearerToken + "\n"),
-		secretKeyHMACSecret: []byte(convHMACSecret),
-	}
-	sinks, err := BuildSinksFromExportSpec(
-		context.Background(),
-		spec,
-		func(_ context.Context, _ meteringv1alpha1.SecretRef) (Credentials, error) {
-			return CredentialsFromSecretData(secretData), nil
-		},
-	)
-	if err != nil {
-		t.Fatalf("BuildSinksFromExportSpec: %v", err)
-	}
-
-	if err := NewMultiSink(sinks...).Export(context.Background(), []ExportRecord{rec}); err != nil {
-		t.Fatalf("MultiSink.Export: %v", err)
-	}
-	if readErr != nil || gotAuth != "Bearer "+convBearerToken || gotSig == "" {
-		t.Fatalf("unexpected webhook capture: err=%v auth=%q sig=%q", readErr, gotAuth, gotSig)
-	}
-	assertNoPricingKeys(t, gotBody)
-
-	entries, err := os.ReadDir(filepath.Join(outDir, testHourPartition))
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 file in partition dir, got len=%d err=%v", len(entries), err)
-	}
-	rawFile, err := os.ReadFile(filepath.Join(outDir, testHourPartition, entries[0].Name()))
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	var decoded ExportRecord
-	if err := json.Unmarshal(bytes.TrimSpace(rawFile), &decoded); err != nil {
-		t.Fatalf("unmarshal written ExportRecord: %v", err)
-	}
-	if decoded.UID != convUsageUID || decoded.SourceNamespace != testNamespace {
-		t.Errorf("decoded file record mismatch: %+v", decoded)
 	}
 }

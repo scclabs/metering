@@ -18,9 +18,13 @@ package exporter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,15 +35,23 @@ import (
 
 const (
 	secretKeyBearerToken     = "bearerToken"
-	secretKeyToken           = "token"
 	secretKeyHMACSecret      = "hmacSecret"
 	secretKeyAccessKeyID     = "accessKeyId"
-	secretKeyAccessKeyIDAlt  = "accessKeyID"
 	secretKeySecretAccessKey = "secretAccessKey"
 	secretKeySessionToken    = "sessionToken"
+	// Keys present in kubernetes.io/service-account-token Secrets (refused, never read).
+	saKeyCACert    = "ca.crt"
+	saKeyNamespace = "namespace"
+	saKeyToken     = "token"
+
+	defaultSecretCacheTTL = 30 * time.Second
+	maxSecretErrorTTL     = 5 * time.Second
+	maxSecretCacheEntries = 512
+	maxSinkTimeout        = 5 * time.Minute
 )
 
-// SecretResolverFunc loads sink authentication credentials referenced by a SecretRef.
+// SecretResolverFunc loads sink credentials referenced by a SecretRef. Secrets are always read
+// from the controller Namespace; SecretRef carries no namespace by design.
 type SecretResolverFunc func(ctx context.Context, ref meteringv1alpha1.SecretRef) (Credentials, error)
 
 // FromResourceUsage converts a ResourceUsage object into an ExportRecord.
@@ -53,23 +65,22 @@ func FromResourceUsage(u *meteringv1alpha1.ResourceUsage, clusterFallback string
 	}
 
 	rec := ExportRecord{
-		RecordType:      RecordTypeUsage,
-		UID:             string(u.UID),
-		Name:            u.Name,
-		Namespace:       u.Namespace,
-		SourceNamespace: u.Spec.SourceNamespace,
-		ClusterName:     resolveClusterName(u.Spec.ClusterName, clusterFallback),
-		MeterRef:        u.Spec.MeterRef,
-		ResourceRef:     toExportObjectRef(u.Spec.ResourceRef),
-		WorkloadRef:     toExportObjectRef(u.Spec.WorkloadRef),
-		OwnerChain:      toExportOwnerChain(u.Spec.OwnerChain),
-		WindowStart:     toUTCTime(u.Spec.WindowStart),
-		WindowEnd:       toUTCTime(u.Spec.WindowEnd),
-		ActiveSeconds:   u.Status.ActiveSeconds,
-		Requests:        stringifyResourceList(u.Status.Requests),
-		Usage:           toExportUsage(u.Status.Usage),
-		Dimensions:      maps.Clone(u.Status.Dimensions),
-		ExportedAt:      resolveExportedAt(u.Status.ExportedAt),
+		RecordType:    RecordTypeUsage,
+		UID:           string(u.UID),
+		Name:          u.Name,
+		Namespace:     u.Namespace,
+		ClusterName:   resolveClusterName(u.Spec.ClusterName, clusterFallback),
+		MeterRef:      u.Spec.MeterRef,
+		ResourceRef:   toExportObjectRef(u.Spec.ResourceRef),
+		WorkloadRef:   toExportObjectRef(u.Spec.WorkloadRef),
+		OwnerChain:    toExportOwnerChain(u.Spec.OwnerChain),
+		WindowStart:   toUTCTime(u.Spec.WindowStart),
+		WindowEnd:     toUTCTime(u.Spec.WindowEnd),
+		ActiveSeconds: u.Status.ActiveSeconds,
+		Requests:      stringifyResourceList(u.Status.Requests),
+		Usage:         toExportUsage(u.Status.Usage),
+		Dimensions:    maps.Clone(u.Status.Dimensions),
+		ExportedAt:    resolveExportedAt(u.Status.ExportedAt),
 	}
 
 	if u.Status.ActiveRange != nil {
@@ -124,159 +135,342 @@ func FromResourceUsageSummary(s *meteringv1alpha1.ResourceUsageSummary, clusterF
 	return rec
 }
 
-// BuildSinksFromExportSpec builds configured Webhook, S3, and File sinks from spec,
-// resolving any referenced Kubernetes Secrets via resolveSecret.
+// BuildSinksFromExportSpec validates spec against policy and builds the configured sinks in the
+// fixed order webhook, s3, file. Referenced Secrets are resolved through resolve. All errors are
+// *ExportError values (class config or credentials).
 func BuildSinksFromExportSpec(
 	ctx context.Context,
 	spec *meteringv1alpha1.ExportSpec,
-	resolveSecret SecretResolverFunc,
+	resolve SecretResolverFunc,
+	policy Policy,
 ) ([]Sink, error) {
 	if spec == nil {
 		return nil, nil
 	}
-
-	sinks := make([]Sink, 0, 3)
-
+	var sinks []Sink
 	if spec.Webhook != nil {
-		sink, err := buildWebhookSink(ctx, spec.Webhook, resolveSecret)
+		sink, err := buildWebhookSink(ctx, spec.Webhook, resolve, policy)
 		if err != nil {
 			return nil, err
 		}
 		sinks = append(sinks, sink)
 	}
-
 	if spec.S3 != nil {
-		sink, err := buildS3Sink(ctx, spec.S3, resolveSecret)
+		sink, err := buildS3Sink(ctx, spec.S3, resolve, policy)
 		if err != nil {
 			return nil, err
 		}
 		sinks = append(sinks, sink)
 	}
-
 	if spec.File != nil {
-		sink, err := buildFileSink(spec.File)
+		sink, err := buildFileSink(spec.File, policy)
 		if err != nil {
 			return nil, err
 		}
 		sinks = append(sinks, sink)
-	}
-
-	if len(sinks) == 0 {
-		return nil, nil
 	}
 	return sinks, nil
 }
 
-// CredentialsFromSecretData extracts sink credentials from Secret data bytes,
-// trimming surrounding whitespace from each value.
+// CredentialsFromSecretData extracts sink credentials from Secret data using only the dedicated
+// keys bearerToken, hmacSecret, accessKeyId, secretAccessKey and sessionToken (values trimmed).
+// The generic "token" key is never read, and service-account token Secrets yield no credentials.
 func CredentialsFromSecretData(data map[string][]byte) Credentials {
-	if len(data) == 0 {
+	if len(data) == 0 || looksLikeServiceAccountToken(data) {
 		return Credentials{}
 	}
 	return Credentials{
-		BearerToken:     firstNonEmptySecretValue(data, secretKeyBearerToken, secretKeyToken),
-		HMACSecret:      firstNonEmptySecretValue(data, secretKeyHMACSecret),
-		AccessKeyID:     firstNonEmptySecretValue(data, secretKeyAccessKeyID, secretKeyAccessKeyIDAlt),
-		SecretAccessKey: firstNonEmptySecretValue(data, secretKeySecretAccessKey),
-		SessionToken:    firstNonEmptySecretValue(data, secretKeySessionToken),
+		BearerToken:     secretValue(data, secretKeyBearerToken),
+		HMACSecret:      secretValue(data, secretKeyHMACSecret),
+		AccessKeyID:     secretValue(data, secretKeyAccessKeyID),
+		SecretAccessKey: secretValue(data, secretKeySecretAccessKey),
+		SessionToken:    secretValue(data, secretKeySessionToken),
 	}
+}
+
+// looksLikeServiceAccountToken detects kubernetes.io/service-account-token Secret data.
+func looksLikeServiceAccountToken(data map[string][]byte) bool {
+	_, hasCA := data[saKeyCACert]
+	_, hasNS := data[saKeyNamespace]
+	_, hasToken := data[saKeyToken]
+	return hasCA && hasNS && hasToken
+}
+
+func secretValue(data map[string][]byte, key string) string {
+	return strings.TrimSpace(string(data[key]))
+}
+
+// NewCachingSecretResolver wraps fetch (which reads Secret.Data by name from the controller
+// Namespace) with a bounded, concurrency-safe TTL cache. Successful lookups are cached for ttl
+// (<= 0 means 30s); failures are cached for min(ttl, 5s). Service-account token Secrets are refused.
+func NewCachingSecretResolver(
+	fetch func(ctx context.Context, name string) (map[string][]byte, error),
+	ttl time.Duration,
+) SecretResolverFunc {
+	if ttl <= 0 {
+		ttl = defaultSecretCacheTTL
+	}
+	c := &secretCache{fetch: fetch, ttl: ttl, entries: make(map[string]secretCacheEntry), now: time.Now}
+	return c.resolve
+}
+
+type secretCacheEntry struct {
+	creds   Credentials
+	err     error
+	expires time.Time
+}
+
+type secretCache struct {
+	fetch   func(ctx context.Context, name string) (map[string][]byte, error)
+	ttl     time.Duration
+	now     func() time.Time
+	mu      sync.Mutex
+	entries map[string]secretCacheEntry
+}
+
+func (c *secretCache) resolve(ctx context.Context, ref meteringv1alpha1.SecretRef) (Credentials, error) {
+	name := strings.TrimSpace(ref.Name)
+	if name == "" {
+		return Credentials{}, errors.New("secretRef.name is required")
+	}
+	now := c.now()
+	c.mu.Lock()
+	entry, ok := c.entries[name]
+	c.mu.Unlock()
+	if ok && now.Before(entry.expires) {
+		return entry.creds, entry.err
+	}
+
+	entry = secretCacheEntry{expires: now.Add(c.ttl)}
+	data, err := c.fetch(ctx, name)
+	switch {
+	case err != nil:
+		entry.err = fmt.Errorf("read secret %q: %w", name, err)
+	case looksLikeServiceAccountToken(data):
+		entry.err = fmt.Errorf("secret %q looks like a service-account token secret and is refused", name)
+	default:
+		entry.creds = CredentialsFromSecretData(data)
+	}
+	if entry.err != nil {
+		entry.expires = now.Add(min(c.ttl, maxSecretErrorTTL))
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Credentials{}, entry.err // caller-side cancellation: do not cache
+		}
+	}
+
+	c.mu.Lock()
+	if len(c.entries) >= maxSecretCacheEntries {
+		for k, e := range c.entries {
+			if !now.Before(e.expires) {
+				delete(c.entries, k)
+			}
+		}
+		for k := range c.entries {
+			if len(c.entries) < maxSecretCacheEntries {
+				break
+			}
+			delete(c.entries, k)
+		}
+	}
+	c.entries[name] = entry
+	c.mu.Unlock()
+	return entry.creds, entry.err
 }
 
 func buildWebhookSink(
 	ctx context.Context,
 	cfg *meteringv1alpha1.WebhookSinkSpec,
-	resolveSecret SecretResolverFunc,
+	resolve SecretResolverFunc,
+	policy Policy,
 ) (*WebhookSink, error) {
 	format, err := NormalizeFormat(string(cfg.Format))
 	if err != nil {
-		return nil, fmt.Errorf("invalid webhook format: %w", err)
+		return nil, configError(SinkWebhook, err.Error())
 	}
-
+	u, err := parseSinkURL(cfg.URL, policy)
+	if err != nil {
+		return nil, configError(SinkWebhook, "invalid url: "+err.Error())
+	}
+	headers, err := validateHeaders(cfg.Headers)
+	if err != nil {
+		return nil, configError(SinkWebhook, err.Error())
+	}
 	var creds Credentials
 	if cfg.SecretRef != nil {
-		creds, err = resolveSecretCredentials(ctx, "webhook", *cfg.SecretRef, resolveSecret)
-		if err != nil {
+		if creds, err = resolveSecretCredentials(ctx, SinkWebhook, *cfg.SecretRef, resolve); err != nil {
 			return nil, err
 		}
 	}
-
 	return &WebhookSink{
-		URL:                cfg.URL,
-		Format:             format,
-		Headers:            maps.Clone(cfg.Headers),
-		Timeout:            resolveDuration(cfg.Timeout),
-		InsecureSkipVerify: cfg.InsecureSkipVerify,
-		Credentials:        creds,
+		url:     u,
+		format:  format,
+		headers: headers,
+		creds:   creds,
+		client:  newHTTPClient(policy, cfg.InsecureSkipVerify, sinkTimeout(cfg.Timeout, defaultWebhookTimeout)),
 	}, nil
 }
 
 func buildS3Sink(
 	ctx context.Context,
 	cfg *meteringv1alpha1.S3SinkSpec,
-	resolveSecret SecretResolverFunc,
+	resolve SecretResolverFunc,
+	policy Policy,
 ) (*S3Sink, error) {
 	format, err := NormalizeFormat(string(cfg.Format))
 	if err != nil {
-		return nil, fmt.Errorf("invalid s3 format: %w", err)
+		return nil, configError(SinkS3, err.Error())
 	}
-
-	var creds Credentials
-	if strings.TrimSpace(cfg.SecretRef.Name) != "" {
-		creds, err = resolveSecretCredentials(ctx, "s3", cfg.SecretRef, resolveSecret)
-		if err != nil {
-			return nil, err
+	var useGzip bool
+	switch cfg.Compression {
+	case "", meteringv1alpha1.ExportCompressionNone:
+	case meteringv1alpha1.ExportCompressionGzip:
+		useGzip = true
+	default:
+		return nil, configError(SinkS3, fmt.Sprintf("unsupported compression %q", cfg.Compression))
+	}
+	endpoint, region, forcePathStyle, err := resolveS3Endpoint(cfg.Endpoint, cfg.Region, policy)
+	if err != nil {
+		return nil, configError(SinkS3, err.Error())
+	}
+	pathStyle := cfg.UsePathStyle || forcePathStyle
+	bucket := strings.TrimSpace(cfg.Bucket)
+	if !isS3Name(bucket, true) {
+		return nil, configError(SinkS3, "invalid bucket name")
+	}
+	if !pathStyle && (strings.ToLower(bucket) != bucket || strings.Contains(bucket, "_")) {
+		return nil, configError(SinkS3, "bucket name is not DNS compatible; enable usePathStyle")
+	}
+	prefix, err := sanitizeS3Prefix(cfg.Prefix)
+	if err != nil {
+		return nil, configError(SinkS3, err.Error())
+	}
+	creds, err := resolveSecretCredentials(ctx, SinkS3, cfg.SecretRef, resolve)
+	if err != nil {
+		return nil, err
+	}
+	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+		return nil, &ExportError{
+			Sink:   SinkS3,
+			Class:  ClassCredentials,
+			Detail: fmt.Sprintf("secret %q must provide accessKeyId and secretAccessKey", cfg.SecretRef.Name),
 		}
 	}
-
 	return &S3Sink{
-		Endpoint:     cfg.Endpoint,
-		Region:       cfg.Region,
-		Bucket:       cfg.Bucket,
-		Prefix:       cfg.Prefix,
-		UsePathStyle: cfg.UsePathStyle,
-		Format:       format,
-		Credentials:  creds,
-		Timeout:      resolveDuration(cfg.Timeout),
+		endpoint:  endpoint,
+		region:    region,
+		bucket:    bucket,
+		prefix:    prefix,
+		pathStyle: pathStyle,
+		format:    format,
+		gzip:      useGzip,
+		creds:     creds,
+		client:    newHTTPClient(policy, false, sinkTimeout(cfg.Timeout, defaultS3Timeout)),
+		now:       time.Now,
 	}, nil
 }
 
-func buildFileSink(cfg *meteringv1alpha1.FileSinkSpec) (*FileSink, error) {
+func buildFileSink(cfg *meteringv1alpha1.FileSinkSpec, policy Policy) (*FileSink, error) {
+	if strings.TrimSpace(policy.FileRoot) == "" {
+		return nil, configError(SinkFile, "file sink is disabled (controller started without --export-file-root)")
+	}
 	format, err := NormalizeFormat(string(cfg.Format))
 	if err != nil {
-		return nil, fmt.Errorf("invalid file format: %w", err)
+		return nil, configError(SinkFile, err.Error())
 	}
-
-	return &FileSink{
-		Directory: cfg.Directory,
-		Format:    format,
-	}, nil
+	dir, err := validateFileDirectory(cfg.Directory)
+	if err != nil {
+		return nil, configError(SinkFile, err.Error())
+	}
+	return &FileSink{root: policy.FileRoot, directory: dir, format: format}, nil
 }
 
 func resolveSecretCredentials(
 	ctx context.Context,
-	sinkKind string,
+	sink string,
 	ref meteringv1alpha1.SecretRef,
-	resolveSecret SecretResolverFunc,
+	resolve SecretResolverFunc,
 ) (Credentials, error) {
-	if resolveSecret == nil {
-		return Credentials{}, fmt.Errorf("%s secretRef %q configured without secret resolver", sinkKind, ref.Name)
+	if strings.TrimSpace(ref.Name) == "" {
+		return Credentials{}, configError(sink, "secretRef.name is required")
 	}
-	creds, err := resolveSecret(ctx, ref)
+	if resolve == nil {
+		return Credentials{}, &ExportError{Sink: sink, Class: ClassCredentials, Detail: "no secret resolver configured"}
+	}
+	creds, err := resolve(ctx, ref)
 	if err != nil {
-		return Credentials{}, fmt.Errorf("resolve %s secret %q: %w", sinkKind, ref.Name, err)
+		return Credentials{}, &ExportError{
+			Sink:   sink,
+			Class:  ClassCredentials,
+			Detail: fmt.Sprintf("resolve secret %q: %v", ref.Name, err),
+			Err:    err,
+		}
 	}
 	return creds, nil
 }
 
-func firstNonEmptySecretValue(data map[string][]byte, keys ...string) string {
-	for _, key := range keys {
-		if raw, ok := data[key]; ok {
-			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
-				return trimmed
-			}
+// Reserved headers that webhook.headers must never set (case-insensitive), plus hop-by-hop
+// framing headers that would corrupt the request.
+var (
+	deniedHeaders = map[string]struct{}{
+		"authorization": {}, "proxy-authorization": {}, "cookie": {}, "set-cookie": {}, "host": {},
+		"x-metering-signature": {}, "x-forwarded-for": {}, "x-forwarded-host": {},
+		"content-length": {}, "transfer-encoding": {}, "connection": {}, "upgrade": {}, "te": {},
+	}
+	deniedHeaderPrefixes = []string{"metadata", "x-amz-", "x-aws-", "x-google-"}
+)
+
+func isDeniedHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if _, ok := deniedHeaders[lower]; ok {
+		return true
+	}
+	for _, p := range deniedHeaderPrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
 		}
 	}
-	return ""
+	return false
+}
+
+func validateHeaders(in map[string]string) (http.Header, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(http.Header, len(in))
+	for _, k := range slices.Sorted(maps.Keys(in)) {
+		name := strings.TrimSpace(k)
+		if !isHeaderToken(name) {
+			return nil, fmt.Errorf("invalid header name %q", k)
+		}
+		if isDeniedHeader(name) {
+			return nil, fmt.Errorf("header %q is reserved and must not be configured", name)
+		}
+		if strings.ContainsAny(in[k], "\r\n\x00") {
+			return nil, fmt.Errorf("header %q has an invalid value", name)
+		}
+		out.Set(name, in[k])
+	}
+	return out, nil
+}
+
+func isHeaderToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || strings.IndexByte(`"(),/:;<=>?@[\]{}`, c) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sinkTimeout(d *metav1.Duration, def time.Duration) time.Duration {
+	if d == nil || d.Duration <= 0 {
+		return def
+	}
+	return min(d.Duration, maxSinkTimeout)
 }
 
 func resolveClusterName(specCluster, fallback string) string {
@@ -291,13 +485,6 @@ func resolveExportedAt(exportedAt *metav1.Time) time.Time {
 		return exportedAt.UTC()
 	}
 	return time.Now().UTC()
-}
-
-func resolveDuration(d *metav1.Duration) time.Duration {
-	if d == nil || d.Duration <= 0 {
-		return 0
-	}
-	return d.Duration
 }
 
 func toUTCTime(t metav1.Time) time.Time {

@@ -22,102 +22,131 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"net/http"
-	"strings"
+	"net/url"
+	"sync"
 	"time"
 )
 
 const (
 	defaultWebhookTimeout = 10 * time.Second
-	headerContentType     = "Content-Type"
-	headerAuthorization   = "Authorization"
-	headerMeteringSig     = "X-Metering-Signature"
+
+	// maxBatchRecords and maxBatchBytes bound a single webhook POST.
+	maxBatchRecords = 10000
+	maxBatchBytes   = 8 << 20
+
+	headerContentType   = "Content-Type"
+	headerAuthorization = "Authorization"
+	headerMeteringSig   = "X-Metering-Signature"
 )
 
-// WebhookSink exports metering records via HTTP POST in JSON, CloudEvents, or FOCUS format.
+// WebhookSink POSTs records in JSON, CloudEvents, or FOCUS format. Instances are built by
+// BuildSinksFromExportSpec, which validates the URL and headers against the egress Policy.
+//
+// Batching: records are sent as JSON arrays of at most maxBatchRecords records / ~maxBatchBytes.
+// A chunk holding exactly one record is sent in single form (a JSON object, or a structured
+// CloudEvent with Content-Type application/cloudevents+json); larger chunks use arrays (CloudEvents
+// use application/cloudevents-batch+json). FOCUS payloads are always row arrays, and chunks that
+// produce zero FOCUS rows are skipped.
 type WebhookSink struct {
-	URL                string
-	Format             ExportFormat
-	Headers            map[string]string
-	Timeout            time.Duration
-	InsecureSkipVerify bool
-	Credentials        Credentials
-	HTTPClient         *http.Client
+	url     *url.URL
+	format  string
+	headers http.Header
+	creds   Credentials
+	client  *http.Client
 }
+
+var chunkBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 // Name returns the sink identifier.
-func (w *WebhookSink) Name() string {
-	return "webhook"
-}
+func (w *WebhookSink) Name() string { return SinkWebhook }
 
-// Export formats records and POSTs them to the configured webhook URL.
+// Export encodes records (in parallel for large batches) into bounded chunks and POSTs each chunk.
 func (w *WebhookSink) Export(ctx context.Context, records []ExportRecord) error {
-	if len(records) == 0 {
-		return nil
-	}
-
-	rawURL := strings.TrimSpace(w.URL)
-	if rawURL == "" {
-		return errors.New("webhook URL is required")
-	}
-	if _, err := parseHTTPURL(rawURL); err != nil {
-		return fmt.Errorf("invalid webhook URL: %w", err)
-	}
-
-	var (
-		payload     []byte
-		contentType string
-		err         error
-	)
-	if len(records) == 1 {
-		payload, contentType, err = FormatRecord(w.Format, records[0])
-	} else {
-		payload, contentType, err = FormatBatch(w.Format, records)
-	}
+	segments, err := encodeSegments(w.format, records)
+	defer releaseSegments(segments)
 	if err != nil {
-		return err
+		return &ExportError{Sink: SinkWebhook, Class: ClassEncode, Detail: err.Error()}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("build webhook request: %w", err)
+	buf := chunkBufferPool.Get().(*bytes.Buffer) // '[' + comma separated elements
+	defer chunkBufferPool.Put(buf)
+	buf.Reset()
+	buf.WriteByte('[')
+	var recs, items int
+	flush := func() error {
+		defer func() {
+			buf.Reset() // safe: post revokes the transport's access to the payload
+			buf.WriteByte('[')
+			recs, items = 0, 0
+		}()
+		if items == 0 {
+			return nil
+		}
+		if recs == 1 && w.format != FormatFOCUS {
+			ct := ContentTypeJSON
+			if w.format == FormatCloudEvents {
+				ct = ContentTypeCloudEvents
+			}
+			return w.post(ctx, buf.Bytes()[1:], ct)
+		}
+		buf.WriteByte(']')
+		ct := ContentTypeJSON
+		if w.format == FormatCloudEvents {
+			ct = ContentTypeCloudEventsBatch
+		}
+		return w.post(ctx, buf.Bytes(), ct)
 	}
 
-	for k, v := range w.Headers {
-		if trimmedKey := strings.TrimSpace(k); trimmedKey != "" {
-			req.Header.Set(trimmedKey, v)
+	remaining := len(records)
+	for _, seg := range segments {
+		start := 0
+		for i, end := range seg.ends {
+			elem := seg.buf.Bytes()[start:end]
+			start = end
+			if recs > 0 && (recs >= maxBatchRecords || buf.Len()+len(elem)+2 > maxBatchBytes) {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			if buf.Len() == 1 {
+				// Pre-size the chunk from the first record to avoid repeated growth.
+				buf.Grow(min(maxBatchBytes, (len(elem)+1)*min(remaining, maxBatchRecords)) + 2)
+			}
+			if n := seg.items[i]; n > 0 {
+				if items > 0 {
+					buf.WriteByte(',')
+				}
+				buf.Write(elem)
+				items += n
+			}
+			recs++
+			remaining--
 		}
 	}
-	req.Header.Set(headerContentType, contentType)
+	return flush()
+}
 
-	if w.Credentials.BearerToken != "" {
-		req.Header.Set(headerAuthorization, "Bearer "+w.Credentials.BearerToken)
-	}
-	if w.Credentials.HMACSecret != "" {
-		req.Header.Set(headerMeteringSig, computeHMACSignature(payload, w.Credentials.HMACSecret))
-	}
-
-	httpClient, cleanup := resolveHTTPClient(w.HTTPClient, w.Timeout, defaultWebhookTimeout, w.InsecureSkipVerify)
-	defer cleanup()
-
-	resp, err := httpClient.Do(req)
+func (w *WebhookSink) post(ctx context.Context, payload []byte, contentType string) error {
+	body := newRevocableBody(payload)
+	defer body.revoke()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url.String(), body)
 	if err != nil {
-		return fmt.Errorf("webhook POST failed: %w", err)
+		return &ExportError{Sink: SinkWebhook, Class: ClassConfig, Detail: "build request: " + redactURL(w.url)}
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		drainResponseBody(resp.Body)
-		return nil
+	req.ContentLength = int64(len(payload))
+	req.Header = w.headers.Clone()
+	if req.Header == nil {
+		req.Header = http.Header{}
 	}
-
-	snippet := readErrorSnippet(resp.Body)
-	if snippet == "" {
-		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	req.Header.Set(headerContentType, contentType)
+	if w.creds.BearerToken != "" {
+		req.Header.Set(headerAuthorization, "Bearer "+w.creds.BearerToken)
 	}
-	return fmt.Errorf("webhook returned HTTP %d: %s", resp.StatusCode, snippet)
+	if w.creds.HMACSecret != "" {
+		req.Header.Set(headerMeteringSig, computeHMACSignature(payload, w.creds.HMACSecret))
+	}
+	return doRequest(w.client, req, SinkWebhook)
 }
 
 func computeHMACSignature(payload []byte, secret string) string {
