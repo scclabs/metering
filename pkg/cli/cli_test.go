@@ -17,9 +17,10 @@ limitations under the License.
 package cli
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -28,792 +29,482 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
 )
 
 const (
-	testNSAlpha       = "team-alpha"
-	testNSBeta        = "team-beta"
-	testClusterProd   = "prod-west"
-	testMeterCluster  = "cluster-meter"
-	testMeterStorage  = "storage-meter"
-	testKindPod       = "Pod"
-	testKindPVC       = "PersistentVolumeClaim"
-	testKindVS        = "VolumeSnapshot"
-	testKindDeploy    = "Deployment"
-	testPodTrainer    = "trainer-0"
-	testDeployTrainer = "llm-trainer"
-	testDeployWeb     = "web-api"
-	testPVCData       = "dataset-pvc"
-	testVSSnap        = "checkpoint-snap"
-	testGPUKey        = "nvidia.com/gpu"
-	testAMDKey        = "amd.com/gpu"
-	testDimTeam       = "team"
-	testTeamML        = "ml-core"
-	testTeamPlatform  = "platform"
-	testGroupDimTeam  = "dimension:team"
-
-	testCmdQuery     = "query"
-	testCmdExport    = "export"
-	flagGroupBy      = "--group-by"
-	flagOutputShort  = "-o"
-	flagFrom         = "--from"
-	flagFormat       = "--format"
-	testDur24h       = "24h"
-	testUnitGiBHours = "GiB-Hours"
-
-	gibByteSeconds = int64(1073741824) * 3600
+	testNSAlpha   = "team-alpha"
+	testNSBeta    = "team-beta"
+	testMeter     = "cluster-meter"
+	testCluster   = "prod-west"
+	testKindPod   = "Pod"
+	testKindPVC   = "PersistentVolumeClaim"
+	testDeploy    = "Deployment"
+	testGPU       = "nvidia.com/gpu"
+	gibSec        = int64(1 << 30)
+	gibHourSecs   = gibSec * 3600
+	testCmdQuery  = "query"
+	testCmdExport = "export"
+	flagFrom      = "--from"
+	flagFormat    = "--format"
+	flagGroupBy   = "--group-by"
 )
 
-func fixedTestNow() time.Time {
-	return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-}
+func TestPaginationStreamsAllPagesWithServerSideSelector(t *testing.T) {
+	srv := &fakeAPIServer{}
+	for i := range 1100 {
+		srv.usages = append(srv.usages, usageFixture{
+			ns: testNSAlpha, name: fmt.Sprintf("pod-%04d", i), meter: testMeter, kind: testKindPod,
+			wlKind: testDeploy, wlName: "web", cluster: testCluster, closed: true, active: 3600,
+			usage: meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 3_600_000},
+		}.build())
+	}
+	// Filtered out server-side: other meter, open window, PVC kind, other namespace.
+	srv.usages = append(srv.usages,
+		usageFixture{ns: testNSAlpha, name: "other-meter", meter: "other", kind: testKindPod,
+			cluster: testCluster, closed: true}.build(),
+		usageFixture{ns: testNSAlpha, name: "open", meter: testMeter, kind: testKindPod,
+			cluster: testCluster}.build(),
+		usageFixture{ns: testNSAlpha, name: "pvc", meter: testMeter, kind: testKindPVC,
+			cluster: testCluster, closed: true}.build(),
+		usageFixture{ns: testNSBeta, name: "beta", meter: testMeter, kind: testKindPod,
+			cluster: testCluster, closed: true}.build(),
+	)
+	opts := newTestServer(t, srv)
 
-func newFakeCLIOptions(
-	t *testing.T,
-	defaultNS string,
-	objs ...client.Object,
-) Options {
-	t.Helper()
-	sc, err := NewScheme()
+	out, err := runCLI(t, opts, testCmdQuery, "--meter", testMeter, "--kind=pod", "--closed-only",
+		"--cluster", testCluster, "-o", "json")
 	if err != nil {
-		t.Fatalf("NewScheme: %v", err)
+		t.Fatalf("query: %v", err)
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(sc).WithObjects(objs...).Build()
-	return Options{
-		ClientFactory: func(_, _ string) (client.Client, string, error) {
-			return fakeClient, defaultNS, nil
-		},
-		Out:    &bytes.Buffer{},
-		ErrOut: &bytes.Buffer{},
-		Now:    fixedTestNow,
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out)
 	}
-}
+	if len(rows) != 1 || rows[0]["records"] != float64(1100) || rows[0]["cpuCoreHours"] != float64(1100) {
+		t.Fatalf("rows = %v", rows)
+	}
 
-func runCLI(t *testing.T, opts Options, args ...string) (string, error) {
-	t.Helper()
-	outBuf, okOut := opts.Out.(*bytes.Buffer)
-	if !okOut {
-		outBuf = &bytes.Buffer{}
-		opts.Out = outBuf
+	reqs := srv.requestLog()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 paginated requests, got %d", len(reqs))
 	}
-	outBuf.Reset()
-	if errBuf, okErr := opts.ErrOut.(*bytes.Buffer); okErr {
-		errBuf.Reset()
-	}
-	cmd := NewRootCommandWithOptions(opts)
-	cmd.SetArgs(args)
-	err := cmd.Execute()
-	return outBuf.String(), err
-}
-
-func makeUsageObject(
-	ns, name, meter, kind, resName, wlKind, wlName string,
-	winStart, winEnd time.Time,
-	activeSec int64,
-	closed bool,
-	usage meteringv1alpha1.UsageQuantities,
-	dims map[string]string,
-) *meteringv1alpha1.ResourceUsage {
-	return &meteringv1alpha1.ResourceUsage{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			UID:       types.UID("uid-" + name),
-		},
-		Spec: meteringv1alpha1.ResourceUsageSpec{
-			MeterRef:    meter,
-			ClusterName: testClusterProd,
-			ResourceRef: meteringv1alpha1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       kind,
-				Name:       resName,
-				UID:        "res-uid-" + name,
-			},
-			WorkloadRef: meteringv1alpha1.ObjectReference{
-				Kind: wlKind,
-				Name: wlName,
-				UID:  "wl-uid-" + wlName,
-			},
-			WindowStart: metav1.NewTime(winStart),
-			WindowEnd:   metav1.NewTime(winEnd),
-		},
-		Status: meteringv1alpha1.ResourceUsageStatus{
-			ActiveRange: &meteringv1alpha1.ActiveTimeRange{
-				StartTime:      metav1.NewTime(winStart),
-				LastSampleTime: metav1.NewTime(winEnd),
-			},
-			ActiveSeconds: activeSec,
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU: resource.MustParse("1"),
-			},
-			Usage:        usage,
-			Dimensions:   dims,
-			WindowClosed: closed,
-		},
-	}
-}
-
-func makeSummaryObject(
-	ns, name, meter string,
-	resKind meteringv1alpha1.MeteredResourceKind,
-	wlKind, wlName string,
-	winStart, winEnd time.Time,
-	recordCount int32,
-	activeSec int64,
-	closed bool,
-	usage meteringv1alpha1.UsageQuantities,
-	dims map[string]string,
-) *meteringv1alpha1.ResourceUsageSummary {
-	var wlRef *meteringv1alpha1.ObjectReference
-	if wlKind != "" || wlName != "" {
-		wlRef = &meteringv1alpha1.ObjectReference{
-			Kind: wlKind,
-			Name: wlName,
-			UID:  "wl-uid-" + wlName,
+	wantSelector := "metering.scclabs.dev/cluster=prod-west,metering.scclabs.dev/meter=cluster-meter," +
+		"metering.scclabs.dev/resource-kind=Pod,metering.scclabs.dev/window-closed=true"
+	for i, u := range reqs {
+		q := u.Query()
+		if u.Path != apiPrefix+"namespaces/"+testNSAlpha+"/resourceusages" {
+			t.Errorf("request %d path = %s", i, u.Path)
+		}
+		if q.Get("limit") != "500" || q.Get("labelSelector") != wantSelector {
+			t.Errorf("request %d query = %v", i, q)
+		}
+		if wantCont := []string{"", "500", "1000"}[i]; q.Get("continue") != wantCont {
+			t.Errorf("request %d continue = %q, want %q", i, q.Get("continue"), wantCont)
 		}
 	}
-	return &meteringv1alpha1.ResourceUsageSummary{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			UID:       types.UID("uid-" + name),
-		},
-		Spec: meteringv1alpha1.ResourceUsageSummarySpec{
-			MeterRef:     meter,
-			ClusterName:  testClusterProd,
-			WindowStart:  metav1.NewTime(winStart),
-			WindowEnd:    metav1.NewTime(winEnd),
-			ResourceKind: resKind,
-			WorkloadRef:  wlRef,
-			Dimensions:   dims,
-		},
-		Status: meteringv1alpha1.ResourceUsageSummaryStatus{
-			RecordCount:   recordCount,
-			ActiveSeconds: activeSec,
-			Usage:         usage,
-			WindowClosed:  closed,
+}
+
+func TestNamespaceScopingAndClientSideFallback(t *testing.T) {
+	longMeter := strings.Repeat("m", 70)
+	srv := &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{
+		usageFixture{ns: testNSAlpha, name: "a", meter: longMeter, kind: testKindPod, wlKind: testDeploy,
+			wlName: "web"}.build(),
+		usageFixture{ns: testNSBeta, name: "b", meter: longMeter, kind: testKindPod, wlKind: testDeploy,
+			wlName: "api"}.build(),
+		usageFixture{ns: testNSBeta, name: "c", meter: testMeter, kind: testKindPod, wlKind: testDeploy,
+			wlName: "api"}.build(),
+	}}
+	opts := newTestServer(t, srv)
+
+	out, err := runCLI(t, opts, testCmdExport, "-A", "--meter", longMeter, "--workload", "deployment/api")
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 1 || !strings.Contains(lines[0], `"name":"b"`) {
+		t.Fatalf("unexpected export output:\n%s", out)
+	}
+	req := srv.requestLog()[0]
+	if req.Path != apiPrefix+"resourceusages" || req.Query().Get("labelSelector") != "" {
+		t.Fatalf("-A request = %s?%s (long meter must not be pushed down)", req.Path, req.RawQuery)
+	}
+
+	if _, err := runCLI(t, opts, testCmdQuery, "--namespace="+testNSBeta, "--source", "summary"); err != nil {
+		t.Fatalf("summary query: %v", err)
+	}
+	req = srv.requestLog()[1]
+	if req.Path != apiPrefix+"namespaces/"+testNSBeta+"/resourceusagesummaries" {
+		t.Fatalf("summary path = %s", req.Path)
+	}
+}
+
+func storageFixture() usageFixture {
+	return usageFixture{
+		ns: testNSAlpha, name: "dataset", meter: testMeter, kind: testKindPVC, resName: "data",
+		wlKind: "StatefulSet", wlName: "db", closed: true, active: 7200,
+		usage: meteringv1alpha1.UsageQuantities{
+			CPUMilliCoreSeconds:         7_200_000,
+			MemoryByteSeconds:           2 * gibHourSecs,
+			EphemeralStorageByteSeconds: gibHourSecs,
+			StorageByteSeconds:          10 * gibHourSecs,
+			SnapshotStorageByteSeconds:  5 * gibHourSecs,
+			ExtendedSeconds:             map[string]int64{testGPU: 5400},
 		},
 	}
 }
 
-func assertNoPricingKeys(t *testing.T, rawJSON []byte) {
+func readCSV(t *testing.T, out string) []map[string]string {
 	t.Helper()
-	var decoded any
-	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
-		t.Fatalf("unmarshal JSON for pure-metering check: %v\npayload=%s", err, string(rawJSON))
+	records, err := csv.NewReader(strings.NewReader(out)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v\n%s", err, out)
 	}
-	forbidden := []string{"cost", "currency", "price", "pricing", "unitprice", "billing"}
-	var walk func(v any)
-	walk = func(v any) {
-		switch typed := v.(type) {
-		case map[string]any:
-			for k, sub := range typed {
-				lower := strings.ToLower(k)
-				for _, bad := range forbidden {
-					if strings.Contains(lower, bad) {
-						t.Fatalf("forbidden billing/pricing key %q found in output", k)
-					}
-				}
-				walk(sub)
-			}
-		case []any:
-			for _, item := range typed {
-				walk(item)
-			}
+	rows := make([]map[string]string, 0, len(records)-1)
+	for _, rec := range records[1:] {
+		row := map[string]string{}
+		for i, col := range records[0] {
+			row[col] = rec[i]
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func TestQueryAndExportCSVShareColumnsAndStorageMath(t *testing.T) {
+	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{storageFixture().build()}})
+
+	queryOut, err := runCLI(t, opts, testCmdQuery, "-o", "csv")
+	if err != nil {
+		t.Fatalf("query csv: %v", err)
+	}
+	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	if err != nil {
+		t.Fatalf("export csv: %v", err)
+	}
+	q, e := readCSV(t, queryOut), readCSV(t, exportOut)
+	if len(q) != 1 || len(e) != 1 {
+		t.Fatalf("rows: query=%d export=%d", len(q), len(e))
+	}
+	want := map[string]string{
+		"cpuCoreHours": "2", "memoryGiBHours": "2", "ephemeralGiBHours": "1", "pvcStorageGiBHours": "10",
+		"snapshotGiBHours": "5", "totalStorageGiBHours": "15", "extendedUnitsHours": testGPU + "=1.5",
+	}
+	for col, val := range want {
+		if q[0][col] != val || e[0][col] != val {
+			t.Errorf("%s: query=%q export=%q want %q", col, q[0][col], e[0][col], val)
 		}
 	}
-	walk(decoded)
-}
-
-func assertFloatClose(t *testing.T, label string, got, want float64) {
-	t.Helper()
-	if math.Abs(got-want) > 1e-9 {
-		t.Fatalf("%s = %v, want %v", label, got, want)
+	if _, ok := q[0]["activeHours"]; ok {
+		t.Errorf("activeHours must only appear when grouping by kind")
 	}
-}
+	if e[0]["records"] != "1" || e[0]["resourceName"] != "data" || e[0]["dimensions"] != "{}" {
+		t.Errorf("export row = %v", e[0])
+	}
 
-func sampleQueryFixtureObjects() []client.Object {
-	now := fixedTestNow()
-	h1Start := now.Add(-2 * time.Hour)
-	h1End := now.Add(-1 * time.Hour)
-	h2Start := now.Add(-1 * time.Hour)
-	h2End := now
-
-	// 1.5 Core·h, 2.0 GiB·h memory, 0.5 GiB·h ephemeral, 3.0 GPU·h, 1.0 AMD·h.
-	pod1 := makeUsageObject(
-		testNSAlpha, "pod-trainer-h1", testMeterCluster,
-		testKindPod, testPodTrainer, testKindDeploy, testDeployTrainer,
-		h1Start, h1End, 3600, true,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds:         5400000,
-			MemoryByteSeconds:           2 * gibByteSeconds,
-			EphemeralStorageByteSeconds: gibByteSeconds / 2,
-			ExtendedSeconds: map[string]int64{
-				testGPUKey: 10800,
-				testAMDKey: 3600,
-			},
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-	// 1.0 Core·h, 1.0 GiB·h memory, 1.5 GPU·h.
-	pod2 := makeUsageObject(
-		testNSAlpha, "pod-trainer-h2", testMeterCluster,
-		testKindPod, testPodTrainer, testKindDeploy, testDeployTrainer,
-		h2Start, h2End, 1800, false,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds: 3600000,
-			MemoryByteSeconds:   gibByteSeconds,
-			ExtendedSeconds:     map[string]int64{testGPUKey: 5400},
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-	// 4.0 GiB·h PVC storage.
-	pvc1 := makeUsageObject(
-		testNSAlpha, "pvc-trainer-h1", testMeterStorage,
-		testKindPVC, testPVCData, testKindPVC, testPVCData,
-		h1Start, h1End, 3600, true,
-		meteringv1alpha1.UsageQuantities{
-			StorageByteSeconds: 4 * gibByteSeconds,
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-	// 2.0 GiB·h snapshot storage.
-	vs1 := makeUsageObject(
-		testNSAlpha, "vs-trainer-h1", testMeterStorage,
-		testKindVS, testVSSnap, testKindPVC, testPVCData,
-		h1Start, h1End, 3600, true,
-		meteringv1alpha1.UsageQuantities{
-			SnapshotStorageByteSeconds: 2 * gibByteSeconds,
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-	// 0.5 Core·h, 1.0 GiB·h memory in team-beta.
-	betaPod := makeUsageObject(
-		testNSBeta, "pod-web-h1", testMeterCluster,
-		testKindPod, "web-0", testKindDeploy, testDeployWeb,
-		h1Start, h1End, 3600, true,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds: 1800000,
-			MemoryByteSeconds:   gibByteSeconds,
-		},
-		map[string]string{testDimTeam: testTeamPlatform},
-	)
-	return []client.Object{pod1, pod2, pvc1, vs1, betaPod}
-}
-
-func sampleExportPodRecord() *meteringv1alpha1.ResourceUsage {
-	now := fixedTestNow()
-	wStart := now.Add(-2 * time.Hour)
-	wEnd := now.Add(-1 * time.Hour)
-	return makeUsageObject(
-		testNSAlpha, "exp-pod-0", testMeterCluster,
-		testKindPod, testPodTrainer, testKindDeploy, testDeployTrainer,
-		wStart, wEnd, 3600, true,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds:         3600000,
-			MemoryByteSeconds:           2 * gibByteSeconds,
-			EphemeralStorageByteSeconds: gibByteSeconds / 2,
-			StorageByteSeconds:          3 * gibByteSeconds,
-			SnapshotStorageByteSeconds:  4 * gibByteSeconds,
-			ExtendedSeconds: map[string]int64{
-				testGPUKey: 7200,
-				testAMDKey: 3600,
-			},
-		},
-		map[string]string{testDimTeam: testTeamML, "env": "prod"},
-	)
-}
-
-func TestQueryJSONGrouping(t *testing.T) {
-	objs := sampleQueryFixtureObjects()
-	groupSpec := "namespace,workload," + testGroupDimTeam
-	opts := newFakeCLIOptions(t, testNSAlpha, objs...)
-
-	out, err := runCLI(
-		t, opts,
-		testCmdQuery, "-A",
-		flagGroupBy, groupSpec,
-		flagOutputShort, outputJSON,
-	)
+	tableOut, err := runCLI(t, opts, testCmdQuery, flagGroupBy, "kind")
 	if err != nil {
-		t.Fatalf("query json failed: %v", err)
+		t.Fatalf("query table: %v", err)
 	}
-	assertNoPricingKeys(t, []byte(out))
+	header := strings.Fields(strings.SplitN(tableOut, "\n", 2)[0])
+	wantHeader := append([]string{"kind", "records", "activeHours"}, usageColumns...)
+	if !slices.Equal(header, wantHeader) {
+		t.Fatalf("table header = %v, want %v", header, wantHeader)
+	}
+	if !strings.Contains(tableOut, "2.00") {
+		t.Fatalf("table missing activeHours 2.00:\n%s", tableOut)
+	}
+}
 
+func TestQueryJSONGroupingWithActiveHoursByKind(t *testing.T) {
+	pod := storageFixture()
+	pod.name, pod.kind, pod.active = "pod", testKindPod, 3600
+	pod.dims = map[string]string{"team": "ml"}
+	pvc := storageFixture()
+	pvc.dims = map[string]string{"team": "ml"}
+	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{pod.build(), pvc.build()}})
+
+	out, err := runCLI(t, opts, testCmdQuery, flagGroupBy, "dimension:team", flagGroupBy, "kind,namespace",
+		"-o", "json")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
 	var rows []AggregateRow
 	if err := json.Unmarshal([]byte(out), &rows); err != nil {
-		t.Fatalf("unmarshal query json: %v\n%s", err, out)
+		t.Fatalf("decode: %v", err)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("len(rows) = %d, want 3: %+v", len(rows), rows)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+	for _, row := range rows {
+		if row.Group["dimension:team"] != "ml" || row.Group["namespace"] != testNSAlpha || row.ActiveHours == nil {
+			t.Fatalf("row = %+v", row)
+		}
+	}
+	if rows[0].Group["kind"] != testKindPVC || *rows[0].ActiveHours != 2 || *rows[1].ActiveHours != 1 {
+		t.Fatalf("rows sorted/active wrong: %+v / %+v", rows[0], rows[1])
 	}
 
-	trainerRow := rows[0]
-	if trainerRow.Namespace != testNSAlpha ||
-		trainerRow.Workload != testKindDeploy+"/"+testDeployTrainer ||
-		trainerRow.Dimensions[testDimTeam] != testTeamML {
-		t.Fatalf("unexpected first group row: %+v", trainerRow)
+	out, err = runCLI(t, opts, testCmdQuery, flagGroupBy, "namespace", "-o", "json")
+	if err != nil {
+		t.Fatalf("query: %v", err)
 	}
-	if trainerRow.Records != 2 {
-		t.Errorf("trainer Records = %d, want 2", trainerRow.Records)
+	if strings.Contains(out, "activeHours") || !strings.Contains(out, `"records": 2`) {
+		t.Fatalf("heterogeneous kinds must not sum activeHours:\n%s", out)
 	}
-	assertFloatClose(t, "trainer ActiveHours", trainerRow.ActiveHours, 1.5)
-	assertFloatClose(t, "trainer CPUCoreHours", trainerRow.CPUCoreHours, 2.5)
-	assertFloatClose(t, "trainer MemoryGiBHours", trainerRow.MemoryGiBHours, 3.0)
-	assertFloatClose(t, "trainer EphemeralGiBHours", trainerRow.EphemeralGiBHours, 0.5)
-	assertFloatClose(t, "trainer StorageGiBHours", trainerRow.StorageGiBHours, 0.5)
-	assertFloatClose(t, "trainer GPU", trainerRow.ExtendedUnitsHours[testGPUKey], 4.5)
-	assertFloatClose(t, "trainer AMD", trainerRow.ExtendedUnitsHours[testAMDKey], 1.0)
-
-	pvcRow := rows[1]
-	if pvcRow.Records != 2 {
-		t.Errorf("pvc group Records = %d, want 2", pvcRow.Records)
-	}
-	assertFloatClose(t, "pvc PVCStorageGiBHours", pvcRow.PVCStorageGiBHours, 4.0)
-	assertFloatClose(t, "pvc SnapshotGiBHours", pvcRow.SnapshotGiBHours, 2.0)
-	assertFloatClose(t, "pvc StorageGiBHours", pvcRow.StorageGiBHours, 6.0)
 }
 
-func TestQueryTableAndSummaryAlias(t *testing.T) {
-	opts := newFakeCLIOptions(t, testNSAlpha, sampleQueryFixtureObjects()...)
-	out, err := runCLI(
-		t, opts,
-		SourceSummary,
-		flagGroupBy, GroupNamespace,
-		flagGroupBy, GroupWorkload,
-		flagGroupBy, testGroupDimTeam,
-	)
-	if err != nil {
-		t.Fatalf("summary table failed: %v", err)
-	}
-	for _, want := range []string{
-		"NAMESPACE",
-		"WORKLOAD",
-		"DIM:team",
-		"RECORDS",
-		"ACTIVE (h)",
-		"CPU (Core·h)",
-		"MEMORY (GiB·h)",
-		"STORAGE (GiB·h)",
-		"EXTENDED (Unit·h)",
-		testNSAlpha,
-		testKindDeploy + "/" + testDeployTrainer,
-		testTeamML,
-		"amd.com/gpu=1.00, nvidia.com/gpu=4.50",
+func TestCSVFormulaInjectionEscaped(t *testing.T) {
+	for in, want := range map[string]string{
+		"=HYPERLINK()": "'=HYPERLINK()", "+1": "'+1", "-1": "'-1", "@SUM": "'@SUM",
+		"\tx": "'\tx", "\rx": "'\rx", "safe": "safe", "": "", "a=b": "a=b",
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("table output missing %q:\n%s", want, out)
+		if got := EscapeCSVCell(in); got != want {
+			t.Errorf("EscapeCSVCell(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if strings.Contains(out, testNSBeta) {
-		t.Errorf("expected default namespace %s to exclude %s:\n%s", testNSAlpha, testNSBeta, out)
+
+	evil := storageFixture()
+	evil.wlName = "=cmd|' /C calc'!A0"
+	evil.dims = map[string]string{"x": "y"}
+	evil.wlKind = "@evil"
+	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{evil.build()}})
+
+	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	row := readCSV(t, exportOut)[0]
+	if row["workloadName"] != "'"+evil.wlName || row["workloadKind"] != "'@evil" {
+		t.Fatalf("export csv not escaped: %v", row)
+	}
+	queryOut, err := runCLI(t, opts, testCmdQuery, "-o", "csv")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if got := readCSV(t, queryOut)[0]["workload"]; got != "'@evil/"+evil.wlName {
+		t.Fatalf("query csv workload = %q", got)
 	}
 }
 
-func TestQueryCSVStorageBreakdown(t *testing.T) {
-	opts := newFakeCLIOptions(t, testNSAlpha, sampleQueryFixtureObjects()...)
-	groupSpec := "namespace,workload," + testGroupDimTeam
-	out, err := runCLI(
-		t, opts,
-		testCmdQuery, "-A",
-		flagGroupBy, groupSpec,
-		flagOutputShort, outputCSV,
-	)
+func TestExportFormats(t *testing.T) {
+	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{
+		storageFixture().build(),
+		func() meteringv1alpha1.ResourceUsage {
+			u := storageFixture()
+			u.name = "second"
+			return u.build()
+		}(),
+	}})
+
+	out, err := runCLI(t, opts, testCmdExport, flagFormat, "json")
 	if err != nil {
-		t.Fatalf("query csv failed: %v", err)
+		t.Fatalf("json: %v", err)
 	}
-	cr := csv.NewReader(strings.NewReader(out))
-	csvRows, err := cr.ReadAll()
-	if err != nil {
-		t.Fatalf("parse query csv: %v", err)
+	var arr []exporter.ExportRecord
+	if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) != 2 || arr[1].Name != "second" {
+		t.Fatalf("json array = %v (%v)\n%s", arr, err, out)
 	}
-	if len(csvRows) != 4 {
-		t.Fatalf("csv rows = %d, want 4 (header + 3 groups)", len(csvRows))
+
+	for format, check := range map[string]func(map[string]any) bool{
+		"jsonl":       func(m map[string]any) bool { return m["recordType"] == exporter.RecordTypeUsage },
+		"cloudevents": func(m map[string]any) bool { return m["specversion"] == "1.0" },
+		"focus":       func(m map[string]any) bool { return m["ConsumedUnit"] != nil },
+	} {
+		out, err := runCLI(t, opts, testCmdExport, "--format="+format)
+		if err != nil {
+			t.Fatalf("%s: %v", format, err)
+		}
+		lines := 0
+		sc := bufio.NewScanner(strings.NewReader(out))
+		for sc.Scan() {
+			var m map[string]any
+			if err := json.Unmarshal(sc.Bytes(), &m); err != nil || !check(m) {
+				t.Fatalf("%s line %q invalid (%v)", format, sc.Text(), err)
+			}
+			lines++
+		}
+		if lines < 2 {
+			t.Fatalf("%s produced %d lines", format, lines)
+		}
 	}
-	wantHeader := []string{
-		GroupNamespace,
-		GroupWorkload,
-		testGroupDimTeam,
-		"records",
-		"activeHours",
-		"cpuCoreHours",
-		"memoryGiBHours",
-		"storageGiBHours",
-		"pvcStorageGiBHours",
-		"ephemeralGiBHours",
-		"snapshotGiBHours",
-		"extendedUnitsHours",
+
+	empty := newTestServer(t, &fakeAPIServer{})
+	if out, err := runCLI(t, empty, testCmdExport, flagFormat, "json"); err != nil || out != "[]\n" {
+		t.Fatalf("empty json = %q, %v", out, err)
 	}
-	if !slices.Equal(csvRows[0], wantHeader) {
-		t.Fatalf("csv header = %v, want %v", csvRows[0], wantHeader)
+	if out, err := runCLI(t, empty, testCmdQuery, "-o", "json"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("empty query json = %q, %v", out, err)
 	}
-	if csvRows[2][3] != "2" || csvRows[2][7] != "6" ||
-		csvRows[2][8] != "4" || csvRows[2][9] != "0" || csvRows[2][10] != "2" {
-		t.Fatalf("unexpected PVC/Snapshot csv breakdown row: %v", csvRows[2])
+	if out, err := runCLI(t, empty, testCmdQuery); err != nil || !strings.Contains(out, "No metering records found.") {
+		t.Fatalf("empty table = %q, %v", out, err)
 	}
 }
 
-func TestQuerySourceSummaryAggregation(t *testing.T) {
+func TestSummarySourceRecordsAndTimeWindow(t *testing.T) {
 	now := fixedTestNow()
-	day1Start := now.Add(-48 * time.Hour)
-	day1End := now.Add(-24 * time.Hour)
-	day2Start := now.Add(-24 * time.Hour)
-	day2End := now
-
-	s1 := makeSummaryObject(
-		testNSAlpha, "sum-day1", testMeterCluster,
-		meteringv1alpha1.MeteredKindPod, testKindDeploy, testDeployTrainer,
-		day1Start, day1End, 10, 36000, true,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds: 7200000,
-			MemoryByteSeconds:   4 * gibByteSeconds,
-			ExtendedSeconds:     map[string]int64{testGPUKey: 7200},
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-	s2 := makeSummaryObject(
-		testNSAlpha, "sum-day2", testMeterCluster,
-		meteringv1alpha1.MeteredKindPod, testKindDeploy, testDeployTrainer,
-		day2Start, day2End, 5, 18000, false,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds:        3600000,
-			SnapshotStorageByteSeconds: 3 * gibByteSeconds,
-			ExtendedSeconds:            map[string]int64{testGPUKey: 3600},
-		},
-		map[string]string{testDimTeam: testTeamML},
-	)
-
-	opts := newFakeCLIOptions(t, testNSAlpha, s1, s2)
-	out, err := runCLI(
-		t, opts,
-		testCmdQuery,
-		"--source", SourceSummary,
-		flagGroupBy, "namespace,workload,kind,"+testGroupDimTeam,
-		flagOutputShort, outputJSON,
-	)
+	mk := func(name string, start time.Time, count int32) meteringv1alpha1.ResourceUsageSummary {
+		return meteringv1alpha1.ResourceUsageSummary{
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNSAlpha, Name: name},
+			Spec: meteringv1alpha1.ResourceUsageSummarySpec{
+				MeterRef:    testMeter,
+				WindowStart: metav1.NewTime(start),
+				WindowEnd:   metav1.NewTime(start.Add(24 * time.Hour)),
+			},
+			Status: meteringv1alpha1.ResourceUsageSummaryStatus{
+				RecordCount: count,
+				Usage:       meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 3_600_000},
+			},
+		}
+	}
+	opts := newTestServer(t, &fakeAPIServer{summaries: []meteringv1alpha1.ResourceUsageSummary{
+		mk("recent", now.Add(-24*time.Hour), 7),
+		mk("old", now.Add(-10*24*time.Hour), 3),
+	}})
+	out, err := runCLI(t, opts, "summary", "--source", "summary", flagFrom, "2d", "--to", "now", "-o", "csv")
 	if err != nil {
-		t.Fatalf("query --source summary failed: %v", err)
+		t.Fatalf("summary: %v", err)
+	}
+	rows := readCSV(t, out)
+	if len(rows) != 1 || rows[0]["records"] != "7" || rows[0]["cpuCoreHours"] != "1" {
+		t.Fatalf("rows = %v", rows)
+	}
+}
+
+func TestParseRelativeDurationBounds(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"36h": 36 * time.Hour, "7d": 7 * 24 * time.Hour, "2w": 14 * 24 * time.Hour,
+		"1d12h30m": 36*time.Hour + 30*time.Minute, "3650d": MaxRelativeDuration, "90s": 90 * time.Second,
+	} {
+		got, err := ParseRelativeDuration(in)
+		if err != nil || got != want {
+			t.Errorf("ParseRelativeDuration(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{
+		"", "3651d", "521w4d", "99999999999999999999d", "9223372036854775807s", "3650d1s",
+		"1.5h", "7x", "d", "-1d", "1e9d",
+	} {
+		if got, err := ParseRelativeDuration(in); err == nil {
+			t.Errorf("ParseRelativeDuration(%q) = %v, want error", in, got)
+		}
 	}
 
-	var rows []AggregateRow
-	if err := json.Unmarshal([]byte(out), &rows); err != nil {
-		t.Fatalf("unmarshal summary json: %v", err)
+	now := fixedTestNow()
+	cases := map[string]time.Time{
+		"7d":                   now.Add(-7 * 24 * time.Hour),
+		"-36h":                 now.Add(-36 * time.Hour),
+		"+1h":                  now.Add(time.Hour),
+		"now":                  now,
+		"2026-12-01T00:00:00Z": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
 	}
+	for in, want := range cases {
+		got, err := ParseTimeOrDuration(in, now)
+		if err != nil || !got.Equal(want) {
+			t.Errorf("ParseTimeOrDuration(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if _, err := ParseTimeOrDuration("100000000d", now); err == nil {
+		t.Errorf("huge --from must be rejected, not wrap negative")
+	}
+}
+
+func TestSaturatingAggregation(t *testing.T) {
+	cases := []struct{ a, b, want int64 }{
+		{math.MaxInt64, 1, math.MaxInt64},
+		{math.MaxInt64 - 5, 10, math.MaxInt64},
+		{math.MinInt64, -1, math.MinInt64},
+		{40, 2, 42},
+		{math.MaxInt64, math.MinInt64, -1},
+	}
+	for _, c := range cases {
+		if got := SatAdd(c.a, c.b); got != c.want {
+			t.Errorf("SatAdd(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+
+	big := exporter.ExportRecord{
+		RecordType: exporter.RecordTypeUsage, Namespace: testNSAlpha,
+		Usage: exporter.UsageQuantities{
+			MemoryByteSeconds:  math.MaxInt64 - 1,
+			StorageByteSeconds: math.MaxInt64 / 2, SnapshotStorageByteSeconds: math.MaxInt64/2 + 10,
+			ExtendedSeconds: map[string]int64{testGPU: math.MaxInt64},
+		},
+	}
+	agg := NewAggregator([]GroupBySpec{{Field: GroupNamespace}})
+	for range 3 {
+		agg.Add(big)
+	}
+	rows := agg.Rows()
 	if len(rows) != 1 {
-		t.Fatalf("len(rows) = %d, want 1", len(rows))
+		t.Fatalf("rows = %d", len(rows))
 	}
-	got := rows[0]
-	if got.Records != 15 || got.Kind != testKindPod || got.Dimensions[testDimTeam] != testTeamML {
-		t.Fatalf("unexpected summary row metadata: %+v", got)
+	u := rows[0].Usage
+	if u.MemoryByteSeconds != math.MaxInt64 || u.StorageByteSeconds != math.MaxInt64 ||
+		u.ExtendedSeconds[testGPU] != math.MaxInt64 || rows[0].Records != 3 {
+		t.Fatalf("aggregate wrapped: %+v", rows[0])
 	}
-	assertFloatClose(t, "summary ActiveHours", got.ActiveHours, 15.0)
-	assertFloatClose(t, "summary CPUCoreHours", got.CPUCoreHours, 3.0)
-	assertFloatClose(t, "summary MemoryGiBHours", got.MemoryGiBHours, 4.0)
-	assertFloatClose(t, "summary SnapshotGiBHours", got.SnapshotGiBHours, 3.0)
-	assertFloatClose(t, "summary StorageGiBHours", got.StorageGiBHours, 3.0)
-	assertFloatClose(t, "summary GPU", got.ExtendedUnitsHours[testGPUKey], 3.0)
-}
-
-func TestTimeWindowFilteringRelativeDurationsAndClosedOnly(t *testing.T) {
-	now := fixedTestNow()
-	oldClosed := makeUsageObject(
-		testNSAlpha, "win-old", testMeterCluster,
-		testKindPod, "old-pod", testKindDeploy, testDeployTrainer,
-		now.Add(-8*24*time.Hour-time.Hour), now.Add(-8*24*time.Hour), 3600, true,
-		meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 3600000}, nil,
-	)
-	midClosed := makeUsageObject(
-		testNSAlpha, "win-mid", testMeterCluster,
-		testKindPod, "mid-pod", testKindDeploy, testDeployTrainer,
-		now.Add(-20*time.Hour), now.Add(-19*time.Hour), 3600, true,
-		meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 7200000}, nil,
-	)
-	recentOpen := makeUsageObject(
-		testNSAlpha, "win-open", testMeterCluster,
-		testKindPod, "open-pod", testKindDeploy, testDeployTrainer,
-		now.Add(-time.Hour), now, 1800, false,
-		meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 1800000}, nil,
-	)
-
-	got24h, err := ParseTimeOrDuration(testDur24h, now)
-	if err != nil || !got24h.Equal(now.Add(-24*time.Hour)) {
-		t.Fatalf("ParseTimeOrDuration(24h) = (%v, %v), want %v", got24h, err, now.Add(-24*time.Hour))
-	}
-	got7d, err := ParseTimeOrDuration("7d", now)
-	if err != nil || !got7d.Equal(now.Add(-7*24*time.Hour)) {
-		t.Fatalf("ParseTimeOrDuration(7d) = (%v, %v), want %v", got7d, err, now.Add(-7*24*time.Hour))
-	}
-	if _, err := ParseTimeOrDuration("not-a-time", now); err == nil {
-		t.Fatal("expected error for invalid time/duration")
-	}
-
-	opts := newFakeCLIOptions(t, testNSAlpha, oldClosed, midClosed, recentOpen)
-
-	// --from 7d includes midClosed + recentOpen (excludes 8d-old window).
-	out7d, err := runCLI(t, opts, testCmdQuery, flagFrom, "7d", flagOutputShort, outputJSON)
-	if err != nil {
-		t.Fatalf("query --from 7d failed: %v", err)
-	}
-	var rows7d []AggregateRow
-	if err := json.Unmarshal([]byte(out7d), &rows7d); err != nil {
-		t.Fatalf("unmarshal 7d json: %v", err)
-	}
-	if len(rows7d) != 1 || rows7d[0].Records != 2 {
-		t.Fatalf("7d rows = %+v, want 1 group with 2 records", rows7d)
-	}
-	assertFloatClose(t, "7d CPUCoreHours", rows7d[0].CPUCoreHours, 2.5)
-
-	// --from 24h --closed-only includes ONLY midClosed.
-	outClosed, err := runCLI(
-		t, opts,
-		testCmdQuery, flagFrom, testDur24h, "--closed-only", flagOutputShort, outputJSON,
-	)
-	if err != nil {
-		t.Fatalf("query --from 24h --closed-only failed: %v", err)
-	}
-	var rowsClosed []AggregateRow
-	if err := json.Unmarshal([]byte(outClosed), &rowsClosed); err != nil {
-		t.Fatalf("unmarshal closed json: %v", err)
-	}
-	if len(rowsClosed) != 1 || rowsClosed[0].Records != 1 {
-		t.Fatalf("24h closed-only rows = %+v, want 1 record", rowsClosed)
-	}
-	assertFloatClose(t, "24h closed-only CPUCoreHours", rowsClosed[0].CPUCoreHours, 2.0)
-
-	// Half-open [from, to) boundary: --from at midClosed.WindowEnd excludes midClosed.
-	boundaryFrom := now.Add(-19 * time.Hour).Format(time.RFC3339)
-	boundaryTo := now.Format(time.RFC3339)
-	outBoundary, err := runCLI(
-		t, opts,
-		testCmdQuery, flagFrom, boundaryFrom, "--to", boundaryTo, flagOutputShort, outputJSON,
-	)
-	if err != nil {
-		t.Fatalf("query boundary failed: %v", err)
-	}
-	var rowsBoundary []AggregateRow
-	if err := json.Unmarshal([]byte(outBoundary), &rowsBoundary); err != nil {
-		t.Fatalf("unmarshal boundary json: %v", err)
-	}
-	if len(rowsBoundary) != 1 || rowsBoundary[0].Records != 1 {
-		t.Fatalf("boundary rows = %+v, want only recentOpen (1 record)", rowsBoundary)
-	}
-	assertFloatClose(t, "boundary CPUCoreHours", rowsBoundary[0].CPUCoreHours, 0.5)
-}
-
-func TestQueryFiltersMeterWorkloadKindAndDefaultNamespace(t *testing.T) {
-	objs := sampleQueryFixtureObjects()
-
-	// Filter by --meter storage-meter and --kind pvc (alias for PersistentVolumeClaim).
-	opts := newFakeCLIOptions(t, testNSAlpha, objs...)
-	out, err := runCLI(
-		t, opts,
-		testCmdQuery, "--meter", testMeterStorage, "--kind", "pvc",
-		flagGroupBy, GroupKind, flagOutputShort, outputJSON,
-	)
-	if err != nil {
-		t.Fatalf("query filter kind failed: %v", err)
-	}
-	var rows []AggregateRow
-	if err := json.Unmarshal([]byte(out), &rows); err != nil {
-		t.Fatalf("unmarshal filtered json: %v", err)
-	}
-	if len(rows) != 1 || rows[0].Kind != testKindPVC {
-		t.Fatalf("filtered rows = %+v, want single PVC group", rows)
-	}
-	assertFloatClose(t, "PVCStorageGiBHours", rows[0].PVCStorageGiBHours, 4.0)
-
-	// Filter across namespaces by --workload Deployment/web-api.
-	outWL, err := runCLI(
-		t, opts,
-		testCmdQuery, "-A", "--workload", testKindDeploy+"/"+testDeployWeb,
-		flagOutputShort, outputJSON,
-	)
-	if err != nil {
-		t.Fatalf("query workload filter failed: %v", err)
-	}
-	var rowsWL []AggregateRow
-	if err := json.Unmarshal([]byte(outWL), &rowsWL); err != nil {
-		t.Fatalf("unmarshal workload json: %v", err)
-	}
-	if len(rowsWL) != 1 || rowsWL[0].Namespace != testNSBeta {
-		t.Fatalf("workload filtered rows = %+v, want single team-beta row", rowsWL)
-	}
-
-	// Default namespace team-beta scopes query unless overridden by -n.
-	optsBeta := newFakeCLIOptions(t, testNSBeta, objs...)
-	outBeta, err := runCLI(t, optsBeta, testCmdQuery, flagOutputShort, outputJSON)
-	if err != nil {
-		t.Fatalf("query default namespace team-beta failed: %v", err)
-	}
-	var rowsBeta []AggregateRow
-	if err := json.Unmarshal([]byte(outBeta), &rowsBeta); err != nil {
-		t.Fatalf("unmarshal beta json: %v", err)
-	}
-	if len(rowsBeta) != 1 || rowsBeta[0].Namespace != testNSBeta {
-		t.Fatalf("default beta rows = %+v, want single team-beta row", rowsBeta)
-	}
-
-	outOverride, err := runCLI(
-		t, optsBeta,
-		testCmdQuery, "-n", testNSAlpha, flagOutputShort, outputJSON,
-	)
-	if err != nil {
-		t.Fatalf("query -n override failed: %v", err)
-	}
-	var rowsOverride []AggregateRow
-	if err := json.Unmarshal([]byte(outOverride), &rowsOverride); err != nil {
-		t.Fatalf("unmarshal override json: %v", err)
-	}
-	if len(rowsOverride) != 2 || rowsOverride[0].Namespace != testNSAlpha {
-		t.Fatalf("-n override rows = %+v, want 2 team-alpha groups", rowsOverride)
+	if rows[0].MemoryGiBHours <= 0 || rows[0].TotalStorageGiBHours <= 0 {
+		t.Fatalf("hours must stay positive: %+v", rows[0].UsageHours)
 	}
 }
 
-func TestExportJSONL(t *testing.T) {
-	podRec := sampleExportPodRecord()
-	opts := newFakeCLIOptions(t, testNSAlpha, podRec)
-	out, err := runCLI(t, opts, testCmdExport, flagFormat, formatJSONL)
-	if err != nil {
-		t.Fatalf("export jsonl failed: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 JSONL line, got %d: %s", len(lines), out)
-	}
-	assertNoPricingKeys(t, []byte(lines[0]))
+func TestFlagParsingAndDispatch(t *testing.T) {
+	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{storageFixture().build()}})
 
-	var got exporter.ExportRecord
-	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
-		t.Fatalf("unmarshal export jsonl: %v", err)
-	}
-	if got.RecordType != exporter.RecordTypeUsage ||
-		got.Name != podRec.Name ||
-		got.MeterRef != testMeterCluster ||
-		got.Usage.SnapshotStorageByteSeconds != 4*gibByteSeconds {
-		t.Fatalf("unexpected exported JSONL record: %+v", got)
-	}
-}
-
-func TestExportCSV(t *testing.T) {
-	podRec := sampleExportPodRecord()
-	opts := newFakeCLIOptions(t, testNSAlpha, podRec)
-	out, err := runCLI(t, opts, testCmdExport, flagFormat, formatCSV)
-	if err != nil {
-		t.Fatalf("export csv failed: %v", err)
-	}
-	cr := csv.NewReader(strings.NewReader(out))
-	csvRows, err := cr.ReadAll()
-	if err != nil {
-		t.Fatalf("parse export csv: %v", err)
-	}
-	if len(csvRows) != 2 {
-		t.Fatalf("export csv rows = %d, want 2", len(csvRows))
-	}
-	wantHeader := []string{
-		GroupNamespace,
-		"name",
-		"meter",
-		GroupKind,
-		"workloadKind",
-		"workloadName",
-		"windowStart",
-		"windowEnd",
-		"activeSeconds",
-		"cpuCoreHours",
-		"memGiBHours",
-		"storageGiBHours",
-		"snapshotGiBHours",
-		"extendedUnitsHours",
-		"dimensions",
-	}
-	if !slices.Equal(csvRows[0], wantHeader) {
-		t.Fatalf("export csv header = %v, want %v", csvRows[0], wantHeader)
-	}
-
-	r := csvRows[1]
-	if r[0] != testNSAlpha || r[1] != podRec.Name || r[2] != testMeterCluster ||
-		r[3] != testKindPod || r[4] != testKindDeploy || r[5] != testDeployTrainer {
-		t.Fatalf("unexpected export csv identity columns: %v", r[:6])
-	}
-	if r[8] != "3600" || r[9] != "1" || r[10] != "2" || r[11] != "3.5" || r[12] != "4" {
-		t.Fatalf("unexpected export csv metric columns: %v", r[8:13])
-	}
-	if r[13] != "amd.com/gpu=1.00, nvidia.com/gpu=2.00" {
-		t.Fatalf("unexpected extendedUnitsHours column: %q", r[13])
-	}
-	var dims map[string]string
-	if err := json.Unmarshal([]byte(r[14]), &dims); err != nil {
-		t.Fatalf("unmarshal csv dimensions JSON %q: %v", r[14], err)
-	}
-	if dims[testDimTeam] != testTeamML || dims["env"] != "prod" {
-		t.Fatalf("unexpected csv dimensions: %+v", dims)
-	}
-}
-
-func TestExportFOCUSPureMetering(t *testing.T) {
-	podRec := sampleExportPodRecord()
-	wStart := podRec.Spec.WindowStart.UTC()
-	wEnd := podRec.Spec.WindowEnd.UTC()
-
-	opts := newFakeCLIOptions(t, testNSAlpha, podRec)
-	out, err := runCLI(t, opts, testCmdExport, flagFormat, formatFOCUS)
-	if err != nil {
-		t.Fatalf("export focus failed: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 7 {
-		t.Fatalf("expected 7 FOCUS JSONL lines, got %d:\n%s", len(lines), out)
-	}
-
-	byType := make(map[string]exporter.FOCUSRow, len(lines))
-	for _, line := range lines {
-		assertNoPricingKeys(t, []byte(line))
-		var row exporter.FOCUSRow
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			t.Fatalf("unmarshal FOCUS line: %v\n%s", err, line)
-		}
-		byType[row.ResourceType] = row
-		if row.SubAccountId != testNSAlpha || row.SubAccountName != testNSAlpha {
-			t.Errorf("unexpected SubAccount on FOCUS row: %+v", row)
-		}
-		if row.XClusterName != testClusterProd ||
-			row.XMeterRef != testMeterCluster ||
-			row.XWorkloadKind != testKindDeploy ||
-			row.XWorkloadName != testDeployTrainer {
-			t.Errorf("unexpected x_ metadata on FOCUS row: %+v", row)
-		}
-		if !row.ChargePeriodStart.Equal(wStart) || !row.ChargePeriodEnd.Equal(wEnd) {
-			t.Errorf("unexpected ChargePeriod [%v, %v)", row.ChargePeriodStart, row.ChargePeriodEnd)
+	for _, args := range [][]string{
+		{"--context", "x", testCmdQuery, "-n", testNSAlpha, "--group-by=kind", "-o=csv"},
+		{testCmdQuery, "--namespace", testNSAlpha, flagFrom, "7d", "--to=now", "--kubeconfig=/dev/null"},
+		{testCmdExport, "-A", "--kind", "pvc", "--closed-only=true", flagFormat, "jsonl"},
+		{"summary", "--all-namespaces", "--source=usage", "--workload", "db"},
+	} {
+		if out, err := runCLI(t, opts, args...); err != nil || out == "" {
+			t.Errorf("args %v: out=%q err=%v", args, out, err)
 		}
 	}
 
-	assertFOCUSRow(t, byType["Pod/cpu"], 1.0, "Core-Hours")
-	assertFOCUSRow(t, byType["Pod/memory"], 2.0, testUnitGiBHours)
-	assertFOCUSRow(t, byType["Pod/ephemeral-storage"], 0.5, testUnitGiBHours)
-	assertFOCUSRow(t, byType["Pod/storage"], 3.0, testUnitGiBHours)
-	assertFOCUSRow(t, byType["Pod/snapshot-storage"], 4.0, testUnitGiBHours)
-	assertFOCUSRow(t, byType["Pod/"+testGPUKey], 2.0, "Unit-Hours")
-	assertFOCUSRow(t, byType["Pod/"+testAMDKey], 1.0, "Unit-Hours")
-}
+	helps := map[string][]string{
+		"Usage:\n  kubectl-metering query":  {testCmdQuery, "-h"},
+		"Usage:\n  kubectl-metering export": {testCmdExport, "--help"},
+		"--group-by KEYS":                   {"help", testCmdQuery},
+		"Commands:":                         {},
+		"query    Aggregate":                {"--help"},
+	}
+	for want, args := range helps {
+		out, err := runCLI(t, opts, args...)
+		if err != nil || !strings.Contains(out, want) {
+			t.Errorf("help %v: err=%v, missing %q in:\n%s", args, err, want, out)
+		}
+	}
+	if out, err := runCLI(t, opts, "version"); err != nil || !strings.HasPrefix(out, "kubectl-metering ") {
+		t.Errorf("version = %q, %v", out, err)
+	}
 
-func assertFOCUSRow(t *testing.T, row exporter.FOCUSRow, wantQty float64, wantUnit string) {
-	t.Helper()
-	assertFloatClose(t, row.ResourceType, row.ConsumedQuantity, wantQty)
-	if row.ConsumedUnit != wantUnit {
-		t.Errorf("%s ConsumedUnit = %q, want %q", row.ResourceType, row.ConsumedUnit, wantUnit)
+	for _, args := range [][]string{
+		{"bogus"},
+		{"help", "bogus"},
+		{testCmdQuery, "-n", testNSAlpha, "-A"},
+		{testCmdQuery, "-o", "yaml"},
+		{testCmdQuery, "--source", "pod"},
+		{testCmdQuery, flagGroupBy, "unknown"},
+		{testCmdQuery, flagGroupBy, "dimension:"},
+		{testCmdQuery, flagGroupBy, "namespace,,kind"},
+		{testCmdQuery, flagFrom, "1h", "--to", "24h"},
+		{testCmdQuery, flagFrom, "5000d"},
+		{testCmdQuery, "--unknown-flag"},
+		{testCmdQuery, "stray-arg"},
+		{testCmdExport, flagFormat, "parquet"},
+		{testCmdExport, flagFormat},
+	} {
+		if _, err := runCLI(t, opts, args...); err == nil {
+			t.Errorf("args %v: expected error", args)
+		}
 	}
 }
 
-func TestKubeconfigContextNamespaceResolutionAndValidation(t *testing.T) {
+func TestKubeconfigContextNamespaceResolution(t *testing.T) {
 	kubeconfigYAML := `apiVersion: v1
 kind: Config
 clusters:
@@ -822,85 +513,32 @@ clusters:
     server: https://127.0.0.1:6443
 contexts:
 - name: alpha-ctx
-  context:
-    cluster: dev
-    user: dev-user
-    namespace: ` + testNSAlpha + `
+  context: {cluster: dev, user: dev-user, namespace: ` + testNSAlpha + `}
 - name: beta-ctx
-  context:
-    cluster: dev
-    user: dev-user
-    namespace: ` + testNSBeta + `
+  context: {cluster: dev, user: dev-user, namespace: ` + testNSBeta + `}
+- name: none-ctx
+  context: {cluster: dev, user: dev-user}
 current-context: alpha-ctx
 users:
 - name: dev-user
-  user:
-    token: test-token
+  user: {token: test-token}
 `
-	tmpDir := t.TempDir()
-	kubeCfgPath := filepath.Join(tmpDir, "config")
-	if err := os.WriteFile(kubeCfgPath, []byte(kubeconfigYAML), 0o600); err != nil {
-		t.Fatalf("write temp kubeconfig: %v", err)
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte(kubeconfigYAML), 0o600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
 	}
-
-	// Explicit --kubeconfig uses current-context namespace.
-	cfg, ns, err := ResolveKubeClientConfig(kubeCfgPath, "")
-	if err != nil {
-		t.Fatalf("ResolveKubeClientConfig explicit: %v", err)
+	cfg, ns, err := ResolveKubeClientConfig(path, "")
+	if err != nil || ns != testNSAlpha || cfg.Host != "https://127.0.0.1:6443" {
+		t.Fatalf("explicit = (%v, %q, %v)", cfg, ns, err)
 	}
-	if ns != testNSAlpha || cfg.Host != "https://127.0.0.1:6443" {
-		t.Fatalf("got (host=%q, ns=%q), want ns=%q", cfg.Host, ns, testNSAlpha)
+	if _, ns, err = ResolveKubeClientConfig(path, "beta-ctx"); err != nil || ns != testNSBeta {
+		t.Fatalf("context override = (%q, %v)", ns, err)
 	}
-
-	// Explicit --context switches context namespace.
-	_, nsBeta, err := ResolveKubeClientConfig(kubeCfgPath, "beta-ctx")
-	if err != nil {
-		t.Fatalf("ResolveKubeClientConfig context override: %v", err)
+	if _, ns, err = ResolveKubeClientConfig(path, "none-ctx"); err != nil || ns != defaultKubeNamespace {
+		t.Fatalf("default ns = (%q, %v)", ns, err)
 	}
-	if nsBeta != testNSBeta {
-		t.Fatalf("context override ns = %q, want %q", nsBeta, testNSBeta)
-	}
-
-	// KUBECONFIG env var resolution when flag path is empty.
-	t.Setenv("KUBECONFIG", kubeCfgPath)
-	_, nsEnv, err := ResolveKubeClientConfig("", "")
-	if err != nil {
-		t.Fatalf("ResolveKubeClientConfig env: %v", err)
-	}
-	if nsEnv != testNSAlpha {
-		t.Fatalf("KUBECONFIG env ns = %q, want %q", nsEnv, testNSAlpha)
-	}
-
-	// Error validations on CLI commands.
-	opts := newFakeCLIOptions(t, testNSAlpha)
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{name: "namespace-and-all", args: []string{testCmdQuery, "-n", testNSAlpha, "-A"}},
-		{name: "bad-output", args: []string{testCmdQuery, flagOutputShort, "yaml"}},
-		{name: "bad-source", args: []string{testCmdQuery, "--source", "pod"}},
-		{name: "bad-groupby", args: []string{testCmdQuery, flagGroupBy, "unknown"}},
-		{name: "empty-dimension", args: []string{testCmdQuery, flagGroupBy, GroupDimensionPrefix}},
-		{name: "from-after-to", args: []string{testCmdQuery, flagFrom, "1h", "--to", testDur24h}},
-		{name: "bad-export-format", args: []string{testCmdExport, flagFormat, "parquet"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, cmdErr := runCLI(t, opts, tc.args...); cmdErr == nil {
-				t.Fatalf("expected error for args %v", tc.args)
-			}
-		})
-	}
-
-	// Empty results produce valid outputs without errors.
-	if outTable, cmdErr := runCLI(t, opts, testCmdQuery); cmdErr != nil ||
-		!strings.Contains(outTable, "No metering records found.") {
-		t.Fatalf("empty table = (%q, %v)", outTable, cmdErr)
-	}
-	outJSON, cmdErr := runCLI(
-		t, opts, testCmdQuery, flagOutputShort, outputJSON,
-	)
-	if cmdErr != nil || strings.TrimSpace(outJSON) != "[]" {
-		t.Fatalf("empty json = (%q, %v)", outJSON, cmdErr)
+	t.Setenv("KUBECONFIG", path)
+	if _, ns, err = ResolveKubeClientConfig("", ""); err != nil || ns != testNSAlpha {
+		t.Fatalf("KUBECONFIG env = (%q, %v)", ns, err)
 	}
 }

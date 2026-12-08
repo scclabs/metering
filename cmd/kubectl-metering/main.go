@@ -17,16 +17,20 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
-	// Import Kubernetes client auth plugins (OIDC, GCP, Azure, etc.) for kubectl plugin execution.
+	// Kubeconfig auth plugins (OIDC, GCP, Azure, exec) for desktop kubectl plugin use only.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"github.com/scclabs/metering/pkg/cli"
 )
 
 func main() {
-	if err := cli.NewRootCommand().Execute(); err != nil {
-		os.Exit(1)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := cli.Main(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
 }
