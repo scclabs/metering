@@ -57,6 +57,7 @@ var features = []feature{
 	{name: "services", group: "", resource: "services", defaultOn: true},
 	{name: "quotas", group: "", resource: "resourcequotas", defaultOn: true},
 	{name: "dra", group: "resource.k8s.io", resource: "resourceclaims", defaultOn: true},
+	{name: "devbox", group: "devbox.scclabs.dev", resource: "devboxes", defaultOn: true},
 	{name: "snapshots", group: "snapshot.storage.k8s.io", resource: "volumesnapshots", defaultOn: false,
 		fallbackRP: rbacv1.PolicyRule{
 			APIGroups: []string{"snapshot.storage.k8s.io"},

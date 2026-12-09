@@ -97,6 +97,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `rbac.features.services` | `true` | 授予 `services` get/list/watch（LoadBalancer 计量） |
 | `rbac.features.quotas` | `true` | 授予 `resourcequotas` get/list/watch（ResourceQuota 计量） |
 | `rbac.features.dra` | `true` | 授予 `resource.k8s.io` `resourceclaims` get（DRA 计量） |
+| `rbac.features.devbox` | `true` | 授予 `devbox.scclabs.dev` `devboxes` get/list/watch（DevBox 根负载归属解析） |
 | `rbac.features.snapshots` | `false` | 授予 `snapshot.storage.k8s.io` `volumesnapshots` get/list/watch（VolumeSnapshot 计量） |
 | `rbac.helpers.enabled` | `false` | 安装辅助 ClusterRole：`resourcemeter` admin/editor/viewer 与账本 admin/viewer（租户对账本只读） |
 | `rbac.extraRules` | `[]` | 追加到 ClusterRole 的规则（如多层自定义属主 CRD 的 `get` 权限） |
