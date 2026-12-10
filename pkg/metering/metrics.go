@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
@@ -292,33 +291,41 @@ var (
 // metricGuardRecycle is the minimum interval between cardinality guard resets once the cap is hit.
 const metricGuardRecycle = time.Hour
 
-func init() {
-	ctrlmetrics.Registry.MustRegister(
-		TenantResourceUsageTotal,
-		OpenWindowsGauge,
-		WindowsSealedTotal,
-		RecordsExpiredTotal,
-		TrackedResourcesGauge,
-		DeletedBufferEvictionsTotal,
-		MetricCardinalityOverflowTotal,
-		ReconcileDurationSeconds,
-		ExportTotal,
-		ExportDurationSeconds,
-		RollupSummariesTotal,
-		EngineSealDurationSeconds,
-		LedgerWritesTotal,
-		ExportQueueDepth,
-		ExportDroppedTotal,
-		UsageSaturatedTotal,
-		RollupCardinalityOverflowTotal,
-		ExportSpillDroppedTotal,
-		ExportSpillBytesGauge,
-		WindowManifestsTotal,
-		DryRunEstimatedRecordsTotal,
-		ShardActiveSlotsGauge,
-		ShardTopNamespaceRatioGauge,
-		ShardSealLagSecondsGauge,
-	)
+var registerOnce sync.Once
+
+// RegisterMetrics registers all metering Prometheus collectors with reg (idempotent).
+func RegisterMetrics(reg prometheus.Registerer) {
+	if reg == nil {
+		return
+	}
+	registerOnce.Do(func() {
+		reg.MustRegister(
+			TenantResourceUsageTotal,
+			OpenWindowsGauge,
+			WindowsSealedTotal,
+			RecordsExpiredTotal,
+			TrackedResourcesGauge,
+			DeletedBufferEvictionsTotal,
+			MetricCardinalityOverflowTotal,
+			ReconcileDurationSeconds,
+			ExportTotal,
+			ExportDurationSeconds,
+			RollupSummariesTotal,
+			EngineSealDurationSeconds,
+			LedgerWritesTotal,
+			ExportQueueDepth,
+			ExportDroppedTotal,
+			UsageSaturatedTotal,
+			RollupCardinalityOverflowTotal,
+			ExportSpillDroppedTotal,
+			ExportSpillBytesGauge,
+			WindowManifestsTotal,
+			DryRunEstimatedRecordsTotal,
+			ShardActiveSlotsGauge,
+			ShardTopNamespaceRatioGauge,
+			ShardSealLagSecondsGauge,
+		)
+	})
 }
 
 func sanitizeClusterLabel(cluster string) string {

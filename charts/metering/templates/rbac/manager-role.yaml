@@ -116,16 +116,6 @@ rules:
   verbs:
   - get
 {{- end }}
-{{- if dig "devbox" true $features }}
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  verbs:
-  - get
-  - list
-  - watch
-{{- end }}
 {{- if dig "snapshots" false $features }}
 - apiGroups:
   - snapshot.storage.k8s.io

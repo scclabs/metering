@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -211,13 +212,19 @@ func (s *S3Sink) targetURL(key string) *url.URL {
 	return &target
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
+		return zw
+	},
+}
+
 func gzipBytes(payload []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.Grow(len(payload) / 4)
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	defer gzipWriterPool.Put(zw)
 	if _, err := zw.Write(payload); err != nil {
 		return nil, err
 	}

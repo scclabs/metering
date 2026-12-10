@@ -20,12 +20,11 @@ import (
 	"context"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var podMetricsListGVK = schema.GroupVersionKind{
@@ -34,52 +33,70 @@ var podMetricsListGVK = schema.GroupVersionKind{
 	Kind:    "PodMetricsList",
 }
 
-// runPeakObserver periodically samples metrics.k8s.io/v1beta1 PodMetrics (when enabled) and
-// records per-Pod peak CPU/Memory values into matching memory slots. Missing Metrics Server or
-// RBAC errors degrade silently so deterministic request-based metering is never impacted.
+const (
+	peakMetricsPageSize = 500
+	maxPeakBackoff      = 10 * time.Minute
+)
+
+// runPeakObserver periodically samples metrics.k8s.io/v1beta1 PodMetrics (when enabled) using
+// paginated list calls and writes peaks directly into the engine's Pod name index (zero Pod Get calls).
+// Missing Metrics Server or RBAC errors back off silently without impacting request-based metering.
 func (m *Metering) runPeakObserver(ctx context.Context) {
-	t := time.NewTicker(m.opts.PeakSampleInterval)
-	defer t.Stop()
+	interval := m.opts.PeakSampleInterval
+	cur := interval
+	timer := time.NewTimer(cur)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			m.samplePodPeaks(ctx)
+		case <-timer.C:
+			if m.samplePodPeaks(ctx) {
+				cur = interval
+			} else {
+				cur = min(cur*2, maxPeakBackoff)
+			}
+			timer.Reset(cur)
 		}
 	}
 }
 
-func (m *Metering) samplePodPeaks(ctx context.Context) {
+func (m *Metering) samplePodPeaks(ctx context.Context) bool {
 	states := m.readyStates()
 	if len(states) == 0 {
-		return
+		return true
 	}
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(podMetricsListGVK)
-	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := m.reader.List(sctx, list); err != nil {
-		ctrl.LoggerFrom(ctx).V(2).Info("peak usage metrics unavailable; skipping sample", "error", err.Error())
-		return
-	}
-	for i := range list.Items {
-		pm := &list.Items[i]
-		ns := pm.GetNamespace()
-		if !m.ownsNamespace(ns) {
-			continue
+	for cont := ""; ; {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(podMetricsListGVK)
+		opts := []client.ListOption{client.Limit(peakMetricsPageSize)}
+		if cont != "" {
+			opts = append(opts, client.Continue(cont))
 		}
-		cpuMilli, memBytes := extractPodMetricsTotals(pm.Object)
-		if cpuMilli <= 0 && memBytes <= 0 {
-			continue
+		if err := m.reader.List(sctx, list, opts...); err != nil {
+			ctrl.LoggerFrom(ctx).V(2).Info("peak usage metrics unavailable; backing off", "error", err.Error())
+			return false
 		}
-		var pod corev1.Pod
-		if err := m.client.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.GetName()}, &pod); err != nil {
-			continue
+		for i := range list.Items {
+			pm := &list.Items[i]
+			ns := pm.GetNamespace()
+			if !m.ownsNamespace(ns) {
+				continue
+			}
+			cpuMilli, memBytes := extractPodMetricsTotals(pm.Object)
+			if cpuMilli <= 0 && memBytes <= 0 {
+				continue
+			}
+			name := pm.GetName()
+			for _, s := range states {
+				s.engine.RecordPeakByName(ns, name, cpuMilli, memBytes)
+			}
 		}
-		uid := string(pod.UID)
-		for _, s := range states {
-			s.engine.RecordPeak(uid, cpuMilli, memBytes)
+		cont = list.GetContinue()
+		if cont == "" {
+			return true
 		}
 	}
 }

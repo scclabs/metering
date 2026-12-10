@@ -502,6 +502,32 @@ func (e *ExportSpec) HasSinks() bool {
 	return e.Webhook != nil || e.S3 != nil || e.File != nil || e.OTLP != nil || e.Kafka != nil || len(e.Sinks) > 0
 }
 
+// NormalizedSinks returns the unified list of named export sinks, normalizing legacy top-level
+// single-sink fields (webhook, s3, file, otlp, kafka) into NamedExportSinkSpec entries before sinks[].
+func (e *ExportSpec) NormalizedSinks() []NamedExportSinkSpec {
+	if e == nil {
+		return nil
+	}
+	out := make([]NamedExportSinkSpec, 0, len(e.Sinks)+5)
+	if e.Webhook != nil {
+		out = append(out, NamedExportSinkSpec{Name: "webhook", Webhook: e.Webhook})
+	}
+	if e.S3 != nil {
+		out = append(out, NamedExportSinkSpec{Name: "s3", S3: e.S3})
+	}
+	if e.File != nil {
+		out = append(out, NamedExportSinkSpec{Name: "file", File: e.File})
+	}
+	if e.OTLP != nil {
+		out = append(out, NamedExportSinkSpec{Name: "otlp", OTLP: e.OTLP})
+	}
+	if e.Kafka != nil {
+		out = append(out, NamedExportSinkSpec{Name: "kafka", Kafka: e.Kafka})
+	}
+	out = append(out, e.Sinks...)
+	return out
+}
+
 // EffectiveRequireExportBeforeDelete returns true when HasSinks() and RequireExportBeforeDelete is nil,
 // or returns *RequireExportBeforeDelete when explicitly set.
 func (e *ExportSpec) EffectiveRequireExportBeforeDelete() bool {

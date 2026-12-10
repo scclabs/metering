@@ -33,7 +33,7 @@ func TestRollupCardinalityCapAndOverflow(t *testing.T) {
 	s := &meterState{
 		name:     meterRef,
 		pending:  map[string]metering.RollupContribution{},
-		nsGroups: map[string]map[string]struct{}{},
+		nsGroups: map[int64]map[string]map[string]struct{}{},
 	}
 	bucket := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	c1 := metering.RollupContribution{
@@ -79,10 +79,14 @@ func TestExtractPodMetricsTotals(t *testing.T) {
 }
 
 func TestNeedsNodeTopologyBuiltins(t *testing.T) {
-	if needsNodeTopologyBuiltins([]string{metering.DimensionSchedulerName}) {
+	if metering.NeedsNodeLabels(meteringv1alpha1.DimensionExtractorSpec{
+		BuiltinFields: []string{metering.DimensionSchedulerName},
+	}) {
 		t.Fatalf("schedulerName should not require node lookup")
 	}
-	if !needsNodeTopologyBuiltins([]string{metering.DimensionTopologyZone}) {
+	if !metering.NeedsNodeLabels(meteringv1alpha1.DimensionExtractorSpec{
+		BuiltinFields: []string{metering.DimensionTopologyZone},
+	}) {
 		t.Fatalf("topologyZone should require node lookup")
 	}
 	_ = meteringv1alpha1.MeteredKindGateway

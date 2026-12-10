@@ -137,9 +137,8 @@ func FromResourceUsageSummary(s *meteringv1alpha1.ResourceUsageSummary, clusterF
 	return rec
 }
 
-// BuildSinksFromExportSpec validates spec against policy and builds the configured sinks in the
-// fixed order webhook, s3, file. Referenced Secrets are resolved through resolve. All errors are
-// *ExportError values (class config or credentials).
+// BuildSinksFromExportSpec validates spec against policy and builds all configured sinks
+// through ExportSpec.NormalizedSinks(). Referenced Secrets are resolved through resolve.
 func BuildSinksFromExportSpec(
 	ctx context.Context,
 	spec *meteringv1alpha1.ExportSpec,
@@ -149,44 +148,10 @@ func BuildSinksFromExportSpec(
 	if spec == nil {
 		return nil, nil
 	}
-	var sinks []Sink
-	if spec.Webhook != nil {
-		sink, err := buildWebhookSink(ctx, spec.Webhook, resolve, policy)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, sink)
-	}
-	if spec.S3 != nil {
-		sink, err := buildS3Sink(ctx, spec.S3, resolve, policy)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, sink)
-	}
-	if spec.File != nil {
-		sink, err := buildFileSink(spec.File, policy)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, sink)
-	}
-	if spec.OTLP != nil {
-		sink, err := buildOTLPSink(ctx, SinkOTLP, spec.OTLP, resolve, policy)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, sink)
-	}
-	if spec.Kafka != nil {
-		sink, err := buildKafkaSink(ctx, SinkKafka, spec.Kafka, resolve, policy)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, sink)
-	}
-	for i := range spec.Sinks {
-		ns := &spec.Sinks[i]
+	normalized := spec.NormalizedSinks()
+	sinks := make([]Sink, 0, len(normalized))
+	for i := range normalized {
+		ns := &normalized[i]
 		name := strings.TrimSpace(ns.Name)
 		if name == "" {
 			return nil, configError("sinks", "named sink requires a non-empty name")
@@ -203,14 +168,21 @@ func BuildSinksFromExportSpec(
 		case ns.OTLP != nil:
 			inner, err = buildOTLPSink(ctx, name, ns.OTLP, resolve, policy)
 		case ns.Kafka != nil:
-			inner, err = buildKafkaSink(ctx, name, ns.Kafka, resolve, policy)
+			kb := getKafkaSinkBuilder()
+			if kb == nil {
+				return nil, configError(name, "kafka sink plugin is not registered in this binary")
+			}
+			inner, err = kb(ctx, name, ns.Kafka, resolve, policy)
 		default:
 			return nil, configError(name, "named sink must configure one of webhook, s3, file, otlp, or kafka")
 		}
 		if err != nil {
 			return nil, err
 		}
-		sinks = append(sinks, NewFilteredSink(name, inner, ns.RecordTypes))
+		if len(ns.RecordTypes) > 0 || name != inner.Name() {
+			inner = NewFilteredSink(name, inner, ns.RecordTypes)
+		}
+		sinks = append(sinks, inner)
 	}
 	return sinks, nil
 }
@@ -513,6 +485,7 @@ var (
 		"authorization": {}, "proxy-authorization": {}, "cookie": {}, "set-cookie": {}, "host": {},
 		"x-metering-signature": {}, "x-forwarded-for": {}, "x-forwarded-host": {},
 		"content-length": {}, "transfer-encoding": {}, "connection": {}, "upgrade": {}, "te": {},
+		"content-type": {}, "content-encoding": {}, "content-md5": {}, "accept-encoding": {},
 	}
 	deniedHeaderPrefixes = []string{"metadata", "x-amz-", "x-aws-", "x-google-"}
 )

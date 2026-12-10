@@ -169,6 +169,21 @@ func AppendNodeTopologyBuiltinFields(dst map[string]string, nodeLabels map[strin
 	return dst
 }
 
+// NeedsNodeLabels reports whether the dimension extractor references any node label or
+// node-derived built-in topology field (topologyZone, topologyRegion, instanceType, arch).
+func NeedsNodeLabels(spec meteringv1alpha1.DimensionExtractorSpec) bool {
+	if len(spec.NodeLabels) > 0 {
+		return true
+	}
+	for _, f := range spec.BuiltinFields {
+		switch strings.TrimSpace(f) {
+		case DimensionTopologyZone, DimensionTopologyRegion, DimensionInstanceType, DimensionArch:
+			return true
+		}
+	}
+	return false
+}
+
 // AppendDRABuiltinFields populates the draDeviceClasses built-in field from resolved DRA claims.
 func AppendDRABuiltinFields(dst map[string]string, claims []DRAClaimAllocation) map[string]string {
 	if len(claims) == 0 {

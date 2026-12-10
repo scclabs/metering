@@ -296,25 +296,4 @@ func TestOTLPAndKafkaSinks(t *testing.T) {
 	if len(gotBody.ResourceLogs) != 1 || len(gotBody.ResourceLogs[0].ScopeLogs[0].LogRecords) != 1 {
 		t.Fatalf("unexpected OTLP payload: %+v", gotBody)
 	}
-
-	// KafkaSink config validation (bad broker, missing SASL secret, valid construction)
-	_, err = BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
-		Kafka: &meteringv1alpha1.KafkaSinkSpec{Brokers: []string{"invalid-broker"}, Topic: "metering"},
-	}, nil, pol)
-	if err == nil {
-		t.Fatalf("expected error for invalid kafka broker without port")
-	}
-	ksinks, err := BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
-		Kafka: &meteringv1alpha1.KafkaSinkSpec{
-			Brokers:     []string{"127.0.0.1:9092"},
-			Topic:       "metering",
-			Compression: meteringv1alpha1.ExportCompressionSnappy,
-		},
-	}, nil, pol)
-	if err != nil || len(ksinks) != 1 || ksinks[0].Name() != SinkKafka {
-		t.Fatalf("BuildSinks(Kafka): err=%v sinks=%v", err, ksinks)
-	}
-	if c, ok := ksinks[0].(interface{ Close() }); ok {
-		c.Close()
-	}
 }

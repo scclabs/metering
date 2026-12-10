@@ -28,10 +28,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// ObjectGetter fetches a Kubernetes object by key into obj (e.g. *unstructured.Unstructured or
+// *metav1.PartialObjectMetadata), decoupling pkg/metering from controller-runtime.
+type ObjectGetter func(ctx context.Context, key types.NamespacedName, obj runtime.Object) error
 
 const (
 	resourceClaimAPIGroup        = "resource.k8s.io"
@@ -129,11 +133,14 @@ func (c *LookupCache[V]) Put(key string, val V, ok bool, now time.Time) {
 // Missing, forbidden and unserved claims are cached negatively and skipped.
 func ResolvePodDRAClaims(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	cache *LookupCache[[]DRAClaimAllocation],
 	pod *corev1.Pod,
 	now time.Time,
 ) ([]DRAClaimAllocation, error) {
+	if get == nil {
+		return nil, nil
+	}
 	var out []DRAClaimAllocation
 	for _, name := range collectPodResourceClaimNames(pod) {
 		key := pod.Namespace + "/" + name
@@ -143,7 +150,7 @@ func ResolvePodDRAClaims(
 			}
 			continue
 		}
-		claim, err := fetchResourceClaim(ctx, reader, pod.Namespace, name)
+		claim, err := fetchResourceClaim(ctx, get, pod.Namespace, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || meta.IsNoMatchError(err) {
 				cache.Put(key, nil, false, now)
@@ -168,13 +175,13 @@ func ResolvePodDRAClaims(
 // LookupPVCreationTime returns the creation time of the bound PersistentVolume (cached, including misses).
 func LookupPVCreationTime(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	cache *LookupCache[time.Time],
 	pvName string,
 	now time.Time,
 ) *time.Time {
 	pvName = strings.TrimSpace(pvName)
-	if pvName == "" {
+	if pvName == "" || get == nil {
 		return nil
 	}
 	if v, ok, hit := cache.Get(pvName, now); hit {
@@ -185,7 +192,7 @@ func LookupPVCreationTime(
 	}
 	pv := &metav1.PartialObjectMetadata{}
 	pv.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PersistentVolume"))
-	if err := reader.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil || pv.CreationTimestamp.IsZero() {
+	if err := get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil || pv.CreationTimestamp.IsZero() {
 		if err == nil || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			cache.Put(pvName, time.Time{}, false, now)
 		}
@@ -353,7 +360,7 @@ func collectPodResourceClaimNames(pod *corev1.Pod) []string {
 
 func fetchResourceClaim(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	namespace, name string,
 ) (*unstructured.Unstructured, error) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
@@ -364,7 +371,7 @@ func fetchResourceClaim(
 			Version: version,
 			Kind:    resourceClaimKind,
 		})
-		err := reader.Get(ctx, key, claim)
+		err := get(ctx, key, claim)
 		if err == nil {
 			return claim, nil
 		}

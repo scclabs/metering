@@ -426,3 +426,85 @@ func TestChartCRDsInSync(t *testing.T) {
 		}
 	}
 }
+
+// (e) Architecture decoupling & least-privilege RBAC gates:
+//   - pkg/metering must never import controller-runtime;
+//   - pkg/exporter core and pkg/cli must never import franz-go or controller-runtime;
+//   - ClusterRole in config/rbac/role.yaml must never grant secrets or private external CRDs.
+func TestArchitectureDecouplingGates(t *testing.T) {
+	checkDir := func(dir string, forbidden []string) {
+		files, err := filepath.Glob(filepath.Join(repoRoot, dir, "*.go"))
+		if err != nil {
+			t.Fatalf("glob %s: %v", dir, err)
+		}
+		fset := token.NewFileSet()
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			af, err := parser.ParseFile(fset, f, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("parse %s: %v", f, err)
+			}
+			for _, imp := range af.Imports {
+				p, _ := strconv.Unquote(imp.Path.Value)
+				for _, bad := range forbidden {
+					if strings.HasPrefix(p, bad) {
+						t.Errorf("%s imports forbidden package %q (decoupling gate)", f, p)
+					}
+				}
+			}
+		}
+	}
+
+	const (
+		pkgControllerRuntime = "sigs.k8s.io/controller-runtime"
+		pkgFranzGo           = "github.com/twmb/franz-go"
+	)
+	checkDir("pkg/metering", []string{pkgControllerRuntime})
+	checkDir("pkg/exporter", []string{pkgControllerRuntime, pkgFranzGo})
+	checkDir("pkg/cli", []string{pkgControllerRuntime, pkgFranzGo})
+
+	roleYAML := readFile(t, "config/rbac/role.yaml")
+	clusterSection, _, _ := strings.Cut(roleYAML, "\n---\n")
+	if strings.Contains(clusterSection, "- secrets") {
+		t.Errorf("ClusterRole in config/rbac/role.yaml must never grant secrets permissions")
+	}
+	if strings.Contains(clusterSection, "devbox.scclabs.dev") {
+		t.Errorf("ClusterRole in config/rbac/role.yaml must not hardcode private external group devbox.scclabs.dev")
+	}
+}
+
+// (f) Pure-metering boundary gate: CRD schemas must never introduce pricing/billing fields.
+func TestNoPricingFieldsInAPI(t *testing.T) {
+	forbidden := []string{"\"cost", "\"price", "\"currency", "\"unitPrice", "\"billingAmount"}
+	files, err := filepath.Glob(filepath.Join(repoRoot, "api", "v1alpha1", "*_types.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob api/v1alpha1: %v", err)
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lower := strings.ToLower(string(raw))
+		for _, bad := range forbidden {
+			if strings.Contains(lower, "json:"+strings.ToLower(bad)) {
+				t.Errorf("%s contains forbidden pricing JSON tag %s", f, bad)
+			}
+		}
+	}
+}
+
+// (g) Every CLI subcommand registered in pkg/cli/cli.go is documented in docs/deployment.md.
+func TestCLISubcommandsDocumented(t *testing.T) {
+	cliSrc := readFile(t, "pkg/cli/cli.go")
+	depDoc := readFile(t, "docs/deployment.md")
+	re := regexp.MustCompile(`"([a-z]+)":\s*\{usage:`)
+	for _, m := range re.FindAllStringSubmatch(cliSrc, -1) {
+		cmd := m[1]
+		if !strings.Contains(depDoc, "kubectl metering "+cmd) {
+			t.Errorf("CLI subcommand %q registered in pkg/cli/cli.go is not documented in docs/deployment.md", cmd)
+		}
+	}
+}

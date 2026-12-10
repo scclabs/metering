@@ -67,7 +67,8 @@ func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
 	ctx := context.Background()
 
 	// Attacker Pod claims ownership by victim-deploy with a spoofed UID.
-	spoofedRef, spoofedChain := resolver.Resolve(ctx, fakeClient, testNamespace,
+	get := getterFromReader(fakeClient)
+	spoofedRef, spoofedChain := resolver.Resolve(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "evil-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1,
@@ -85,7 +86,7 @@ func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
 	}
 
 	// Verify real Deployment with genuine UID still resolves cleanly (cache not poisoned).
-	realRef, realChain := resolver.Resolve(ctx, fakeClient, testNamespace,
+	realRef, realChain := resolver.Resolve(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "good-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1,
@@ -109,7 +110,7 @@ func TestSecurityOwnerRefPathTraversalRejected(t *testing.T) {
 	isCtrl := true
 	self := meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1", UID: "p1"}
 	for _, badName := range []string{"../kube-system/coredns", ".", "..", `foo\bar`} {
-		wRef, chain := resolver.Resolve(context.Background(), fakeClient, testNamespace, self,
+		wRef, chain := resolver.Resolve(context.Background(), getterFromReader(fakeClient), testNamespace, self,
 			[]metav1.OwnerReference{{
 				APIVersion: testAppsV1,
 				Kind:       testKindDeployment,

@@ -103,7 +103,7 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 		s = &meterState{
 			name: name, engine: metering.NewEngine(meter.Spec.EffectiveWindowDuration()),
 			attrs: map[string]*metering.Attribution{}, pending: map[string]metering.RollupContribution{},
-			nsGroups: map[string]map[string]struct{}{},
+			nsGroups: map[int64]map[string]map[string]struct{}{},
 		}
 		m.mu.Lock()
 		m.meters[name] = s
@@ -145,11 +145,7 @@ func (m *Metering) configure(ctx context.Context, s *meterState, meter *metering
 	defer s.mu.Unlock()
 	changed := s.meter == nil || s.gen != meter.Generation
 	if changed || s.sinkErr != nil {
-		for _, old := range s.sinks {
-			if c, ok := old.(interface{ Close() }); ok {
-				c.Close()
-			}
-		}
+		closeSinks(s.sinks)
 		s.sinks, s.sinkErr = exporter.BuildSinksFromExportSpec(ctx, meter.Spec.Export, m.secrets, m.opts.ExportPolicy)
 		if s.sinkErr != nil {
 			m.recorder.Eventf(meter, nil, corev1.EventTypeWarning, "ExportConfigInvalid", "BuildSinks", "%s",
@@ -239,7 +235,10 @@ func (m *Metering) restore(ctx context.Context, s *meterState, settled time.Time
 				case u.Spec.MeterRef != meter.Name || !m.ownsNamespace(u.Namespace):
 				case u.Status.WindowClosed:
 					if meter.Spec.PersistsSummaries() && u.Spec.WindowEnd.After(settled) {
-						s.addPending(u.Name, metering.NewRollupContribution(meter, u))
+						c := metering.NewRollupContribution(meter, u)
+						if s.addPendingWithCap(u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
+							metering.RollupCardinalityOverflowTotal.WithLabelValues(m.opts.ClusterName, meter.Name).Inc()
+						}
 					}
 				default:
 					cp := metering.SealedFromStatus(u, s.intern(metering.NewAttribution(u.Spec.WorkloadRef, u.Spec.OwnerChain,
@@ -299,7 +298,12 @@ func (m *Metering) removeMeter(ctx context.Context, name string, now time.Time) 
 	if err := m.handleSeals(ctx, s, s.engine.SealAll(metering.FloorSec(now), nil)); err != nil {
 		return err
 	}
-	return m.foldRollup(ctx, s, now)
+	err := m.foldRollup(ctx, s, now)
+	s.mu.Lock()
+	closeSinks(s.sinks)
+	s.sinks = nil
+	s.mu.Unlock()
+	return err
 }
 
 func shardSettled(meter *meteringv1alpha1.ResourceMeter, idx int) time.Time {
