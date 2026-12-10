@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,7 @@ const (
 	conditionOverlap        = "OverlapDetected"
 	conditionExportConfig   = "ExportConfigured"
 	conditionSnapshotAccess = "VolumeSnapshotAvailable"
+	conditionGatewayAccess  = "GatewayAvailable"
 	statusRequeue           = time.Minute
 )
 
@@ -101,6 +103,7 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 		s = &meterState{
 			name: name, engine: metering.NewEngine(meter.Spec.EffectiveWindowDuration()),
 			attrs: map[string]*metering.Attribution{}, pending: map[string]metering.RollupContribution{},
+			nsGroups: map[string]map[string]struct{}{},
 		}
 		m.mu.Lock()
 		m.meters[name] = s
@@ -142,6 +145,11 @@ func (m *Metering) configure(ctx context.Context, s *meterState, meter *metering
 	defer s.mu.Unlock()
 	changed := s.meter == nil || s.gen != meter.Generation
 	if changed || s.sinkErr != nil {
+		for _, old := range s.sinks {
+			if c, ok := old.(interface{ Close() }); ok {
+				c.Close()
+			}
+		}
 		s.sinks, s.sinkErr = exporter.BuildSinksFromExportSpec(ctx, meter.Spec.Export, m.secrets, m.opts.ExportPolicy)
 		if s.sinkErr != nil {
 			m.recorder.Eventf(meter, nil, corev1.EventTypeWarning, "ExportConfigInvalid", "BuildSinks", "%s",
@@ -249,7 +257,9 @@ func (m *Metering) resync(ctx context.Context, s *meterState, forget bool) error
 	meter := s.spec()
 	seen := map[string]struct{}{}
 	for _, a := range m.adapters() {
-		if !meter.Spec.MetersKind(a.kind) || (a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) {
+		if !meter.Spec.MetersKind(a.kind) ||
+			(a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) ||
+			(a.kind == meteringv1alpha1.MeteredKindGateway && !m.gwEnabled.Load()) {
 			continue
 		}
 		objs, err := a.list(ctx, m)
@@ -318,14 +328,24 @@ func (m *Metering) persistSettled(ctx context.Context, s *meterState, t time.Tim
 
 func (m *Metering) updateStatus(ctx context.Context, s *meterState, now time.Time) error {
 	resources, namespaces := int32(s.engine.Len()), int32(s.engine.Namespaces())
+	totalSlots, topRatio := s.engine.NamespaceSlotStats()
 	s.mu.Lock()
-	meterSnap, sinkErr, paused := s.meter, s.sinkErr, s.meter.Spec.Paused
+	meterSnap, sinkErr, paused, dryRun, settled := s.meter, s.sinkErr, s.meter.Spec.Paused, s.meter.Spec.DryRun, s.settled
 	wantVS := meterSnap.Spec.MetersKind(meteringv1alpha1.MeteredKindVolumeSnapshot) &&
 		len(meterSnap.Spec.Selector.ResourceTypes) > 0
+	wantGW := meterSnap.Spec.MetersKind(meteringv1alpha1.MeteredKindGateway) &&
+		len(meterSnap.Spec.Selector.ResourceTypes) > 0
 	s.mu.Unlock()
+	shardLbl := strconv.Itoa(m.opts.ShardIndex)
+	metering.ShardActiveSlotsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(float64(totalSlots))
+	metering.ShardTopNamespaceRatioGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(topRatio)
+	if !settled.IsZero() {
+		metering.ShardSealLagSecondsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(max(0, now.Sub(settled).Seconds()))
+	}
 	for _, kind := range []meteringv1alpha1.MeteredResourceKind{
 		meteringv1alpha1.MeteredKindPod, meteringv1alpha1.MeteredKindPVC, meteringv1alpha1.MeteredKindService,
-		meteringv1alpha1.MeteredKindNode, meteringv1alpha1.MeteredKindResourceQuota, meteringv1alpha1.MeteredKindVolumeSnapshot,
+		meteringv1alpha1.MeteredKindNode, meteringv1alpha1.MeteredKindResourceQuota,
+		meteringv1alpha1.MeteredKindVolumeSnapshot, meteringv1alpha1.MeteredKindGateway,
 	} {
 		metering.SetTrackedResources(m.opts.ClusterName, s.name, string(kind), float64(len(s.engine.UIDs(kind))))
 	}
@@ -376,12 +396,28 @@ func (m *Metering) updateStatus(ctx context.Context, s *meterState, now time.Tim
 		for _, c := range []metav1.Condition{ready, pCond, oCond, exp} {
 			apimeta.SetStatusCondition(&st.Conditions, c)
 		}
+		if dryRun {
+			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{
+				Type: meteringv1alpha1.ConditionDryRun, Status: metav1.ConditionTrue,
+				Reason: meteringv1alpha1.ReasonDryRunActive, ObservedGeneration: meter.Generation,
+				Message: "ResourceMeter is in dry-run mode; ledgers are not persisted and exports are suppressed",
+			})
+		} else {
+			apimeta.RemoveStatusCondition(&st.Conditions, meteringv1alpha1.ConditionDryRun)
+		}
 		if wantVS && !m.vsEnabled.Load() {
 			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: conditionSnapshotAccess,
 				Status: metav1.ConditionFalse, Reason: "UnavailableOrForbidden", ObservedGeneration: meter.Generation,
 				Message: "snapshot.storage.k8s.io VolumeSnapshots are not served or not readable by the controller"})
 		} else {
 			apimeta.RemoveStatusCondition(&st.Conditions, conditionSnapshotAccess)
+		}
+		if wantGW && !m.gwEnabled.Load() {
+			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: conditionGatewayAccess,
+				Status: metav1.ConditionFalse, Reason: "UnavailableOrForbidden", ObservedGeneration: meter.Generation,
+				Message: "gateway.networking.k8s.io Gateways are not served or not readable by the controller"})
+		} else {
+			apimeta.RemoveStatusCondition(&st.Conditions, conditionGatewayAccess)
 		}
 	})
 	if err == nil && emitOverlap && m.recorder != nil {

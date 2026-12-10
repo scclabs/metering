@@ -158,6 +158,10 @@ func NormalizeFormat(format string) (string, error) {
 		return FormatCloudEvents, nil
 	case FormatFOCUS:
 		return FormatFOCUS, nil
+	case FormatParquet:
+		return FormatParquet, nil
+	case FormatCSV:
+		return FormatCSV, nil
 	default:
 		return "", unsupportedFormatError(format)
 	}
@@ -240,6 +244,18 @@ func FormatBatch(format string, recs []ExportRecord) ([]byte, string, error) {
 			return nil, "", fmt.Errorf("marshal focus batch: %w", err)
 		}
 		return raw, ContentTypeJSON, nil
+	case FormatParquet:
+		raw, err := EncodeParquet(recs, "zstd")
+		if err != nil {
+			return nil, "", err
+		}
+		return raw, ContentTypeParquet, nil
+	case FormatCSV:
+		raw, err := EncodeCSV(recs)
+		if err != nil {
+			return nil, "", err
+		}
+		return raw, ContentTypeCSV, nil
 	default:
 		return nil, "", unsupportedFormatError(format)
 	}

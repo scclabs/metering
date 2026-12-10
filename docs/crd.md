@@ -74,6 +74,7 @@ spec:
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `spec.paused` | bool | `false` | 暂停计量。暂停时刻所有未封账窗口立即按暂停时间封账，恢复前不再累计用量；`Paused=True`、`Ready=False` |
+| `spec.dryRun` | bool | `false` | 策略预演模式：仅运行内存槽位引擎并更新 `status` 与预估指标，不持久化账本 CRD、不推送外部导出 Sink，`DryRun=True` |
 | `spec.windowDuration` | duration | `1h` | 对齐 UTC 的计量窗口时长；必须在 `1m`～`24h` 之间且整除 `24h`（桶边界全局对齐 UTC 零点）；设置后不可变 |
 | `spec.ledgerMode` | enum | `PerResourceOnSeal` | 封账时写入 etcd 的账本类型，见 [账本模式](#5-账本模式ledgermode) |
 | `spec.retentionPeriod` | duration | `168h` | 已封账 `ResourceUsage` 自 `windowEnd` 起的保留期；`0s` 关闭自动删除；修改对存量记录即时生效 |
@@ -100,6 +101,9 @@ spec:
 | `spec.podPolicy.resourcePolicy` | enum | `Requests` | `Requests`：优先 KEP-753 `status.containerStatuses[].allocatedResources`，回退 `requests`；`RequestsOrLimits`：未声明 request 时回退 `limits`；`MaxRequestsLimits`：逐资源取 `max(requests, limits)` |
 | `spec.podPolicy.includeOverhead` | bool | `false` | 将 `spec.overhead`（RuntimeClass 开销）计入有效配额 |
 | `spec.podPolicy.includeDRA` | bool | `true` | 读取 Pod 关联的 DRA `ResourceClaim` 分配结果，按 `dra.resource.k8s.io/<deviceClassName>` 计入 `extendedSeconds` |
+| `spec.podPolicy.resourceFilter` | object | — | 可选的 Pod 资源名称过滤规则 |
+| `spec.podPolicy.resourceFilter.includePrefixes` | []string | — | 非空时仅计量匹配前缀或精确名称的资源（例如 `["cpu", "memory", "nvidia.com/"]`） |
+| `spec.podPolicy.resourceFilter.excludePrefixes` | []string | — | 排除匹配前缀或精确名称的资源（优先级高于 `includePrefixes`，例如 `["hugepages-"]`） |
 
 ### `spec.nodeMetering` — 节点计量与租户归属
 
@@ -138,6 +142,7 @@ spec:
 | `spec.export.requireExportBeforeDelete` | bool | `false` | 为 `true` 时，未导出到全部 Sink 的记录在 TTL 到期后继续保留，最长再保持 `exportMaxHoldPeriod` |
 | `spec.export.exportMaxHoldPeriod` | duration | `24h` | 导出保持的最长时长（非负） |
 | `spec.export.includeSummaries` | bool | `false` | 同时导出已封账 `ResourceUsageSummary` |
+| `spec.export.emitWindowManifest` | bool | `false` | 每个 UTC 窗口封账后向支持 `ManifestSink` 的目标（S3 / File / Webhook）输出窗口对账回执（含记录数、资源总量与批次哈希） |
 | `spec.export.webhook` | object | — | HTTP(S) POST Sink |
 | `spec.export.webhook.url` | string | — | 必填；必须为 `https://`（`http://` 需控制器开启 `--export-allow-insecure-http`），最长 2048 |
 | `spec.export.webhook.format` | enum | `json` | `json`、`cloudevents`（v1.0）或 `focus`（FOCUS 列规范的纯用量行，不含任何单价） |
@@ -151,15 +156,43 @@ spec:
 | `spec.export.s3.region` | string | `us-east-1` | 签名区域（未设置 `endpoint` 时必填） |
 | `spec.export.s3.bucket` | string | — | 必填，桶名 |
 | `spec.export.s3.prefix` | string | `""` | 对象键前缀；对象键为 `<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<window>-<batchhash>.jsonl[.gz]`，重试同一批次幂等覆盖 |
-| `spec.export.s3.format` | enum | `json` | 同 webhook |
-| `spec.export.s3.compression` | enum | `none` | `none` 或 `gzip`（对象键追加 `.gz` 并设置 `Content-Encoding: gzip`） |
+| `spec.export.s3.format` | enum | `json` | `json`、`cloudevents`、`focus`、`parquet` 或 `csv` |
+| `spec.export.s3.compression` | enum | `none` | `none`、`gzip`、`zstd` 或 `snappy`（`zstd`/`snappy` 仅用于 `parquet`） |
 | `spec.export.s3.usePathStyle` | bool | `false` | 使用 path-style 寻址（IP 字面量端点自动启用） |
 | `spec.export.s3.secretRef` | object | — | **必填** |
 | `spec.export.s3.secretRef.name` | string | — | Secret 名称；键 `accessKeyId`、`secretAccessKey`、可选 `sessionToken` |
 | `spec.export.s3.timeout` | duration | `30s` | 单次 PUT 超时 |
 | `spec.export.file` | object | — | 本地文件 Sink；控制器未设置 `--export-file-root` 时一律拒绝 |
-| `spec.export.file.directory` | string | — | 必填，`--export-file-root` 下的相对子目录（禁止绝对路径与 `..`，经 `os.Root` 沙箱解析）；文件布局 `<directory>/<cluster>/<namespace>/<kind>/<window>/<name>-<uid16>.jsonl` |
-| `spec.export.file.format` | enum | `json` | 同 webhook |
+| `spec.export.file.directory` | string | — | 必填，`--export-file-root` 下的相对子目录（禁止绝对路径与 `..`，经 `os.Root` 沙箱解析） |
+| `spec.export.file.format` | enum | `json` | `json`、`cloudevents`、`focus`、`parquet` 或 `csv` |
+| `spec.export.file.compression` | enum | `none` | `none`、`gzip`、`zstd` 或 `snappy` |
+| `spec.export.otlp` | object | — | OpenTelemetry OTLP/HTTP Logs Sink |
+| `spec.export.otlp.endpoint` | string | — | 必填，OTLP/HTTP Logs 端点 URL（例如 `https://otel-collector:4318/v1/logs`） |
+| `spec.export.otlp.headers` | map | — | 额外静态非敏感请求头（受同 Webhook 的安全黑名单校验） |
+| `spec.export.otlp.secretRef` | object | — | 可选，引用控制器 Namespace 中的 Secret |
+| `spec.export.otlp.secretRef.name` | string | — | Secret 名称；键 `bearerToken` |
+| `spec.export.otlp.compression` | enum | `gzip` | `none` 或 `gzip` |
+| `spec.export.otlp.timeout` | duration | `15s` | 单次请求超时 |
+| `spec.export.otlp.insecureSkipVerify` | bool | `false` | 跳过 TLS 证书校验（仅测试环境） |
+| `spec.export.kafka` | object | — | Apache Kafka / Redpanda 流式导出 Sink（按 `<cluster>/<namespace>` 分区） |
+| `spec.export.kafka.brokers` | []string | — | 必填，Broker `host:port` 地址列表（1~16 个） |
+| `spec.export.kafka.topic` | string | — | 必填，目标 Topic 名称 |
+| `spec.export.kafka.format` | enum | `json` | `json`、`cloudevents` 或 `focus` |
+| `spec.export.kafka.compression` | enum | `snappy` | `none`、`gzip`、`zstd` 或 `snappy` |
+| `spec.export.kafka.tls` | bool | `false` | 启用 TLS 传输加密 |
+| `spec.export.kafka.insecureSkipVerify` | bool | `false` | 启用 TLS 时跳过证书校验 |
+| `spec.export.kafka.saslMechanism` | enum | `NONE` | `NONE`、`PLAIN`、`SCRAM-SHA-256` 或 `SCRAM-SHA-512` |
+| `spec.export.kafka.secretRef` | object | — | 启用 SASL 时必填，引用控制器 Namespace 中的 Secret |
+| `spec.export.kafka.secretRef.name` | string | — | Secret 名称；键 `saslUsername`、`saslPassword` |
+| `spec.export.kafka.timeout` | duration | `15s` | 单次 Produce 超时 |
+| `spec.export.sinks` | []object | — | 命名多 Sink 列表（最多 16 个，每项配置且仅配置 `webhook`/`s3`/`file`/`otlp`/`kafka` 之一） |
+| `spec.export.sinks[].name` | string | — | 策略内唯一 Sink 名称，写入 `status.exportedSinks` |
+| `spec.export.sinks[].recordTypes` | []string | — | 可选过滤：`ResourceUsage`、`ResourceUsageSummary` |
+| `spec.export.sinks[].webhook` | object | — | 命名 Webhook Sink（字段同 `spec.export.webhook`：`spec.export.sinks[].webhook.url`、`spec.export.sinks[].webhook.format`、`spec.export.sinks[].webhook.headers`、`spec.export.sinks[].webhook.secretRef`、`spec.export.sinks[].webhook.secretRef.name`、`spec.export.sinks[].webhook.timeout`、`spec.export.sinks[].webhook.insecureSkipVerify`） |
+| `spec.export.sinks[].s3` | object | — | 命名 S3 Sink（字段同 `spec.export.s3`：`spec.export.sinks[].s3.endpoint`、`spec.export.sinks[].s3.region`、`spec.export.sinks[].s3.bucket`、`spec.export.sinks[].s3.prefix`、`spec.export.sinks[].s3.usePathStyle`、`spec.export.sinks[].s3.format`、`spec.export.sinks[].s3.compression`、`spec.export.sinks[].s3.secretRef`、`spec.export.sinks[].s3.secretRef.name`、`spec.export.sinks[].s3.timeout`） |
+| `spec.export.sinks[].file` | object | — | 命名 File Sink（字段同 `spec.export.file`：`spec.export.sinks[].file.directory`、`spec.export.sinks[].file.format`、`spec.export.sinks[].file.compression`） |
+| `spec.export.sinks[].otlp` | object | — | 命名 OTLP Sink（字段同 `spec.export.otlp`：`spec.export.sinks[].otlp.endpoint`、`spec.export.sinks[].otlp.headers`、`spec.export.sinks[].otlp.secretRef`、`spec.export.sinks[].otlp.secretRef.name`、`spec.export.sinks[].otlp.compression`、`spec.export.sinks[].otlp.timeout`、`spec.export.sinks[].otlp.insecureSkipVerify`） |
+| `spec.export.sinks[].kafka` | object | — | 命名 Kafka Sink（字段同 `spec.export.kafka`：`spec.export.sinks[].kafka.brokers`、`spec.export.sinks[].kafka.topic`、`spec.export.sinks[].kafka.format`、`spec.export.sinks[].kafka.compression`、`spec.export.sinks[].kafka.tls`、`spec.export.sinks[].kafka.insecureSkipVerify`、`spec.export.sinks[].kafka.saslMechanism`、`spec.export.sinks[].kafka.secretRef`、`spec.export.sinks[].kafka.secretRef.name`、`spec.export.sinks[].kafka.timeout`） |
 
 所有出站连接经过控制器级 SSRF 出口策略：默认拒绝回环、链路本地（含云元数据 `169.254.169.254`）、RFC1918/ULA 私网、CGNAT 及保留网段（解析后按实际拨号 IP 校验，防 DNS 重绑定），可由 `--export-allow-cidrs` 显式放行（例如集群内 MinIO）。
 
@@ -171,6 +204,7 @@ spec:
 | `spec.rollup.enabled` | bool | `false` | 启用汇总；`ledgerMode: SummaryOnly` 时必须为 `true` |
 | `spec.rollup.windowDuration` | duration | `24h` | 汇总窗口；`1m`～`720h` 且必须是 `spec.windowDuration` 的整数倍 |
 | `spec.rollup.groupBy` | []enum | `["Workload"]` | 分组键：`Workload`、`ResourceKind`。始终按 Namespace 隔离；显式空列表 `[]` 表示每个 Namespace 每个汇总窗口一条汇总 |
+| `spec.rollup.groupByDimensions` | []string | `[]` | 额外按指定维度键的值进行分组聚合（最多 4 个键，例如 `["instanceType", "storageClassName"]`）；超限时自动归入 `_overflow` 桶 |
 | `spec.rollup.dimensionKeys` | []string | `[]` | 额外参与分组并保留在汇总 `spec.dimensions` 中的维度键 |
 | `spec.rollup.retentionPeriod` | duration | `720h` | 已封账汇总自 `windowEnd` 起的保留期（非负，`0s` 关闭自动删除） |
 

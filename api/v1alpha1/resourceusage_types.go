@@ -64,6 +64,10 @@ const (
 	ReasonExportFailed = "ExportFailed"
 	// ReasonExportNotRequired means no export sink is configured.
 	ReasonExportNotRequired = "ExportNotRequired"
+	// ConditionDryRun reports that a ResourceMeter is running in shadow/dry-run mode.
+	ConditionDryRun = "DryRun"
+	// ReasonDryRunActive means the meter runs in memory without persisting ledgers or exporting.
+	ReasonDryRunActive = "DryRunActive"
 )
 
 // ObjectReference uniquely identifies a Kubernetes object within the same tenant Namespace.
@@ -211,6 +215,26 @@ type LedgerWindowStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
+// ObservedPeakUsage records optional observed actual resource utilization peaks sampled
+// from metrics.k8s.io within the window. It is informational only and never affects deterministic
+// request-based usage integration.
+type ObservedPeakUsage struct {
+	// CPUMillicores is the highest observed CPU usage in millicores during the window.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	CPUMillicores int64 `json:"cpuMillicores,omitempty"`
+
+	// MemoryBytes is the highest observed memory working-set/usage in bytes during the window.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MemoryBytes int64 `json:"memoryBytes,omitempty"`
+
+	// SampleCount is the number of metrics samples incorporated into this peak observation.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	SampleCount int32 `json:"sampleCount,omitempty"`
+}
+
 // ResourceUsageStatus defines the observed usage ledger state.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0))",message="usage and activeSeconds are immutable once the window is closed"
@@ -232,6 +256,11 @@ type ResourceUsageStatus struct {
 	// Usage holds the accumulated lossless resource-seconds within [WindowStart, WindowEnd).
 	// +optional
 	Usage UsageQuantities `json:"usage,omitempty"`
+
+	// ObservedPeak optionally records peak actual CPU/Memory usage observed during the window
+	// when --enable-peak-usage-observation is enabled on the controller.
+	// +optional
+	ObservedPeak *ObservedPeakUsage `json:"observedPeak,omitempty"`
 
 	// Dimensions holds extracted metadata labels (from Namespace, Resource, Workload, Node, or built-in fields).
 	// +optional

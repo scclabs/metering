@@ -55,6 +55,11 @@ type ResourceUsageSummarySpec struct {
 	// +optional
 	ResourceKind MeteredResourceKind `json:"resourceKind,omitempty"`
 
+	// GroupByDimensions records the dimension key/value pairs used to partition this summary
+	// when rollup.groupByDimensions is configured.
+	// +optional
+	GroupByDimensions map[string]string `json:"groupByDimensions,omitempty"`
+
 	// Dimensions holds preserved metadata dimensions shared across the grouped records.
 	// +optional
 	Dimensions map[string]string `json:"dimensions,omitempty"`

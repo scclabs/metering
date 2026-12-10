@@ -95,6 +95,7 @@ func UsageRecord(c LedgerContext, sd *Sealed, final bool) *meteringv1alpha1.Reso
 		},
 		Status: meteringv1alpha1.ResourceUsageStatus{
 			ActiveRange: ar, ActiveSeconds: sd.Active, Requests: sd.Requests(), Usage: sd.UsageQuantities(),
+			ObservedPeak:       observedPeakFromSealed(sd),
 			Dimensions:         maps.Clone(attr.Dims),
 			LedgerWindowStatus: meteringv1alpha1.LedgerWindowStatus{WindowClosed: final, LastUpdateTime: &now},
 		},
@@ -187,17 +188,32 @@ func sharesResourceKind(a, b *meteringv1alpha1.ResourceMeterSpec) bool {
 
 // RollupContribution is one sealed ResourceUsage window waiting to be folded into its summary.
 type RollupContribution struct {
-	Summary   string
-	Namespace string
-	WindowEnd time.Time
-	Bucket    time.Time
-	BucketEnd time.Time
-	GroupBy   []meteringv1alpha1.RollupGroupBy
-	Workload  *meteringv1alpha1.ObjectReference
-	Kind      meteringv1alpha1.MeteredResourceKind
-	Dims      map[string]string
-	Usage     meteringv1alpha1.UsageQuantities
-	Active    int64
+	Summary           string
+	Namespace         string
+	WindowEnd         time.Time
+	Bucket            time.Time
+	BucketEnd         time.Time
+	GroupBy           []meteringv1alpha1.RollupGroupBy
+	Workload          *meteringv1alpha1.ObjectReference
+	Kind              meteringv1alpha1.MeteredResourceKind
+	GroupByDimensions map[string]string
+	Dims              map[string]string
+	Usage             meteringv1alpha1.UsageQuantities
+	Active            int64
+}
+
+// OverflowDimensionValue is the sentinel value used when a Namespace exceeds maxSummaryGroupsPerNS.
+const OverflowDimensionValue = "_overflow"
+
+func observedPeakFromSealed(sd *Sealed) *meteringv1alpha1.ObservedPeakUsage {
+	if sd == nil || sd.PeakSamples <= 0 {
+		return nil
+	}
+	return &meteringv1alpha1.ObservedPeakUsage{
+		CPUMillicores: sd.PeakCPU,
+		MemoryBytes:   sd.PeakMem,
+		SampleCount:   sd.PeakSamples,
+	}
 }
 
 // NewRollupContribution derives the summary bucket and group key of a sealed ResourceUsage.
@@ -212,20 +228,26 @@ func NewRollupContribution(
 		Namespace: u.Namespace, WindowEnd: u.Spec.WindowEnd.UTC(), Bucket: bucket, BucketEnd: bucket.Add(step),
 		GroupBy: r.EffectiveGroupBy(), Usage: u.Status.Usage, Active: u.Status.ActiveSeconds,
 	}
-	h := sha256.New()
-	part := func(k, v string) { _, _ = h.Write([]byte(k + "\x00" + v + "\n")) }
-	part("ns", u.Namespace)
 	if slices.Contains(c.GroupBy, meteringv1alpha1.RollupGroupByWorkload) {
 		w := u.Spec.WorkloadRef
 		c.Workload = &w
-		part("wl.apiVersion", w.APIVersion)
-		part("wl.kind", w.Kind)
-		part("wl.name", w.Name)
-		part("wl.uid", w.UID)
 	}
 	if slices.Contains(c.GroupBy, meteringv1alpha1.RollupGroupByResourceKind) {
 		c.Kind = meteringv1alpha1.MeteredResourceKind(u.Spec.ResourceRef.Kind)
-		part("kind", string(c.Kind))
+	}
+	var groupDimKeys []string
+	for _, k := range r.GroupByDimensions {
+		if k = strings.TrimSpace(k); k != "" {
+			groupDimKeys = append(groupDimKeys, k)
+		}
+	}
+	slices.Sort(groupDimKeys)
+	groupDimKeys = slices.Compact(groupDimKeys)
+	if len(groupDimKeys) > 0 {
+		c.GroupByDimensions = make(map[string]string, len(groupDimKeys))
+		for _, k := range groupDimKeys {
+			c.GroupByDimensions[k] = u.Status.Dimensions[k]
+		}
 	}
 	var keys []string
 	for _, k := range r.DimensionKeys {
@@ -233,6 +255,7 @@ func NewRollupContribution(
 			keys = append(keys, k)
 		}
 	}
+	keys = append(keys, groupDimKeys...)
 	slices.Sort(keys)
 	for _, k := range slices.Compact(keys) {
 		if c.Dims == nil {
@@ -241,10 +264,61 @@ func NewRollupContribution(
 		if v, ok := u.Status.Dimensions[k]; ok {
 			c.Dims[k] = v
 		}
-		part("dim."+k, u.Status.Dimensions[k])
 	}
-	c.Summary = SummaryRecordName(meter.Name, bucket, hex.EncodeToString(h.Sum(nil)[:6]))
+	c.Summary = computeSummaryName(meter.Name, &c)
 	return c
+}
+
+// CollapseToOverflow re-keys a contribution into the per-namespace/window overflow bucket when
+// groupByDimensions cardinality exceeds the configured cap, preserving total usage conservation.
+func (r *RollupContribution) CollapseToOverflow(meterName string) {
+	if len(r.GroupByDimensions) == 0 {
+		return
+	}
+	for k := range r.GroupByDimensions {
+		r.GroupByDimensions[k] = OverflowDimensionValue
+		if r.Dims == nil {
+			r.Dims = map[string]string{}
+		}
+		r.Dims[k] = OverflowDimensionValue
+	}
+	r.Summary = computeSummaryName(meterName, r)
+}
+
+func computeSummaryName(meterName string, c *RollupContribution) string {
+	h := sha256.New()
+	part := func(k, v string) { _, _ = h.Write([]byte(k + "\x00" + v + "\n")) }
+	part("ns", c.Namespace)
+	if c.Workload != nil {
+		part("wl.apiVersion", c.Workload.APIVersion)
+		part("wl.kind", c.Workload.Kind)
+		part("wl.name", c.Workload.Name)
+		part("wl.uid", c.Workload.UID)
+	}
+	if c.Kind != "" {
+		part("kind", string(c.Kind))
+	}
+	if len(c.GroupByDimensions) > 0 {
+		gkeys := make([]string, 0, len(c.GroupByDimensions))
+		for k := range c.GroupByDimensions {
+			gkeys = append(gkeys, k)
+		}
+		slices.Sort(gkeys)
+		for _, k := range gkeys {
+			part("gdim."+k, c.GroupByDimensions[k])
+		}
+	}
+	if len(c.Dims) > 0 {
+		dkeys := make([]string, 0, len(c.Dims))
+		for k := range c.Dims {
+			dkeys = append(dkeys, k)
+		}
+		slices.Sort(dkeys)
+		for _, k := range dkeys {
+			part("dim."+k, c.Dims[k])
+		}
+	}
+	return SummaryRecordName(meterName, c.Bucket, hex.EncodeToString(h.Sum(nil)[:6]))
 }
 
 // NewSummary renders the empty ResourceUsageSummary the contribution folds into.
@@ -266,7 +340,8 @@ func (r *RollupContribution) NewSummary(c LedgerContext) *meteringv1alpha1.Resou
 		Spec: meteringv1alpha1.ResourceUsageSummarySpec{
 			MeterRef: c.Meter, ClusterName: c.ClusterName,
 			WindowStart: metav1.NewTime(r.Bucket), WindowEnd: metav1.NewTime(r.BucketEnd),
-			GroupBy: r.GroupBy, WorkloadRef: r.Workload, ResourceKind: r.Kind, Dimensions: r.Dims,
+			GroupBy: r.GroupBy, WorkloadRef: r.Workload, ResourceKind: r.Kind,
+			GroupByDimensions: maps.Clone(r.GroupByDimensions), Dimensions: maps.Clone(r.Dims),
 		},
 	}
 }

@@ -57,10 +57,24 @@ const (
 	VolumeSnapshotGroup = "snapshot.storage.k8s.io"
 	// VolumeSnapshotAPIVersion is the served VolumeSnapshot apiVersion.
 	VolumeSnapshotAPIVersion = VolumeSnapshotGroup + "/v1"
+
+	// GatewayGroup is the API group of Kubernetes Gateway API.
+	GatewayGroup = "gateway.networking.k8s.io"
+	// GatewayAPIVersion is the served Gateway apiVersion.
+	GatewayAPIVersion = GatewayGroup + "/v1"
+	fieldGatewayClass = "gatewayClassName"
+	fieldAddresses    = "addresses"
+	fieldConditions   = "conditions"
+	fieldCondType     = "type"
+	condProgrammed    = "Programmed"
+	condStatusTrue    = "True"
 )
 
 // VolumeSnapshotGVK identifies snapshot.storage.k8s.io/v1 VolumeSnapshot.
 var VolumeSnapshotGVK = schema.GroupVersionKind{Group: VolumeSnapshotGroup, Version: "v1", Kind: "VolumeSnapshot"}
+
+// GatewayGVK identifies gateway.networking.k8s.io/v1 Gateway.
+var GatewayGVK = schema.GroupVersionKind{Group: GatewayGroup, Version: "v1", Kind: "Gateway"}
 
 // LookupCache is a TTL cache that stores positive and negative (NotFound/Forbidden) lookup results
 // so hot reconcile paths never hammer the API server for the same missing or forbidden object.
@@ -226,6 +240,76 @@ func CompactVolumeSnapshotForCache(obj any) (any, error) {
 	vs.SetManagedFields(nil)
 	vs.SetAnnotations(projectAnnotations(vs.GetAnnotations()))
 	return vs, nil
+}
+
+// GatewayInfo holds the fields extracted from a gateway.networking.k8s.io/v1 Gateway.
+type GatewayInfo struct {
+	ClassName   string
+	Provisioned bool
+}
+
+// ParseGateway extracts gatewayClassName and readiness/address provisioning state from an unstructured Gateway.
+func ParseGateway(gw *unstructured.Unstructured) GatewayInfo {
+	if gw == nil {
+		return GatewayInfo{}
+	}
+	cls, _, _ := unstructured.NestedString(gw.Object, fieldSpec, fieldGatewayClass)
+	provisioned := false
+	if addrs, ok, _ := unstructured.NestedSlice(gw.Object, fieldStatus, fieldAddresses); ok && len(addrs) > 0 {
+		provisioned = true
+	}
+	if !provisioned {
+		if conds, ok, _ := unstructured.NestedSlice(gw.Object, fieldStatus, fieldConditions); ok {
+			for _, raw := range conds {
+				cm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if cm[fieldCondType] == condProgrammed && cm[fieldStatus] == condStatusTrue {
+					provisioned = true
+					break
+				}
+			}
+		}
+	}
+	return GatewayInfo{ClassName: strings.TrimSpace(cls), Provisioned: provisioned}
+}
+
+// EffectiveGatewayRequests returns {gateway.networking.k8s.io/gateway: 1} when the Gateway is provisioned.
+func EffectiveGatewayRequests(gw *unstructured.Unstructured) corev1.ResourceList {
+	if !ParseGateway(gw).Provisioned {
+		return nil
+	}
+	return corev1.ResourceList{
+		ResourceGateway: *resource.NewQuantity(1, resource.DecimalSI),
+	}
+}
+
+// CompactGatewayForCache strips a Gateway to the fields used by metering.
+func CompactGatewayForCache(obj any) (any, error) {
+	gw, ok := obj.(*unstructured.Unstructured)
+	if !ok || gw == nil {
+		return obj, nil
+	}
+	info := ParseGateway(gw)
+	out := map[string]any{
+		"apiVersion": gw.GetAPIVersion(),
+		"kind":       gw.GetKind(),
+		"metadata":   gw.Object["metadata"],
+	}
+	spec := map[string]any{}
+	if info.ClassName != "" {
+		spec[fieldGatewayClass] = info.ClassName
+	}
+	status := map[string]any{}
+	if info.Provisioned {
+		status[fieldConditions] = []any{map[string]any{fieldCondType: condProgrammed, fieldStatus: condStatusTrue}}
+	}
+	out[fieldSpec], out[fieldStatus] = spec, status
+	gw.Object = out
+	gw.SetManagedFields(nil)
+	gw.SetAnnotations(projectAnnotations(gw.GetAnnotations()))
+	return gw, nil
 }
 
 func collectPodResourceClaimNames(pod *corev1.Pod) []string {

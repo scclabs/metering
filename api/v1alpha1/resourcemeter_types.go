@@ -26,7 +26,7 @@ import (
 )
 
 // MeteredResourceKind defines supported Kubernetes resource kinds for metering.
-// +kubebuilder:validation:Enum=Pod;PersistentVolumeClaim;VolumeSnapshot;Service;Node;ResourceQuota
+// +kubebuilder:validation:Enum=Pod;PersistentVolumeClaim;VolumeSnapshot;Service;Node;ResourceQuota;Gateway
 type MeteredResourceKind string
 
 const (
@@ -36,6 +36,7 @@ const (
 	MeteredKindService        MeteredResourceKind = "Service"
 	MeteredKindNode           MeteredResourceKind = "Node"
 	MeteredKindResourceQuota  MeteredResourceKind = "ResourceQuota"
+	MeteredKindGateway        MeteredResourceKind = "Gateway"
 
 	DefaultWindowDuration        = time.Hour
 	MinWindowDuration            = time.Minute
@@ -91,7 +92,20 @@ const (
 	ResourceCalculationPolicyMaxRequestsLimits ResourceCalculationPolicy = "MaxRequestsLimits"
 )
 
-// PodMeteringPolicy configures Pod lifecycle, resource calculation, overhead, and DRA device metering.
+// ResourceFilterSpec filters which resource names (including extended/device resources) are metered on Pods.
+type ResourceFilterSpec struct {
+	// IncludePrefixes restricts metering to resources matching at least one prefix or exact name when non-empty.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	IncludePrefixes []string `json:"includePrefixes,omitempty"`
+
+	// ExcludePrefixes skips resources matching any prefix or exact name (takes precedence over IncludePrefixes).
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	ExcludePrefixes []string `json:"excludePrefixes,omitempty"`
+}
+
+// PodMeteringPolicy configures Pod lifecycle, resource calculation, overhead, DRA devices, and resource filters.
 type PodMeteringPolicy struct {
 	// StartPolicy controls whether Pod metering begins when Scheduled (default) or Running.
 	// +optional
@@ -112,6 +126,10 @@ type PodMeteringPolicy struct {
 	// +optional
 	// +kubebuilder:default=true
 	IncludeDRA *bool `json:"includeDRA,omitempty"`
+
+	// ResourceFilter optionally includes or excludes Pod resource names by prefix or exact match.
+	// +optional
+	ResourceFilter *ResourceFilterSpec `json:"resourceFilter,omitempty"`
 }
 
 // EffectiveStartPolicy returns StartPolicy or defaults to PodStartPolicyScheduled.
@@ -164,22 +182,26 @@ func (n *NodeMeteringPolicy) EffectiveTenantNamespaceLabel() string {
 }
 
 // ExportFormat defines the serialization format emitted by metering export sinks.
-// +kubebuilder:validation:Enum=json;cloudevents;focus
+// +kubebuilder:validation:Enum=json;cloudevents;focus;parquet;csv
 type ExportFormat string
 
 const (
 	ExportFormatJSON        ExportFormat = "json"
 	ExportFormatCloudEvents ExportFormat = "cloudevents"
 	ExportFormatFOCUS       ExportFormat = "focus"
+	ExportFormatParquet     ExportFormat = "parquet"
+	ExportFormatCSV         ExportFormat = "csv"
 )
 
-// ExportCompression selects the payload compression for object storage sinks.
-// +kubebuilder:validation:Enum=none;gzip
+// ExportCompression selects the payload compression for object storage and streaming sinks.
+// +kubebuilder:validation:Enum=none;gzip;zstd;snappy
 type ExportCompression string
 
 const (
-	ExportCompressionNone ExportCompression = "none"
-	ExportCompressionGzip ExportCompression = "gzip"
+	ExportCompressionNone   ExportCompression = "none"
+	ExportCompressionGzip   ExportCompression = "gzip"
+	ExportCompressionZstd   ExportCompression = "zstd"
+	ExportCompressionSnappy ExportCompression = "snappy"
 )
 
 // SecretRef references a Kubernetes Secret in the controller's own Namespace.
@@ -205,6 +227,7 @@ type WebhookSinkSpec struct {
 	// Format selects the payload serialization format (json, cloudevents, or focus).
 	// +optional
 	// +kubebuilder:default="json"
+	// +kubebuilder:validation:XValidation:rule="self in ['json', 'cloudevents', 'focus']",message="webhook format must be json, cloudevents, or focus"
 	Format ExportFormat `json:"format,omitempty"`
 
 	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
@@ -272,23 +295,157 @@ type S3SinkSpec struct {
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 }
 
-// FileSinkSpec configures local directory JSONL export for sealed usage records.
+// FileSinkSpec configures local directory export for sealed usage records.
 // The sink is disabled unless the controller runs with --export-file-root; Directory is
 // resolved inside that root through an os.Root sandbox.
 type FileSinkSpec struct {
-	// Directory is the relative sub-directory under --export-file-root where partitioned JSONL files are written.
+	// Directory is the relative sub-directory under --export-file-root where partitioned files are written.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	Directory string `json:"directory"`
 
-	// Format selects the payload serialization format (json, cloudevents, or focus).
+	// Format selects the payload serialization format (json, cloudevents, focus, parquet, or csv).
 	// +optional
 	// +kubebuilder:default="json"
 	Format ExportFormat `json:"format,omitempty"`
+
+	// Compression selects optional payload compression (none, gzip, zstd, snappy).
+	// +optional
+	// +kubebuilder:default="none"
+	Compression ExportCompression `json:"compression,omitempty"`
 }
 
-// ExportSpec configures sinks and retention hold behavior for sealed usage records.
+// OTLPSinkSpec configures OpenTelemetry OTLP/HTTP Logs export for sealed usage records.
+type OTLPSinkSpec struct {
+	// Endpoint is the target OTLP/HTTP logs endpoint URL (for example https://otel-collector:4318/v1/logs).
+	// +required
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self.startsWith('https://') || self.startsWith('http://')",message="endpoint must use the https:// (or explicitly allowed http://) scheme"
+	Endpoint string `json:"endpoint"`
+
+	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host']) && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, routing, or cloud metadata headers"
+	Headers map[string]string `json:"headers,omitempty"`
+
+	// SecretRef optionally references a Secret (in the controller Namespace) providing bearerToken.
+	// +optional
+	SecretRef *SecretRef `json:"secretRef,omitempty"`
+
+	// Compression selects HTTP request body compression (none or gzip; defaults to gzip).
+	// +optional
+	// +kubebuilder:default="gzip"
+	// +kubebuilder:validation:XValidation:rule="self in ['none', 'gzip']",message="otlp compression must be none or gzip"
+	Compression ExportCompression `json:"compression,omitempty"`
+
+	// Timeout overrides the HTTP request timeout.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// InsecureSkipVerify skips TLS certificate verification when true.
+	// +optional
+	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+}
+
+// KafkaSASLMechanism selects the SASL authentication mechanism for Kafka brokers.
+// +kubebuilder:validation:Enum=NONE;PLAIN;SCRAM-SHA-256;SCRAM-SHA-512
+type KafkaSASLMechanism string
+
+const (
+	KafkaSASLNone        KafkaSASLMechanism = "NONE"
+	KafkaSASLPlain       KafkaSASLMechanism = "PLAIN"
+	KafkaSASLSCRAMSHA256 KafkaSASLMechanism = "SCRAM-SHA-256"
+	KafkaSASLSCRAMSHA512 KafkaSASLMechanism = "SCRAM-SHA-512"
+)
+
+// KafkaSinkSpec configures Apache Kafka / Redpanda streaming export for sealed usage records.
+type KafkaSinkSpec struct {
+	// Brokers lists bootstrap broker host:port addresses.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Brokers []string `json:"brokers"`
+
+	// Topic is the target Kafka topic receiving serialized metering records.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=249
+	Topic string `json:"topic"`
+
+	// Format selects the record serialization format (json, cloudevents, or focus).
+	// +optional
+	// +kubebuilder:default="json"
+	// +kubebuilder:validation:XValidation:rule="self in ['json', 'cloudevents', 'focus']",message="kafka format must be json, cloudevents, or focus"
+	Format ExportFormat `json:"format,omitempty"`
+
+	// Compression selects Kafka batch compression (none, gzip, zstd, snappy; defaults to snappy).
+	// +optional
+	// +kubebuilder:default="snappy"
+	Compression ExportCompression `json:"compression,omitempty"`
+
+	// TLS enables TLS transport encryption to Kafka brokers.
+	// +optional
+	TLS bool `json:"tls,omitempty"`
+
+	// InsecureSkipVerify skips TLS certificate verification when TLS is true.
+	// +optional
+	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+
+	// SASLMechanism selects SASL authentication (NONE, PLAIN, SCRAM-SHA-256, SCRAM-SHA-512).
+	// +optional
+	// +kubebuilder:default="NONE"
+	SASLMechanism KafkaSASLMechanism `json:"saslMechanism,omitempty"`
+
+	// SecretRef references a Secret (in the controller Namespace) providing saslUsername and saslPassword.
+	// +optional
+	SecretRef *SecretRef `json:"secretRef,omitempty"`
+
+	// Timeout overrides the Kafka produce timeout.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
+// NamedExportSinkSpec declares a named export destination with optional record-type filtering.
+// +kubebuilder:validation:XValidation:rule="(has(self.webhook) ? 1 : 0) + (has(self.s3) ? 1 : 0) + (has(self.file) ? 1 : 0) + (has(self.otlp) ? 1 : 0) + (has(self.kafka) ? 1 : 0) == 1",message="each named sink must configure exactly one of webhook, s3, file, otlp, or kafka"
+type NamedExportSinkSpec struct {
+	// Name uniquely identifies this sink inside the ResourceMeter and is recorded in status.exportedSinks.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name"`
+
+	// RecordTypes optionally filters which record types this sink receives ("ResourceUsage", "ResourceUsageSummary").
+	// When empty, the sink receives ResourceUsage records (plus ResourceUsageSummary when includeSummaries is true).
+	// +optional
+	// +kubebuilder:validation:MaxItems=2
+	RecordTypes []string `json:"recordTypes,omitempty"`
+
+	// Webhook configures an HTTP webhook export sink.
+	// +optional
+	Webhook *WebhookSinkSpec `json:"webhook,omitempty"`
+
+	// S3 configures an S3-compatible object storage export sink.
+	// +optional
+	S3 *S3SinkSpec `json:"s3,omitempty"`
+
+	// File configures a local filesystem export sink.
+	// +optional
+	File *FileSinkSpec `json:"file,omitempty"`
+
+	// OTLP configures an OpenTelemetry OTLP/HTTP logs export sink.
+	// +optional
+	OTLP *OTLPSinkSpec `json:"otlp,omitempty"`
+
+	// Kafka configures a Kafka/Redpanda streaming export sink.
+	// +optional
+	Kafka *KafkaSinkSpec `json:"kafka,omitempty"`
+}
+
+// ExportSpec configures sinks, window manifests, and retention hold behavior for sealed usage records.
+// +kubebuilder:validation:XValidation:rule="!has(self.sinks) || self.sinks.all(a, self.sinks.filter(b, b.name == a.name).size() == 1)",message="export.sinks names must be unique"
 type ExportSpec struct {
 	// Webhook configures an HTTP webhook export sink.
 	// +optional
@@ -301,6 +458,24 @@ type ExportSpec struct {
 	// File configures a local filesystem export sink.
 	// +optional
 	File *FileSinkSpec `json:"file,omitempty"`
+
+	// OTLP configures an OpenTelemetry OTLP/HTTP logs export sink.
+	// +optional
+	OTLP *OTLPSinkSpec `json:"otlp,omitempty"`
+
+	// Kafka configures a Kafka/Redpanda streaming export sink.
+	// +optional
+	Kafka *KafkaSinkSpec `json:"kafka,omitempty"`
+
+	// Sinks configures multiple named export sinks with optional per-sink recordType filtering.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	Sinks []NamedExportSinkSpec `json:"sinks,omitempty"`
+
+	// EmitWindowManifest emits a per-shard UTC window reconciliation manifest (record count, resource totals,
+	// and batch hashes) to supporting sinks once each window seals.
+	// +optional
+	EmitWindowManifest bool `json:"emitWindowManifest,omitempty"`
 
 	// RequireExportBeforeDelete blocks TTL deletion of closed records until exported
 	// (defaults to true when any sink is configured).
@@ -324,7 +499,7 @@ func (e *ExportSpec) HasSinks() bool {
 	if e == nil {
 		return false
 	}
-	return e.Webhook != nil || e.S3 != nil || e.File != nil
+	return e.Webhook != nil || e.S3 != nil || e.File != nil || e.OTLP != nil || e.Kafka != nil || len(e.Sinks) > 0
 }
 
 // EffectiveRequireExportBeforeDelete returns true when HasSinks() and RequireExportBeforeDelete is nil,
@@ -376,6 +551,13 @@ type RollupSpec struct {
 	// +kubebuilder:default={"Workload"}
 	// +listType=set
 	GroupBy []RollupGroupBy `json:"groupBy"`
+
+	// GroupByDimensions additionally groups rollup summaries by the values of the specified dimension keys
+	// (for example ["instanceType", "storageClassName"]). At most 4 keys are allowed to bound cardinality.
+	// +optional
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	GroupByDimensions []string `json:"groupByDimensions,omitempty"`
 
 	// DimensionKeys restricts which dimension keys are propagated into ResourceUsageSummary records.
 	// +optional
@@ -454,7 +636,8 @@ type DimensionExtractorSpec struct {
 	WorkloadAnnotations []string `json:"workloadAnnotations,omitempty"`
 
 	// BuiltinFields lists built-in Kubernetes resource fields to extract as dimensions
-	// (supported values: priorityClassName, runtimeClassName, qosClass, nodeName).
+	// (supported values: priorityClassName, runtimeClassName, qosClass, nodeName,
+	// schedulerName, serviceAccountName, topologyZone, topologyRegion, instanceType, arch, draDeviceClasses).
 	// +optional
 	BuiltinFields []string `json:"builtinFields,omitempty"`
 
@@ -495,7 +678,7 @@ type ResourceSelector struct {
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.windowDuration) && !has(self.windowDuration)) || (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration) == duration(oldSelf.windowDuration))",message="windowDuration is immutable once set"
 // +kubebuilder:validation:XValidation:rule="!has(self.rollup) || !has(self.rollup.windowDuration) || duration(self.rollup.windowDuration).getSeconds() % (has(self.windowDuration) ? duration(self.windowDuration).getSeconds() : 3600) == 0",message="rollup.windowDuration must be a whole multiple of windowDuration"
 // +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'SummaryOnly' || (has(self.rollup) && has(self.rollup.enabled) && self.rollup.enabled)",message="ledgerMode SummaryOnly requires rollup.enabled"
-// +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'StreamOnly' || (has(self.export) && (has(self.export.webhook) || has(self.export.s3) || has(self.export.file)))",message="ledgerMode StreamOnly requires at least one export sink"
+// +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'StreamOnly' || (has(self.export) && (has(self.export.webhook) || has(self.export.s3) || has(self.export.file) || has(self.export.otlp) || has(self.export.kafka) || (has(self.export.sinks) && size(self.export.sinks) > 0)))",message="ledgerMode StreamOnly requires at least one export sink"
 type ResourceMeterSpec struct {
 	// Selector defines which tenant namespaces and workload resources to meter.
 	// +optional
@@ -506,6 +689,11 @@ type ResourceMeterSpec struct {
 	// time the meter is unpaused.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
+
+	// DryRun runs the in-memory metering engine and reports status/metrics without persisting ledger
+	// objects to etcd or sending records to external export sinks.
+	// +optional
+	DryRun bool `json:"dryRun,omitempty"`
 
 	// WindowDuration is the deterministic UTC bucket size (for example "1h", "15m"). It must divide
 	// 24h evenly so bucket boundaries are globally aligned to UTC midnight.

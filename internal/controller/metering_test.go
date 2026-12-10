@@ -662,3 +662,101 @@ var _ = Describe("Shard ownership", func() {
 		}
 	})
 })
+
+var _ = Describe("Roadmap features integration (DryRun, Named Sinks, WindowManifest)", func() {
+	It("runs DryRun meters in memory without persisting ledgers or exporting", func() {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		h := newHarness()
+		h.opts.ExportPolicy = exporter.Policy{
+			AllowInsecureHTTP: true,
+			AllowCIDRs:        []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		}
+		h.start()
+		defer h.shutdown()
+
+		ns := newNamespace("dryrun")
+		meter := newMeter("dryrun-meter", func(s *meteringv1alpha1.ResourceMeterSpec) {
+			s.DryRun = true
+			s.Export = &meteringv1alpha1.ExportSpec{
+				Webhook: &meteringv1alpha1.WebhookSinkSpec{URL: srv.URL},
+			}
+		}, ns)
+		st := h.waitReady(meter.Name)
+
+		pod := newPod(ns, "dryrun-pod", "500m")
+		h.sync(meteringv1alpha1.MeteredKindPod, pod)
+		Eventually(tracked(st, string(pod.UID)), 10*time.Second, 50*time.Millisecond).Should(BeTrue())
+
+		h.clk.Set(h.base.Add(time.Minute))
+		h.rt.Tick(ctx)
+
+		Expect(usages(ns, meter.Name)).To(BeEmpty())
+		Expect(hits.Load()).To(Equal(int64(0)))
+
+		Eventually(func() bool {
+			var cur meteringv1alpha1.ResourceMeter
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(meter), &cur); err != nil {
+				return false
+			}
+			c := apimeta.FindStatusCondition(cur.Status.Conditions, meteringv1alpha1.ConditionDryRun)
+			return c != nil && c.Status == metav1.ConditionTrue
+		}, 10*time.Second, 50*time.Millisecond).Should(BeTrue())
+	})
+
+	It("emits WindowManifest and delivers via named export sinks on boundary seal", func() {
+		var mu sync.Mutex
+		var bodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			bodies = append(bodies, string(b))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		h := newHarness()
+		h.opts.ExportPolicy = exporter.Policy{
+			AllowInsecureHTTP: true,
+			AllowCIDRs:        []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		}
+		h.start()
+		defer h.shutdown()
+
+		ns := newNamespace("manifest")
+		meter := newMeter("manifest-meter", func(s *meteringv1alpha1.ResourceMeterSpec) {
+			s.Export = &meteringv1alpha1.ExportSpec{
+				EmitWindowManifest: true,
+				Sinks: []meteringv1alpha1.NamedExportSinkSpec{{
+					Name:    "primary-wh",
+					Webhook: &meteringv1alpha1.WebhookSinkSpec{URL: srv.URL},
+				}},
+			}
+		}, ns)
+		st := h.waitReady(meter.Name)
+
+		pod := newPod(ns, "manifest-pod", "1")
+		h.sync(meteringv1alpha1.MeteredKindPod, pod)
+		Eventually(tracked(st, string(pod.UID)), 10*time.Second, 50*time.Millisecond).Should(BeTrue())
+
+		h.clk.Set(h.base.Add(time.Minute))
+		h.rt.Tick(ctx)
+
+		Eventually(func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, b := range bodies {
+				if strings.Contains(b, exporter.CloudEventTypeManifest) {
+					return true
+				}
+			}
+			return false
+		}, 10*time.Second, 50*time.Millisecond).Should(BeTrue())
+	})
+})

@@ -54,24 +54,31 @@ import (
 // +kubebuilder:rbac:groups="",namespace=metering-system,resources=secrets,verbs=get
 
 const (
-	defaultCheckpointInterval = 30 * time.Second
-	defaultExportQueueSize    = 100000
-	maxBackfill               = 24 * time.Hour
+	defaultCheckpointInterval    = 30 * time.Second
+	defaultExportQueueSize       = 100000
+	defaultMaxSummaryGroupsPerNS = 500
+	defaultPeakSampleInterval    = 60 * time.Second
+	maxBackfill                  = 24 * time.Hour
 )
 
 // Options configures the metering runtime.
 type Options struct {
-	ClusterName         string
-	Workers             int
-	ShardIndex          int
-	ShardTotal          int
-	ControllerNamespace string
-	ExportPolicy        exporter.Policy
-	ExportBatchSize     int
-	ExportFlushInterval time.Duration
-	ExportQueueSize     int
-	GCInterval          time.Duration
-	CheckpointInterval  time.Duration
+	ClusterName                string
+	Workers                    int
+	ShardIndex                 int
+	ShardTotal                 int
+	ControllerNamespace        string
+	ExportPolicy               exporter.Policy
+	ExportBatchSize            int
+	ExportFlushInterval        time.Duration
+	ExportQueueSize            int
+	ExportSpillDir             string
+	ExportSpillMaxBytes        int64
+	MaxSummaryGroupsPerNS      int
+	EnablePeakUsageObservation bool
+	PeakSampleInterval         time.Duration
+	GCInterval                 time.Duration
+	CheckpointInterval         time.Duration
 	// Clock returns the current time (injectable for tests).
 	Clock func() time.Time
 	// RequestRestart asks the process to restart gracefully (cache projection widened).
@@ -101,7 +108,9 @@ type Metering struct {
 	deleted   *metering.Tombstones[resKey, client.Object]
 	firstSeen *metering.FirstSeen
 	exportQ   chan exportItem
+	spill     *exporter.SpilloverWAL
 	vsEnabled atomic.Bool
+	gwEnabled atomic.Bool
 	kick      chan string
 }
 
@@ -110,19 +119,20 @@ type meterState struct {
 	name   string
 	engine *metering.Engine
 
-	mu      sync.Mutex
-	meter   *meteringv1alpha1.ResourceMeter
-	gen     int64
-	nsSel   labels.Selector
-	objSel  labels.Selector
-	nodeSel labels.Selector
-	sinks   []exporter.Sink
-	sinkErr error
-	settled time.Time
-	lastCP  time.Time
-	ready   bool
-	attrs   map[string]*metering.Attribution
-	pending map[string]metering.RollupContribution
+	mu       sync.Mutex
+	meter    *meteringv1alpha1.ResourceMeter
+	gen      int64
+	nsSel    labels.Selector
+	objSel   labels.Selector
+	nodeSel  labels.Selector
+	sinks    []exporter.Sink
+	sinkErr  error
+	settled  time.Time
+	lastCP   time.Time
+	ready    bool
+	attrs    map[string]*metering.Attribution
+	pending  map[string]metering.RollupContribution
+	nsGroups map[string]map[string]struct{} // key: "ns\x00bucketUnix" -> set of summary names
 }
 
 func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
@@ -174,8 +184,21 @@ func New(mgr manager.Manager, opts Options) *Metering {
 	if opts.GCInterval <= 0 {
 		opts.GCInterval = 15 * time.Minute
 	}
+	if opts.MaxSummaryGroupsPerNS <= 0 {
+		opts.MaxSummaryGroupsPerNS = defaultMaxSummaryGroupsPerNS
+	}
+	if opts.PeakSampleInterval <= 0 {
+		opts.PeakSampleInterval = defaultPeakSampleInterval
+	}
 	if opts.ControllerNamespace == "" {
 		opts.ControllerNamespace = "metering-system"
+	}
+	spill, err := exporter.NewSpilloverWAL(opts.ExportSpillDir, opts.ExportSpillMaxBytes, func(n int) {
+		metering.ExportSpillDroppedTotal.Add(float64(n))
+	})
+	if err != nil {
+		ctrl.Log.WithName("setup").Error(err, "failed to initialize export spillover WAL; spillover disabled",
+			"dir", opts.ExportSpillDir)
 	}
 	m := &Metering{
 		opts:     opts,
@@ -190,8 +213,12 @@ func New(mgr manager.Manager, opts Options) *Metering {
 			func(k resKey) { metering.RecordDeletedBufferEviction(string(k.Kind)) }),
 		firstSeen: metering.NewFirstSeen(),
 		exportQ:   make(chan exportItem, opts.ExportQueueSize),
+		spill:     spill,
 		kick:      make(chan string, 1024),
 		protected: append(slices.Clone(meteringv1alpha1.ProtectedSystemNamespaces), opts.ControllerNamespace),
+	}
+	if spill != nil {
+		metering.ExportSpillBytesGauge.Set(float64(spill.Bytes()))
 	}
 	m.secrets = opts.SecretResolver
 	if m.secrets == nil {
@@ -279,6 +306,7 @@ func (m *Metering) tickMeter(ctx context.Context, s *meterState, now time.Time) 
 			ctrl.LoggerFrom(ctx).Error(err, "rollup failed", "meter", s.name)
 			return
 		}
+		m.emitWindowManifests(ctx, s, seals, now)
 		if err := m.persistSettled(ctx, s, boundary); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "persisting settled watermark failed", "meter", s.name)
 			return
@@ -301,6 +329,9 @@ func (r *leaderRunnable) Start(ctx context.Context) error {
 	flushCtx, stopFlush := context.WithCancel(context.WithoutCancel(ctx))
 	wg.Go(func() { m.runExportFlusher(flushCtx) })
 	wg.Go(func() { m.runGC(ctx) })
+	if m.opts.EnablePeakUsageObservation {
+		wg.Go(func() { m.runPeakObserver(ctx) })
+	}
 	if !m.opts.DisableTimer {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()

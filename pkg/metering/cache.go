@@ -123,14 +123,16 @@ func CompactPodForCache(obj any) (any, error) {
 	stripObjectMeta(&pod.ObjectMeta)
 
 	pod.Spec = corev1.PodSpec{
-		NodeName:          pod.Spec.NodeName,
-		PriorityClassName: pod.Spec.PriorityClassName,
-		RuntimeClassName:  pod.Spec.RuntimeClassName,
-		Resources:         compactResourceRequirements(pod.Spec.Resources, false),
-		Overhead:          pod.Spec.Overhead,
-		ResourceClaims:    pod.Spec.ResourceClaims,
-		Containers:        compactContainers(pod.Spec.Containers, false, false),
-		InitContainers:    compactContainers(pod.Spec.InitContainers, true, false),
+		NodeName:           pod.Spec.NodeName,
+		PriorityClassName:  pod.Spec.PriorityClassName,
+		RuntimeClassName:   pod.Spec.RuntimeClassName,
+		SchedulerName:      pod.Spec.SchedulerName,
+		ServiceAccountName: pod.Spec.ServiceAccountName,
+		Resources:          compactResourceRequirements(pod.Spec.Resources, false),
+		Overhead:           pod.Spec.Overhead,
+		ResourceClaims:     pod.Spec.ResourceClaims,
+		Containers:         compactContainers(pod.Spec.Containers, false, false),
+		InitContainers:     compactContainers(pod.Spec.InitContainers, true, false),
 	}
 
 	pod.Status = corev1.PodStatus{

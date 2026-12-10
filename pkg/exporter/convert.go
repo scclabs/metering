@@ -39,6 +39,8 @@ const (
 	secretKeyAccessKeyID     = "accessKeyId"
 	secretKeySecretAccessKey = "secretAccessKey"
 	secretKeySessionToken    = "sessionToken"
+	secretKeySASLUsername    = "saslUsername"
+	secretKeySASLPassword    = "saslPassword"
 	// Keys present in kubernetes.io/service-account-token Secrets (refused, never read).
 	saKeyCACert    = "ca.crt"
 	saKeyNamespace = "namespace"
@@ -169,6 +171,47 @@ func BuildSinksFromExportSpec(
 		}
 		sinks = append(sinks, sink)
 	}
+	if spec.OTLP != nil {
+		sink, err := buildOTLPSink(ctx, SinkOTLP, spec.OTLP, resolve, policy)
+		if err != nil {
+			return nil, err
+		}
+		sinks = append(sinks, sink)
+	}
+	if spec.Kafka != nil {
+		sink, err := buildKafkaSink(ctx, SinkKafka, spec.Kafka, resolve, policy)
+		if err != nil {
+			return nil, err
+		}
+		sinks = append(sinks, sink)
+	}
+	for i := range spec.Sinks {
+		ns := &spec.Sinks[i]
+		name := strings.TrimSpace(ns.Name)
+		if name == "" {
+			return nil, configError("sinks", "named sink requires a non-empty name")
+		}
+		var inner Sink
+		var err error
+		switch {
+		case ns.Webhook != nil:
+			inner, err = buildWebhookSink(ctx, ns.Webhook, resolve, policy)
+		case ns.S3 != nil:
+			inner, err = buildS3Sink(ctx, ns.S3, resolve, policy)
+		case ns.File != nil:
+			inner, err = buildFileSink(ns.File, policy)
+		case ns.OTLP != nil:
+			inner, err = buildOTLPSink(ctx, name, ns.OTLP, resolve, policy)
+		case ns.Kafka != nil:
+			inner, err = buildKafkaSink(ctx, name, ns.Kafka, resolve, policy)
+		default:
+			return nil, configError(name, "named sink must configure one of webhook, s3, file, otlp, or kafka")
+		}
+		if err != nil {
+			return nil, err
+		}
+		sinks = append(sinks, NewFilteredSink(name, inner, ns.RecordTypes))
+	}
 	return sinks, nil
 }
 
@@ -185,6 +228,8 @@ func CredentialsFromSecretData(data map[string][]byte) Credentials {
 		AccessKeyID:     secretValue(data, secretKeyAccessKeyID),
 		SecretAccessKey: secretValue(data, secretKeySecretAccessKey),
 		SessionToken:    secretValue(data, secretKeySessionToken),
+		SASLUsername:    secretValue(data, secretKeySASLUsername),
+		SASLPassword:    secretValue(data, secretKeySASLPassword),
 	}
 }
 
@@ -287,6 +332,9 @@ func buildWebhookSink(
 	if err != nil {
 		return nil, configError(SinkWebhook, err.Error())
 	}
+	if format != FormatJSON && format != FormatCloudEvents && format != FormatFOCUS {
+		return nil, configError(SinkWebhook, fmt.Sprintf("webhook format %q is not supported", format))
+	}
 	u, err := parseSinkURL(cfg.URL, policy)
 	if err != nil {
 		return nil, configError(SinkWebhook, "invalid url: "+err.Error())
@@ -321,10 +369,15 @@ func buildS3Sink(
 		return nil, configError(SinkS3, err.Error())
 	}
 	var useGzip bool
+	compression := string(cfg.Compression)
 	switch cfg.Compression {
 	case "", meteringv1alpha1.ExportCompressionNone:
 	case meteringv1alpha1.ExportCompressionGzip:
 		useGzip = true
+	case meteringv1alpha1.ExportCompressionZstd, meteringv1alpha1.ExportCompressionSnappy:
+		if format != FormatParquet {
+			return nil, configError(SinkS3, fmt.Sprintf("compression %q is only supported for parquet format", cfg.Compression))
+		}
 	default:
 		return nil, configError(SinkS3, fmt.Sprintf("unsupported compression %q", cfg.Compression))
 	}
@@ -356,16 +409,17 @@ func buildS3Sink(
 		}
 	}
 	return &S3Sink{
-		endpoint:  endpoint,
-		region:    region,
-		bucket:    bucket,
-		prefix:    prefix,
-		pathStyle: pathStyle,
-		format:    format,
-		gzip:      useGzip,
-		creds:     creds,
-		client:    newHTTPClient(policy, false, sinkTimeout(cfg.Timeout, defaultS3Timeout)),
-		now:       time.Now,
+		endpoint:    endpoint,
+		region:      region,
+		bucket:      bucket,
+		prefix:      prefix,
+		pathStyle:   pathStyle,
+		format:      format,
+		compression: compression,
+		gzip:        useGzip,
+		creds:       creds,
+		client:      newHTTPClient(policy, false, sinkTimeout(cfg.Timeout, defaultS3Timeout)),
+		now:         time.Now,
 	}, nil
 }
 
@@ -381,7 +435,51 @@ func buildFileSink(cfg *meteringv1alpha1.FileSinkSpec, policy Policy) (*FileSink
 	if err != nil {
 		return nil, configError(SinkFile, err.Error())
 	}
-	return &FileSink{root: policy.FileRoot, directory: dir, format: format}, nil
+	return &FileSink{root: policy.FileRoot, directory: dir, format: format, compression: string(cfg.Compression)}, nil
+}
+
+func buildOTLPSink(
+	ctx context.Context,
+	name string,
+	cfg *meteringv1alpha1.OTLPSinkSpec,
+	resolve SecretResolverFunc,
+	policy Policy,
+) (*OTLPSink, error) {
+	if name == "" {
+		name = SinkOTLP
+	}
+	u, err := parseSinkURL(cfg.Endpoint, policy)
+	if err != nil {
+		return nil, configError(name, "invalid endpoint: "+err.Error())
+	}
+	headers, err := validateHeaders(cfg.Headers)
+	if err != nil {
+		return nil, configError(name, err.Error())
+	}
+	flatHeaders := make(map[string]string, len(headers))
+	for k, vals := range headers {
+		if len(vals) > 0 {
+			flatHeaders[k] = vals[0]
+		}
+	}
+	useGzip := cfg.Compression == "" || cfg.Compression == meteringv1alpha1.ExportCompressionGzip
+	if !useGzip && cfg.Compression != meteringv1alpha1.ExportCompressionNone {
+		return nil, configError(name, fmt.Sprintf("unsupported otlp compression %q", cfg.Compression))
+	}
+	var creds Credentials
+	if cfg.SecretRef != nil {
+		if creds, err = resolveSecretCredentials(ctx, name, *cfg.SecretRef, resolve); err != nil {
+			return nil, err
+		}
+	}
+	return &OTLPSink{
+		name:     name,
+		endpoint: u,
+		headers:  flatHeaders,
+		gzip:     useGzip,
+		creds:    creds,
+		client:   newHTTPClient(policy, cfg.InsecureSkipVerify, sinkTimeout(cfg.Timeout, defaultOTLPTimeout)),
+	}, nil
 }
 
 func resolveSecretCredentials(

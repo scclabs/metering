@@ -162,13 +162,16 @@ const (
 
 // Slot is the pointer-free integration state of one resource inside its current window.
 type Slot struct {
-	WinStart int64
-	Mark     int64 // usage is integrated up to Mark (exclusive)
-	First    int32 // first accrued second as offset from WinStart, -1 when none
-	Active   int32 // accrued seconds in this window (bounded by the window length)
-	Rate     Vec
-	Acc      Vec
-	Flags    uint8
+	WinStart    int64
+	Mark        int64 // usage is integrated up to Mark (exclusive)
+	First       int32 // first accrued second as offset from WinStart, -1 when none
+	Active      int32 // accrued seconds in this window (bounded by the window length)
+	Rate        Vec
+	Acc         Vec
+	PeakCPU     int64 // optional observed peak CPU in millicores
+	PeakMem     int64 // optional observed peak memory in bytes
+	PeakSamples int32 // number of peak metric samples observed in this window
+	Flags       uint8
 }
 
 // slotMeta is the compact identity of a slot; namespace and type strings are interned.
@@ -247,6 +250,9 @@ type Sealed struct {
 	Usage       Vec
 	Rate        Vec
 	Ext         []ExtEntry
+	PeakCPU     int64
+	PeakMem     int64
+	PeakSamples int32
 }
 
 // Engine integrates resource-seconds for every resource matched by one ResourceMeter on an
@@ -571,6 +577,48 @@ func (e *Engine) Paused() bool {
 	return e.paused
 }
 
+// RecordPeak records an optional observed actual CPU/Memory sample for uid inside its current window.
+// Peak values are informational only and never alter deterministic request-based integration.
+func (e *Engine) RecordPeak(uid string, cpuMilli, memBytes int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	i, ok := e.index[uid]
+	if !ok {
+		return
+	}
+	s := &e.slots[i]
+	if cpuMilli > s.PeakCPU {
+		s.PeakCPU = cpuMilli
+	}
+	if memBytes > s.PeakMem {
+		s.PeakMem = memBytes
+	}
+	if s.PeakSamples < math.MaxInt32 {
+		s.PeakSamples++
+	}
+}
+
+// NamespaceSlotStats returns total active slots and the maximum share held by any single Namespace.
+func (e *Engine) NamespaceSlotStats() (total int, topRatio float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	total = len(e.index)
+	if total == 0 {
+		return 0, 0
+	}
+	counts := make(map[string]int, 16)
+	maxNS := 0
+	for _, i := range e.index {
+		ns := e.meta[i].ns
+		c := counts[ns] + 1
+		counts[ns] = c
+		if c > maxNS {
+			maxNS = c
+		}
+	}
+	return total, float64(maxNS) / float64(total)
+}
+
 // UIDs returns the tracked UIDs of one kind (all kinds when kind is empty).
 func (e *Engine) UIDs(kind meteringv1alpha1.MeteredResourceKind) []ResourceID {
 	e.mu.Lock()
@@ -638,6 +686,7 @@ func (e *Engine) advance(i int32, t int64, dst []Sealed) []Sealed {
 			dst = append(dst, e.snapshot(i, true, false))
 		}
 		s.WinStart, s.Acc, s.Active, s.First = b, Vec{}, 0, -1
+		s.PeakCPU, s.PeakMem, s.PeakSamples = 0, 0, 0
 		ext := e.getExt(i)
 		for k := range ext {
 			ext[k].Acc = 0
@@ -670,6 +719,7 @@ func (e *Engine) snapshot(i int32, final, ended bool) Sealed {
 		WindowStart: s.WinStart, WindowEnd: s.WinStart + e.step,
 		First: s.WinStart + int64(s.First), Last: s.Mark, Active: int64(s.Active),
 		Ended: ended, Final: final, Usage: s.Acc, Rate: s.Rate,
+		PeakCPU: s.PeakCPU, PeakMem: s.PeakMem, PeakSamples: s.PeakSamples,
 	}
 	if s.First < 0 {
 		out.First = min(s.Mark, out.WindowEnd)

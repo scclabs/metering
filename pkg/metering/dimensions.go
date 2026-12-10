@@ -34,6 +34,8 @@ const (
 	DimensionLoadBalancerClass = "loadBalancerClass"
 	// DimensionVolumeSnapshotClass records the VolumeSnapshotClassName automatically.
 	DimensionVolumeSnapshotClass = "volumeSnapshotClassName"
+	// DimensionGatewayClass records the Gateway gatewayClassName automatically.
+	DimensionGatewayClass = "gatewayClassName"
 	// DimensionPriorityClassName is the built-in Pod priorityClassName dimension key.
 	DimensionPriorityClassName = "priorityClassName"
 	// DimensionRuntimeClassName is the built-in Pod runtimeClassName dimension key.
@@ -42,6 +44,20 @@ const (
 	DimensionQOSClass = "qosClass"
 	// DimensionNodeName is the built-in Pod/Node nodeName dimension key.
 	DimensionNodeName = "nodeName"
+	// DimensionSchedulerName is the built-in Pod schedulerName dimension key.
+	DimensionSchedulerName = "schedulerName"
+	// DimensionServiceAccountName is the built-in Pod serviceAccountName dimension key.
+	DimensionServiceAccountName = "serviceAccountName"
+	// DimensionTopologyZone is the built-in standard Kubernetes topology zone dimension key.
+	DimensionTopologyZone = "topologyZone"
+	// DimensionTopologyRegion is the built-in standard Kubernetes topology region dimension key.
+	DimensionTopologyRegion = "topologyRegion"
+	// DimensionInstanceType is the built-in standard Kubernetes node instance-type dimension key.
+	DimensionInstanceType = "instanceType"
+	// DimensionArch is the built-in standard Kubernetes node architecture dimension key.
+	DimensionArch = "arch"
+	// DimensionDRADeviceClasses is the built-in Pod DRA DeviceClassName list dimension key.
+	DimensionDRADeviceClasses = "draDeviceClasses"
 
 	maxDimensionKeys = 64
 )
@@ -98,12 +114,12 @@ func ExtractDimensions(
 }
 
 // ExtractPodBuiltinFields extracts supported built-in Pod fields
-// (priorityClassName, runtimeClassName, qosClass, nodeName).
+// (priorityClassName, runtimeClassName, qosClass, nodeName, schedulerName, serviceAccountName).
 func ExtractPodBuiltinFields(pod *corev1.Pod) map[string]string {
 	if pod == nil {
 		return nil
 	}
-	out := make(map[string]string, 4)
+	out := make(map[string]string, 6)
 	if v := strings.TrimSpace(pod.Spec.PriorityClassName); v != "" {
 		out[DimensionPriorityClassName] = v
 	}
@@ -118,10 +134,62 @@ func ExtractPodBuiltinFields(pod *corev1.Pod) map[string]string {
 	if v := strings.TrimSpace(pod.Spec.NodeName); v != "" {
 		out[DimensionNodeName] = v
 	}
+	if v := strings.TrimSpace(pod.Spec.SchedulerName); v != "" {
+		out[DimensionSchedulerName] = v
+	}
+	if v := strings.TrimSpace(pod.Spec.ServiceAccountName); v != "" {
+		out[DimensionServiceAccountName] = v
+	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+// AppendNodeTopologyBuiltinFields populates standard Kubernetes node topology built-in fields
+// (topologyZone, topologyRegion, instanceType, arch) from node labels.
+func AppendNodeTopologyBuiltinFields(dst map[string]string, nodeLabels map[string]string) map[string]string {
+	if len(nodeLabels) == 0 {
+		return dst
+	}
+	mappings := [][2]string{
+		{"topology.kubernetes.io/zone", DimensionTopologyZone},
+		{"topology.kubernetes.io/region", DimensionTopologyRegion},
+		{"node.kubernetes.io/instance-type", DimensionInstanceType},
+		{"kubernetes.io/arch", DimensionArch},
+	}
+	for _, pair := range mappings {
+		if v := strings.TrimSpace(nodeLabels[pair[0]]); v != "" {
+			if dst == nil {
+				dst = make(map[string]string, 4)
+			}
+			dst[pair[1]] = v
+		}
+	}
+	return dst
+}
+
+// AppendDRABuiltinFields populates the draDeviceClasses built-in field from resolved DRA claims.
+func AppendDRABuiltinFields(dst map[string]string, claims []DRAClaimAllocation) map[string]string {
+	if len(claims) == 0 {
+		return dst
+	}
+	classes := make([]string, 0, len(claims))
+	for _, c := range claims {
+		if name := strings.TrimSpace(c.DeviceClassName); name != "" {
+			classes = append(classes, name)
+		}
+	}
+	if len(classes) == 0 {
+		return dst
+	}
+	slices.Sort(classes)
+	classes = slices.Compact(classes)
+	if dst == nil {
+		dst = make(map[string]string, 1)
+	}
+	dst[DimensionDRADeviceClasses] = strings.Join(classes, ",")
+	return dst
 }
 
 func copySelectedKeys(dst, src map[string]string, keys []string, aliases map[string]string) {

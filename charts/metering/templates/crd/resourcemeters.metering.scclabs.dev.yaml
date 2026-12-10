@@ -79,7 +79,8 @@ spec:
                   builtinFields:
                     description: |-
                       BuiltinFields lists built-in Kubernetes resource fields to extract as dimensions
-                      (supported values: priorityClassName, runtimeClassName, qosClass, nodeName).
+                      (supported values: priorityClassName, runtimeClassName, qosClass, nodeName,
+                      schedulerName, serviceAccountName, topologyZone, topologyRegion, instanceType, arch, draDeviceClasses).
                     items:
                       type: string
                     type: array
@@ -134,10 +135,20 @@ spec:
                       type: string
                     type: array
                 type: object
+              dryRun:
+                description: |-
+                  DryRun runs the in-memory metering engine and reports status/metrics without persisting ledger
+                  objects to etcd or sending records to external export sinks.
+                type: boolean
               export:
                 description: Export configures external sinks and deletion hold policy
                   for sealed usage records.
                 properties:
+                  emitWindowManifest:
+                    description: |-
+                      EmitWindowManifest emits a per-shard UTC window reconciliation manifest (record count, resource totals,
+                      and batch hashes) to supporting sinks once each window seals.
+                    type: boolean
                   exportMaxHoldPeriod:
                     default: 24h
                     description: |-
@@ -150,20 +161,32 @@ spec:
                   file:
                     description: File configures a local filesystem export sink.
                     properties:
+                      compression:
+                        default: none
+                        description: Compression selects optional payload compression
+                          (none, gzip, zstd, snappy).
+                        enum:
+                        - none
+                        - gzip
+                        - zstd
+                        - snappy
+                        type: string
                       directory:
                         description: Directory is the relative sub-directory under
-                          --export-file-root where partitioned JSONL files are written.
+                          --export-file-root where partitioned files are written.
                         maxLength: 512
                         minLength: 1
                         type: string
                       format:
                         default: json
                         description: Format selects the payload serialization format
-                          (json, cloudevents, or focus).
+                          (json, cloudevents, focus, parquet, or csv).
                         enum:
                         - json
                         - cloudevents
                         - focus
+                        - parquet
+                        - csv
                         type: string
                     required:
                     - directory
@@ -172,6 +195,147 @@ spec:
                     description: IncludeSummaries exports ResourceUsageSummary records
                       in addition to ResourceUsage records when true.
                     type: boolean
+                  kafka:
+                    description: Kafka configures a Kafka/Redpanda streaming export
+                      sink.
+                    properties:
+                      brokers:
+                        description: Brokers lists bootstrap broker host:port addresses.
+                        items:
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                      compression:
+                        default: snappy
+                        description: Compression selects Kafka batch compression (none,
+                          gzip, zstd, snappy; defaults to snappy).
+                        enum:
+                        - none
+                        - gzip
+                        - zstd
+                        - snappy
+                        type: string
+                      format:
+                        default: json
+                        description: Format selects the record serialization format
+                          (json, cloudevents, or focus).
+                        enum:
+                        - json
+                        - cloudevents
+                        - focus
+                        - parquet
+                        - csv
+                        type: string
+                        x-kubernetes-validations:
+                        - message: kafka format must be json, cloudevents, or focus
+                          rule: self in ['json', 'cloudevents', 'focus']
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify skips TLS certificate verification
+                          when TLS is true.
+                        type: boolean
+                      saslMechanism:
+                        default: NONE
+                        description: SASLMechanism selects SASL authentication (NONE,
+                          PLAIN, SCRAM-SHA-256, SCRAM-SHA-512).
+                        enum:
+                        - NONE
+                        - PLAIN
+                        - SCRAM-SHA-256
+                        - SCRAM-SHA-512
+                        type: string
+                      secretRef:
+                        description: SecretRef references a Secret (in the controller
+                          Namespace) providing saslUsername and saslPassword.
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the Kafka produce timeout.
+                        type: string
+                      tls:
+                        description: TLS enables TLS transport encryption to Kafka
+                          brokers.
+                        type: boolean
+                      topic:
+                        description: Topic is the target Kafka topic receiving serialized
+                          metering records.
+                        maxLength: 249
+                        minLength: 1
+                        type: string
+                    required:
+                    - brokers
+                    - topic
+                    type: object
+                  otlp:
+                    description: OTLP configures an OpenTelemetry OTLP/HTTP logs export
+                      sink.
+                    properties:
+                      compression:
+                        default: gzip
+                        description: Compression selects HTTP request body compression
+                          (none or gzip; defaults to gzip).
+                        enum:
+                        - none
+                        - gzip
+                        - zstd
+                        - snappy
+                        type: string
+                        x-kubernetes-validations:
+                        - message: otlp compression must be none or gzip
+                          rule: self in ['none', 'gzip']
+                      endpoint:
+                        description: Endpoint is the target OTLP/HTTP logs endpoint
+                          URL (for example https://otel-collector:4318/v1/logs).
+                        maxLength: 2048
+                        type: string
+                        x-kubernetes-validations:
+                        - message: endpoint must use the https:// (or explicitly allowed
+                            http://) scheme
+                          rule: self.startsWith('https://') || self.startsWith('http://')
+                      headers:
+                        additionalProperties:
+                          type: string
+                        description: Headers specifies additional static, non-sensitive
+                          HTTP headers sent with each request.
+                        maxProperties: 32
+                        type: object
+                        x-kubernetes-validations:
+                        - message: headers must not set credential, routing, or cloud
+                            metadata headers
+                          rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                            'proxy-authorization', 'cookie', 'set-cookie', 'host',
+                            'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                            && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
+                            && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify skips TLS certificate verification
+                          when true.
+                        type: boolean
+                      secretRef:
+                        description: SecretRef optionally references a Secret (in
+                          the controller Namespace) providing bearerToken.
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      timeout:
+                        description: Timeout overrides the HTTP request timeout.
+                        type: string
+                    required:
+                    - endpoint
+                    type: object
                   requireExportBeforeDelete:
                     description: |-
                       RequireExportBeforeDelete blocks TTL deletion of closed records until exported
@@ -192,6 +356,8 @@ spec:
                         enum:
                         - none
                         - gzip
+                        - zstd
+                        - snappy
                         type: string
                       endpoint:
                         description: Endpoint is the optional custom S3 endpoint URL
@@ -205,6 +371,8 @@ spec:
                         - json
                         - cloudevents
                         - focus
+                        - parquet
+                        - csv
                         type: string
                       prefix:
                         description: Prefix is an optional key prefix prepended to
@@ -238,6 +406,353 @@ spec:
                     - bucket
                     - secretRef
                     type: object
+                  sinks:
+                    description: Sinks configures multiple named export sinks with
+                      optional per-sink recordType filtering.
+                    items:
+                      description: NamedExportSinkSpec declares a named export destination
+                        with optional record-type filtering.
+                      properties:
+                        file:
+                          description: File configures a local filesystem export sink.
+                          properties:
+                            compression:
+                              default: none
+                              description: Compression selects optional payload compression
+                                (none, gzip, zstd, snappy).
+                              enum:
+                              - none
+                              - gzip
+                              - zstd
+                              - snappy
+                              type: string
+                            directory:
+                              description: Directory is the relative sub-directory
+                                under --export-file-root where partitioned files are
+                                written.
+                              maxLength: 512
+                              minLength: 1
+                              type: string
+                            format:
+                              default: json
+                              description: Format selects the payload serialization
+                                format (json, cloudevents, focus, parquet, or csv).
+                              enum:
+                              - json
+                              - cloudevents
+                              - focus
+                              - parquet
+                              - csv
+                              type: string
+                          required:
+                          - directory
+                          type: object
+                        kafka:
+                          description: Kafka configures a Kafka/Redpanda streaming
+                            export sink.
+                          properties:
+                            brokers:
+                              description: Brokers lists bootstrap broker host:port
+                                addresses.
+                              items:
+                                type: string
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                            compression:
+                              default: snappy
+                              description: Compression selects Kafka batch compression
+                                (none, gzip, zstd, snappy; defaults to snappy).
+                              enum:
+                              - none
+                              - gzip
+                              - zstd
+                              - snappy
+                              type: string
+                            format:
+                              default: json
+                              description: Format selects the record serialization
+                                format (json, cloudevents, or focus).
+                              enum:
+                              - json
+                              - cloudevents
+                              - focus
+                              - parquet
+                              - csv
+                              type: string
+                              x-kubernetes-validations:
+                              - message: kafka format must be json, cloudevents, or
+                                  focus
+                                rule: self in ['json', 'cloudevents', 'focus']
+                            insecureSkipVerify:
+                              description: InsecureSkipVerify skips TLS certificate
+                                verification when TLS is true.
+                              type: boolean
+                            saslMechanism:
+                              default: NONE
+                              description: SASLMechanism selects SASL authentication
+                                (NONE, PLAIN, SCRAM-SHA-256, SCRAM-SHA-512).
+                              enum:
+                              - NONE
+                              - PLAIN
+                              - SCRAM-SHA-256
+                              - SCRAM-SHA-512
+                              type: string
+                            secretRef:
+                              description: SecretRef references a Secret (in the controller
+                                Namespace) providing saslUsername and saslPassword.
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            timeout:
+                              description: Timeout overrides the Kafka produce timeout.
+                              type: string
+                            tls:
+                              description: TLS enables TLS transport encryption to
+                                Kafka brokers.
+                              type: boolean
+                            topic:
+                              description: Topic is the target Kafka topic receiving
+                                serialized metering records.
+                              maxLength: 249
+                              minLength: 1
+                              type: string
+                          required:
+                          - brokers
+                          - topic
+                          type: object
+                        name:
+                          description: Name uniquely identifies this sink inside the
+                            ResourceMeter and is recorded in status.exportedSinks.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        otlp:
+                          description: OTLP configures an OpenTelemetry OTLP/HTTP
+                            logs export sink.
+                          properties:
+                            compression:
+                              default: gzip
+                              description: Compression selects HTTP request body compression
+                                (none or gzip; defaults to gzip).
+                              enum:
+                              - none
+                              - gzip
+                              - zstd
+                              - snappy
+                              type: string
+                              x-kubernetes-validations:
+                              - message: otlp compression must be none or gzip
+                                rule: self in ['none', 'gzip']
+                            endpoint:
+                              description: Endpoint is the target OTLP/HTTP logs endpoint
+                                URL (for example https://otel-collector:4318/v1/logs).
+                              maxLength: 2048
+                              type: string
+                              x-kubernetes-validations:
+                              - message: endpoint must use the https:// (or explicitly
+                                  allowed http://) scheme
+                                rule: self.startsWith('https://') || self.startsWith('http://')
+                            headers:
+                              additionalProperties:
+                                type: string
+                              description: Headers specifies additional static, non-sensitive
+                                HTTP headers sent with each request.
+                              maxProperties: 32
+                              type: object
+                              x-kubernetes-validations:
+                              - message: headers must not set credential, routing,
+                                  or cloud metadata headers
+                                rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                                  'proxy-authorization', 'cookie', 'set-cookie', 'host',
+                                  'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                                  && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
+                                  && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                            insecureSkipVerify:
+                              description: InsecureSkipVerify skips TLS certificate
+                                verification when true.
+                              type: boolean
+                            secretRef:
+                              description: SecretRef optionally references a Secret
+                                (in the controller Namespace) providing bearerToken.
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            timeout:
+                              description: Timeout overrides the HTTP request timeout.
+                              type: string
+                          required:
+                          - endpoint
+                          type: object
+                        recordTypes:
+                          description: |-
+                            RecordTypes optionally filters which record types this sink receives ("ResourceUsage", "ResourceUsageSummary").
+                            When empty, the sink receives ResourceUsage records (plus ResourceUsageSummary when includeSummaries is true).
+                          items:
+                            type: string
+                          maxItems: 2
+                          type: array
+                        s3:
+                          description: S3 configures an S3-compatible object storage
+                            export sink.
+                          properties:
+                            bucket:
+                              description: Bucket is the destination S3 bucket name.
+                              type: string
+                            compression:
+                              default: none
+                              description: |-
+                                Compression selects the object payload compression (none or gzip; defaults to none).
+                                gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+                              enum:
+                              - none
+                              - gzip
+                              - zstd
+                              - snappy
+                              type: string
+                            endpoint:
+                              description: Endpoint is the optional custom S3 endpoint
+                                URL (for example MinIO or Ceph RGW).
+                              type: string
+                            format:
+                              default: json
+                              description: Format selects the payload serialization
+                                format (json, cloudevents, or focus).
+                              enum:
+                              - json
+                              - cloudevents
+                              - focus
+                              - parquet
+                              - csv
+                              type: string
+                            prefix:
+                              description: Prefix is an optional key prefix prepended
+                                to exported object keys.
+                              type: string
+                            region:
+                              description: Region specifies the AWS/S3 region used
+                                for SigV4 signing.
+                              type: string
+                            secretRef:
+                              description: |-
+                                SecretRef references a Secret (in the controller Namespace) providing the
+                                accessKeyId, secretAccessKey, and optional sessionToken keys.
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            timeout:
+                              description: Timeout overrides the S3 HTTP PUT timeout.
+                              type: string
+                            usePathStyle:
+                              description: UsePathStyle enables path-style S3 addressing
+                                instead of virtual-hosted-style URLs.
+                              type: boolean
+                          required:
+                          - bucket
+                          - secretRef
+                          type: object
+                        webhook:
+                          description: Webhook configures an HTTP webhook export sink.
+                          properties:
+                            format:
+                              default: json
+                              description: Format selects the payload serialization
+                                format (json, cloudevents, or focus).
+                              enum:
+                              - json
+                              - cloudevents
+                              - focus
+                              - parquet
+                              - csv
+                              type: string
+                              x-kubernetes-validations:
+                              - message: webhook format must be json, cloudevents,
+                                  or focus
+                                rule: self in ['json', 'cloudevents', 'focus']
+                            headers:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                Headers specifies additional static, non-sensitive HTTP headers sent with each request.
+                                Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
+                                Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
+                              maxProperties: 32
+                              type: object
+                              x-kubernetes-validations:
+                              - message: headers must not set credential, routing,
+                                  or cloud metadata headers
+                                rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                                  'proxy-authorization', 'cookie', 'set-cookie', 'host',
+                                  'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                                  && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
+                                  && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                            insecureSkipVerify:
+                              description: InsecureSkipVerify skips TLS certificate
+                                verification when true.
+                              type: boolean
+                            secretRef:
+                              description: |-
+                                SecretRef optionally references a Secret (in the controller Namespace) providing
+                                the bearerToken and/or hmacSecret keys.
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            timeout:
+                              description: Timeout overrides the HTTP request timeout.
+                              type: string
+                            url:
+                              description: |-
+                                URL is the target HTTPS endpoint receiving exported records. Plain http:// URLs are
+                                rejected at runtime unless the controller runs with --export-allow-insecure-http.
+                              maxLength: 2048
+                              type: string
+                              x-kubernetes-validations:
+                              - message: url must use the https:// (or explicitly
+                                  allowed http://) scheme
+                                rule: self.startsWith('https://') || self.startsWith('http://')
+                          required:
+                          - url
+                          type: object
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: each named sink must configure exactly one of webhook,
+                          s3, file, otlp, or kafka
+                        rule: '(has(self.webhook) ? 1 : 0) + (has(self.s3) ? 1 : 0)
+                          + (has(self.file) ? 1 : 0) + (has(self.otlp) ? 1 : 0) +
+                          (has(self.kafka) ? 1 : 0) == 1'
+                    maxItems: 16
+                    type: array
                   webhook:
                     description: Webhook configures an HTTP webhook export sink.
                     properties:
@@ -249,7 +764,12 @@ spec:
                         - json
                         - cloudevents
                         - focus
+                        - parquet
+                        - csv
                         type: string
+                        x-kubernetes-validations:
+                        - message: webhook format must be json, cloudevents, or focus
+                          rule: self in ['json', 'cloudevents', 'focus']
                       headers:
                         additionalProperties:
                           type: string
@@ -301,6 +821,10 @@ spec:
                     - url
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: export.sinks names must be unique
+                  rule: '!has(self.sinks) || self.sinks.all(a, self.sinks.filter(b,
+                    b.name == a.name).size() == 1)'
               ledgerMode:
                 default: PerResourceOnSeal
                 description: |-
@@ -388,6 +912,25 @@ spec:
                     description: IncludeOverhead includes pod.Spec.Overhead in metered
                       Pod resource quantities when true.
                     type: boolean
+                  resourceFilter:
+                    description: ResourceFilter optionally includes or excludes Pod
+                      resource names by prefix or exact match.
+                    properties:
+                      excludePrefixes:
+                        description: ExcludePrefixes skips resources matching any
+                          prefix or exact name (takes precedence over IncludePrefixes).
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      includePrefixes:
+                        description: IncludePrefixes restricts metering to resources
+                          matching at least one prefix or exact name when non-empty.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                    type: object
                   resourcePolicy:
                     default: Requests
                     description: |-
@@ -444,6 +987,15 @@ spec:
                       - Workload
                       - ResourceKind
                       type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  groupByDimensions:
+                    description: |-
+                      GroupByDimensions additionally groups rollup summaries by the values of the specified dimension keys
+                      (for example ["instanceType", "storageClassName"]). At most 4 keys are allowed to bound cardinality.
+                    items:
+                      type: string
+                    maxItems: 4
                     type: array
                     x-kubernetes-list-type: set
                   retentionPeriod:
@@ -594,6 +1146,7 @@ spec:
                       - Service
                       - Node
                       - ResourceQuota
+                      - Gateway
                       type: string
                     type: array
                 type: object
@@ -625,7 +1178,8 @@ spec:
             - message: ledgerMode StreamOnly requires at least one export sink
               rule: '!has(self.ledgerMode) || self.ledgerMode != ''StreamOnly'' ||
                 (has(self.export) && (has(self.export.webhook) || has(self.export.s3)
-                || has(self.export.file)))'
+                || has(self.export.file) || has(self.export.otlp) || has(self.export.kafka)
+                || (has(self.export.sinks) && size(self.export.sinks) > 0)))'
           status:
             description: status defines the observed state of ResourceMeter
             properties:

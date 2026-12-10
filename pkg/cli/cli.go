@@ -44,7 +44,10 @@ Usage:
 
 Commands:
   query    Aggregate records into Core·h / GiB·h / Unit·h (alias: summary)
-  export   Stream records as json, jsonl, cloudevents, focus or csv
+  export   Stream records as json, jsonl, cloudevents, focus, parquet or csv
+  status   Show ResourceMeter health, shard watermark lag, overlaps and export backlog
+  explain  Explain how ResourceMeters match a Pod/PVC/Service/Node and compute requests/dimensions
+  audit    Check sealed windows for gaps, export backlog, policy overlaps and saturated usage
   version  Print the CLI version
   help     Show help for a command
 
@@ -98,6 +101,9 @@ var subcommands = map[string]subcommand{
 	"query":   {usage: queryUsage, run: runQuery},
 	"summary": {usage: queryUsage, run: runQuery},
 	"export":  {usage: exportUsage, run: runExport},
+	"status":  {usage: statusUsage, run: runStatus},
+	"explain": {usage: explainUsage, run: runExplain},
+	"audit":   {usage: auditUsage, run: runAudit},
 }
 
 // Main runs the CLI with process arguments and returns the process exit code.

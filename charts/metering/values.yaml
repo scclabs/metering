@@ -43,6 +43,14 @@ manager:
   ## Interval of the background export-retry and TTL garbage-collection loop (--gc-interval)
   gcInterval: 15m
 
+  ## Maximum rollup summary groups per Namespace per rollup window (--max-summary-groups-per-ns)
+  maxSummaryGroupsPerNS: 500
+
+  ## Optional observed actual CPU/Memory peak sampling via metrics.k8s.io (informational only)
+  peakUsageObservation:
+    enabled: false
+    interval: 60s
+
   ## Export pipeline settings
   export:
     ## Allow plain http:// webhook/S3 endpoints (--export-allow-insecure-http). Not recommended.
@@ -54,6 +62,12 @@ manager:
     batchSize: 5000
     ## Maximum delay before a partial batch is flushed (--export-flush-interval)
     flushInterval: 2s
+    ## Bounded local spillover WAL for StreamOnly/queue overflow (--export-spill-dir / --export-spill-max-bytes)
+    spillover:
+      enabled: false
+      path: /var/lib/metering/spill
+      maxBytes: 1073741824
+      sizeLimit: 1Gi
     ## File sink sandbox root (--export-file-root). When disabled every FileSink is rejected.
     fileRoot:
       enabled: false
@@ -157,6 +171,10 @@ rbac:
     devbox: true
     ## VolumeSnapshot metering (snapshot.storage.k8s.io volumesnapshots get/list/watch)
     snapshots: false
+    ## Gateway API metering (gateway.networking.k8s.io gateways get/list/watch)
+    gatewayApi: false
+    ## Optional PodMetrics peak usage observation (metrics.k8s.io pods get/list)
+    podMetrics: false
 
   ## Convenience ClusterRoles: resourcemeter admin/editor/viewer and ledger admin/viewer (ledgers are read-only for tenants)
   helpers:

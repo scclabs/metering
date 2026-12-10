@@ -23,6 +23,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -63,16 +64,17 @@ const (
 // where batchhash is derived from the sorted record UIDs, so retrying the same batch overwrites
 // the same object (idempotent). Chunks producing no lines (zero-usage FOCUS) are skipped.
 type S3Sink struct {
-	endpoint  *url.URL
-	region    string
-	bucket    string
-	prefix    []string
-	pathStyle bool
-	format    string
-	gzip      bool
-	creds     Credentials
-	client    *http.Client
-	now       func() time.Time
+	endpoint    *url.URL
+	region      string
+	bucket      string
+	prefix      []string
+	pathStyle   bool
+	format      string
+	compression string
+	gzip        bool
+	creds       Credentials
+	client      *http.Client
+	now         func() time.Time
 }
 
 // Name returns the sink identifier.
@@ -96,7 +98,21 @@ func (s *S3Sink) Export(ctx context.Context, records []ExportRecord) error {
 }
 
 func (s *S3Sink) putChunk(ctx context.Context, chunk []ExportRecord) error {
-	payload, err := FormatJSONL(s.format, chunk)
+	var (
+		payload     []byte
+		contentType = ContentTypeNDJSON
+		err         error
+	)
+	switch s.format {
+	case FormatParquet:
+		payload, err = EncodeParquet(chunk, s.compression)
+		contentType = ContentTypeParquet
+	case FormatCSV:
+		payload, err = EncodeCSV(chunk)
+		contentType = ContentTypeCSV
+	default:
+		payload, err = FormatJSONL(s.format, chunk)
+	}
 	if err != nil {
 		return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
 	}
@@ -104,7 +120,8 @@ func (s *S3Sink) putChunk(ctx context.Context, chunk []ExportRecord) error {
 		return nil
 	}
 	key := s.objectKey(chunk)
-	if s.gzip {
+	useGzip := s.gzip && s.format != FormatParquet
+	if useGzip {
 		if payload, err = gzipBytes(payload); err != nil {
 			return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
 		}
@@ -117,10 +134,30 @@ func (s *S3Sink) putChunk(ctx context.Context, chunk []ExportRecord) error {
 	}
 	req.URL = target
 	req.Host = target.Host
-	req.Header.Set(headerContentType, ContentTypeNDJSON)
-	if s.gzip {
+	req.Header.Set(headerContentType, contentType)
+	if useGzip {
 		req.Header.Set(headerContentEncoding, "gzip")
 	}
+	signS3Request(req, payload, s.region, s.creds, s.now())
+	return doRequest(s.client, req, SinkS3)
+}
+
+// ExportManifest uploads a per-shard UTC window reconciliation manifest JSON to S3 under _manifests/.
+func (s *S3Sink) ExportManifest(ctx context.Context, manifest WindowManifest) error {
+	payload, err := json.Marshal(manifest)
+	if err != nil {
+		return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
+	}
+	parts := append(slices.Clone(s.prefix), manifestRelativeSegments(manifest)...)
+	key := strings.Join(parts, "/")
+	target := s.targetURL(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(payload))
+	if err != nil {
+		return &ExportError{Sink: SinkS3, Class: ClassConfig, Detail: "build manifest request: " + redactURL(target)}
+	}
+	req.URL = target
+	req.Host = target.Host
+	req.Header.Set(headerContentType, ContentTypeJSON)
 	signS3Request(req, payload, s.region, s.creds, s.now())
 	return doRequest(s.client, req, SinkS3)
 }
@@ -138,8 +175,15 @@ func (s *S3Sink) objectKey(chunk []ExportRecord) string {
 		_, _ = h.Write([]byte(id))
 		_, _ = h.Write([]byte{'\n'})
 	}
-	name := recordKind(first) + "-" + windowStamp(first) + "-" + hex.EncodeToString(h.Sum(nil)[:8]) + jsonlExtension
-	if s.gzip {
+	ext := jsonlExtension
+	switch s.format {
+	case FormatParquet:
+		ext = parquetExtension
+	case FormatCSV:
+		ext = csvExtension
+	}
+	name := recordKind(first) + "-" + windowStamp(first) + "-" + hex.EncodeToString(h.Sum(nil)[:8]) + ext
+	if s.gzip && s.format != FormatParquet {
 		name += gzipExtension
 	}
 	parts := append(slices.Clone(s.prefix),

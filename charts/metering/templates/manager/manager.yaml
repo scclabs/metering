@@ -3,6 +3,8 @@
 {{- $tls := $metrics.tls | default dict }}
 {{- $export := $mgr.export | default dict }}
 {{- $fileRoot := $export.fileRoot | default dict }}
+{{- $spill := $export.spillover | default dict }}
+{{- $peak := $mgr.peakUsageObservation | default dict }}
 {{- $persistence := $fileRoot.persistence | default dict }}
 {{- $kubeAPI := $mgr.kubeAPI | default dict }}
 {{- $log := $mgr.log | default dict }}
@@ -20,11 +22,16 @@
 {{- $_ := set $ctx "capabilities" $caps }}
 {{- $podCtx := mustMergeOverwrite (dict) (deepCopy ($mgr.podSecurityContext | default dict)) (dict "runAsNonRoot" true) }}
 {{- $exportPath := $fileRoot.path | default "/var/lib/metering/export" }}
+{{- $spillPath := $spill.path | default "/var/lib/metering/spill" }}
 {{- $mounts := list }}
 {{- $volumes := list }}
 {{- if $mountCerts }}
 {{- $mounts = append $mounts (dict "name" "metrics-certs" "mountPath" (include "metering.metricsCertPath" .) "readOnly" true) }}
 {{- $volumes = append $volumes (dict "name" "metrics-certs" "secret" (dict "secretName" $tls.existingSecret "items" (list (dict "key" "tls.crt" "path" "tls.crt") (dict "key" "tls.key" "path" "tls.key")))) }}
+{{- end }}
+{{- if $spill.enabled }}
+{{- $mounts = append $mounts (dict "name" "export-spill" "mountPath" $spillPath) }}
+{{- $volumes = append $volumes (dict "name" "export-spill" "emptyDir" (pick $spill "sizeLimit")) }}
 {{- end }}
 {{- if $fileRoot.enabled }}
 {{- $mounts = append $mounts (dict "name" "export-data" "mountPath" $exportPath) }}
@@ -136,6 +143,11 @@ spec:
         - {{ printf "--kube-api-qps=%v" ($kubeAPI.qps | default 50) | quote }}
         - {{ printf "--kube-api-burst=%d" (int ($kubeAPI.burst | default 100)) | quote }}
         - {{ printf "--gc-interval=%s" ($mgr.gcInterval | default "15m") | quote }}
+        - {{ printf "--max-summary-groups-per-ns=%d" (int ($mgr.maxSummaryGroupsPerNS | default 500)) | quote }}
+        {{- if $peak.enabled }}
+        - "--enable-peak-usage-observation=true"
+        - {{ printf "--peak-sample-interval=%s" ($peak.interval | default "60s") | quote }}
+        {{- end }}
         - {{ printf "--export-batch-size=%d" (int ($export.batchSize | default 5000)) | quote }}
         - {{ printf "--export-flush-interval=%s" ($export.flushInterval | default "2s") | quote }}
         {{- if $export.allowInsecureHTTP }}
@@ -146,6 +158,10 @@ spec:
         {{- end }}
         {{- if $fileRoot.enabled }}
         - {{ printf "--export-file-root=%s" $exportPath | quote }}
+        {{- end }}
+        {{- if $spill.enabled }}
+        - {{ printf "--export-spill-dir=%s" $spillPath | quote }}
+        - {{ printf "--export-spill-max-bytes=%d" (int64 ($spill.maxBytes | default 1073741824)) | quote }}
         {{- end }}
         {{- if $sharded }}
         - {{ printf "--shard-total=%d" $shards | quote }}

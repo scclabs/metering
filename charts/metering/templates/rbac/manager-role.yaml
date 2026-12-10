@@ -136,6 +136,25 @@ rules:
   - list
   - watch
 {{- end }}
+{{- if dig "gatewayApi" false $features }}
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - gateways
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if dig "podMetrics" false $features }}
+- apiGroups:
+  - metrics.k8s.io
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+{{- end }}
 {{- with ($rbac.extraRules | default list) }}
 {{ toYaml . }}
 {{- end }}
