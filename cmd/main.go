@@ -44,6 +44,7 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/internal/controller"
 	"github.com/scclabs/metering/pkg/exporter"
+	_ "github.com/scclabs/metering/pkg/exporter/kafka"
 	"github.com/scclabs/metering/pkg/metering"
 	// +kubebuilder:scaffold:imports
 )

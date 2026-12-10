@@ -219,18 +219,32 @@ func runExplain(ctx context.Context, opts Options, g *globalFlags, args []string
 	fs.StringVar(&namespace, "n", "", "shorthand for --namespace")
 	fs.StringVar(&output, "output", "text", "output format (text or json)")
 	fs.StringVar(&output, "o", "text", "shorthand for --output")
-	// Support flags both before and after the positional <kind>/<name> argument.
+	// Support flags both before and after the positional <kind>/<name> argument, honoring "--".
 	var posArgs, flagArgs []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
 		if a == "-h" || a == "--help" {
 			return helpOrErr(flag.ErrHelp, opts.Out, explainUsage)
 		}
-		if strings.HasPrefix(a, "-") {
+		if strings.HasPrefix(a, "-") && a != "-" {
 			flagArgs = append(flagArgs, a)
-			if !strings.Contains(a, "=") && i+1 < len(args) {
-				i++
-				flagArgs = append(flagArgs, args[i])
+			if !strings.Contains(a, "=") {
+				name := strings.TrimLeft(a, "-")
+				if fl := fs.Lookup(name); fl != nil {
+					if bf, isBool := fl.Value.(interface{ IsBoolFlag() bool }); !isBool || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flagArgs = append(flagArgs, args[i])
+						}
+					}
+				} else if i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
 			}
 			continue
 		}
@@ -512,14 +526,19 @@ type auditReport struct {
 	Findings       []auditFinding `json:"findings,omitempty"`
 }
 
+const maxAuditTrackedResources = 100000
+
 func runAudit(ctx context.Context, opts Options, g *globalFlags, args []string) error {
 	var sf SelectionFlags
 	output := "text"
+	maxTracked := maxAuditTrackedResources
 	fs := newFlagSet("audit")
 	g.register(fs)
 	sf.register(fs)
 	fs.StringVar(&output, "output", "text", "output format (text or json)")
 	fs.StringVar(&output, "o", "text", "shorthand for --output")
+	fs.IntVar(&maxTracked, "max-tracked-resources", maxAuditTrackedResources,
+		"maximum distinct resources tracked in memory for gap/overlap checks")
 	if err := parseSubcommand(fs, args); err != nil {
 		return helpOrErr(err, opts.Out, auditUsage)
 	}
@@ -544,13 +563,17 @@ func runAudit(ctx context.Context, opts Options, g *globalFlags, args []string) 
 		}
 		if rec.RecordType == exporter.RecordTypeUsage && rec.ResourceRef.UID != "" {
 			rk := rec.MeterRef + "|" + rec.Namespace + "|" + rec.ResourceRef.UID
-			byRes[rk] = append(byRes[rk], resWin{start: rec.WindowStart.UTC(), end: rec.WindowEnd.UTC()})
+			if _, ok := byRes[rk]; ok || len(byRes) < maxTracked {
+				byRes[rk] = append(byRes[rk], resWin{start: rec.WindowStart.UTC(), end: rec.WindowEnd.UTC()})
+			}
 
 			ovKey := fmt.Sprintf("%s|%s|%d", rec.Namespace, rec.ResourceRef.UID, rec.WindowStart.UTC().Unix())
-			if byResWin[ovKey] == nil {
-				byResWin[ovKey] = map[string]struct{}{}
+			if _, ok := byResWin[ovKey]; ok || len(byResWin) < maxTracked {
+				if byResWin[ovKey] == nil {
+					byResWin[ovKey] = map[string]struct{}{}
+				}
+				byResWin[ovKey][rec.MeterRef] = struct{}{}
 			}
-			byResWin[ovKey][rec.MeterRef] = struct{}{}
 		}
 		return nil
 	})

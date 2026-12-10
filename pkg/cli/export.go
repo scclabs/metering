@@ -110,7 +110,7 @@ func newRecordWriter(w io.Writer, format, compression string) (recordWriter, err
 	case exporter.FormatJSON:
 		return &jsonArrayWriter{w: w}, nil
 	case formatParquet:
-		return &parquetRecordWriter{w: w, compression: compression}, nil
+		return &parquetRecordWriter{sw: exporter.NewParquetStreamWriter(w, compression)}, nil
 	case formatCSV:
 		cw := newSafeCSVWriter(w)
 		if err := cw.Write(exportCSVHeader()); err != nil {
@@ -124,29 +124,15 @@ func newRecordWriter(w io.Writer, format, compression string) (recordWriter, err
 }
 
 type parquetRecordWriter struct {
-	w           io.Writer
-	compression string
-	recs        []exporter.ExportRecord
+	sw *exporter.ParquetStreamWriter
 }
 
 func (p *parquetRecordWriter) write(rec exporter.ExportRecord) error {
-	p.recs = append(p.recs, rec)
-	return nil
+	return p.sw.WriteRecord(rec)
 }
 
 func (p *parquetRecordWriter) close() error {
-	if len(p.recs) == 0 {
-		return nil
-	}
-	raw, err := exporter.EncodeParquet(p.recs, p.compression)
-	if err != nil {
-		return err
-	}
-	if len(raw) == 0 {
-		return nil
-	}
-	_, err = p.w.Write(raw)
-	return err
+	return p.sw.Close()
 }
 
 type jsonlWriter struct {

@@ -437,7 +437,7 @@ var _ = Describe("Metering runtime", func() {
 			Spec: meteringv1alpha1.ResourceUsageSpec{ResourceRef: ref, WorkloadRef: ref,
 				WindowStart: metav1.NewTime(h.base), WindowEnd: metav1.NewTime(h.base.Add(time.Minute))},
 			Status: meteringv1alpha1.ResourceUsageStatus{ActiveSeconds: 45}}
-		s.addPending("dup", metering.NewRollupContribution(meter, dup))
+		s.addPendingWithCap("dup", metering.NewRollupContribution(meter, dup), meter.Name, 500)
 		Expect(h.rt.foldRollup(ctx, s, h.clk.Now())).To(Succeed())
 		Expect(summary().Status.ActiveSeconds).To(Equal(int64(45)))
 

@@ -104,7 +104,6 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `rbac.features.services` | `true` | 授予 `services` get/list/watch（LoadBalancer 计量） |
 | `rbac.features.quotas` | `true` | 授予 `resourcequotas` get/list/watch（ResourceQuota 计量） |
 | `rbac.features.dra` | `true` | 授予 `resource.k8s.io` `resourceclaims` get（DRA 计量） |
-| `rbac.features.devbox` | `true` | 授予 `devbox.scclabs.dev` `devboxes` get/list/watch（DevBox 根负载归属解析） |
 | `rbac.features.snapshots` | `false` | 授予 `snapshot.storage.k8s.io` `volumesnapshots` get/list/watch（VolumeSnapshot 计量） |
 | `rbac.features.gatewayApi` | `false` | 授予 `gateway.networking.k8s.io` `gateways` get/list/watch（Gateway API 计量） |
 | `rbac.features.podMetrics` | `false` | 授予 `metrics.k8s.io` `pods` get/list（可选实际峰值伴生观测） |
@@ -248,9 +247,15 @@ install -m 0755 bin/kubectl-metering /usr/local/bin/kubectl-metering
 kubectl metering query -A --from 24h
 kubectl metering summary -A --source summary --closed-only --group-by dimension:team,kind
 
-# 导出（--format json|jsonl|cloudevents|focus|csv）
+# 导出（--format json|jsonl|cloudevents|focus|parquet|csv；parquet 支持 --compression zstd|snappy|gzip|none）
 kubectl metering export -A --from 7d --closed-only --format jsonl > usage.jsonl
+kubectl metering export -A --from 7d --closed-only --format parquet --compression zstd > usage.parquet
 kubectl metering export -n team-a --source summary --format csv > team-a.csv
+
+# 运维诊断与审计（status / explain / audit）
+kubectl metering status --check-export
+kubectl metering explain pod/train-0 -n team-a
+kubectl metering audit -A --from 24h
 ```
 
 ## Prometheus 指标
@@ -277,5 +282,13 @@ kubectl metering export -n team-a --source summary --format csv > team-a.csv
 | `metering_ledger_writes_total` | Counter | 账本 API 写入（`type`、`op`、`result`） |
 | `metering_reconcile_duration_seconds` | Histogram | 调谐耗时 |
 | `metering_usage_saturated_total` | Counter | 饱和钳制（防 `int64` 溢出）次数 |
+| `metering_rollup_cardinality_overflow_total` | Counter | Rollup 维度分组超限折叠至 `_overflow` 桶的次数 |
+| `metering_export_spill_dropped_total` | Counter | 本地导出溢出 WAL 达到磁盘上限丢弃的记录/段数 |
+| `metering_export_spill_bytes` | Gauge | 本地导出溢出 WAL 当前占用的磁盘字节数 |
+| `metering_window_manifests_total` | Counter | 窗口封账对账回执（Window Manifest）投递计数（`sink`、`result`） |
+| `metering_dryrun_estimated_records_total` | Counter | `spec.dryRun=true` 策略预演模式估算的封账记录数 |
+| `metering_shard_active_slots` | Gauge | 本分片当前持有的活跃内存槽位数 |
+| `metering_shard_top_namespace_ratio` | Gauge | 本分片最大单个 Namespace 占总槽位比例（0~1） |
+| `metering_shard_seal_lag_seconds` | Gauge | 本分片 `settledWindowEnd` 相对当前 UTC 时间的延迟秒数 |
 
 Chart 的 `PrometheusRule`（`prometheus.rules.enabled=true`）内置告警：`MeteringSealStalled`、`MeteringExportFailures`、`MeteringExportDropped`、`MeteringExportQueueBacklog`、`MeteringUsageSaturated`、`MeteringReconcileErrors`。Grafana 看板见 [`examples/dashboards/metering-overview.json`](../examples/dashboards/metering-overview.json)。

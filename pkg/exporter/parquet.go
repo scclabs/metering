@@ -21,6 +21,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,6 +165,65 @@ func parquetCodecFor(compression string) compress.Codec {
 		// zstd is the default columnar codec for compact data-lake files.
 		return &parquet.Zstd
 	}
+}
+
+const defaultParquetRowGroupSize = 2048
+
+// ParquetStreamWriter writes ExportRecords incrementally to an io.Writer in bounded RowGroups
+// so large exports (millions of records) run in O(1) memory without buffering all records.
+type ParquetStreamWriter struct {
+	w       *parquet.GenericWriter[ParquetRow]
+	buf     []ParquetRow
+	written bool
+}
+
+// NewParquetStreamWriter creates a streaming Parquet writer using the given compression codec.
+func NewParquetStreamWriter(w io.Writer, compression string) *ParquetStreamWriter {
+	return &ParquetStreamWriter{
+		w:   parquet.NewGenericWriter[ParquetRow](w, parquet.Compression(parquetCodecFor(compression))),
+		buf: make([]ParquetRow, 0, defaultParquetRowGroupSize),
+	}
+}
+
+// WriteRecord flattens rec into Parquet rows and flushes a RowGroup once the buffer is full.
+func (p *ParquetStreamWriter) WriteRecord(rec ExportRecord) error {
+	rows := BuildParquetRows(rec)
+	if len(rows) == 0 {
+		return nil
+	}
+	p.buf = append(p.buf, rows...)
+	if len(p.buf) >= defaultParquetRowGroupSize {
+		return p.flushGroup()
+	}
+	return nil
+}
+
+func (p *ParquetStreamWriter) flushGroup() error {
+	if len(p.buf) == 0 {
+		return nil
+	}
+	if _, err := p.w.Write(p.buf); err != nil {
+		return fmt.Errorf("write parquet row group: %w", err)
+	}
+	if err := p.w.Flush(); err != nil {
+		return fmt.Errorf("flush parquet row group: %w", err)
+	}
+	p.written = true
+	p.buf = p.buf[:0]
+	return nil
+}
+
+// Close flushes any remaining buffered rows and finalizes the Parquet footer.
+func (p *ParquetStreamWriter) Close() error {
+	if err := p.flushGroup(); err != nil {
+		_ = p.w.Close()
+		return err
+	}
+	if !p.written {
+		// Still write a valid empty Parquet file with schema footer so readers succeed cleanly.
+		return p.w.Close()
+	}
+	return p.w.Close()
 }
 
 // EncodeParquet serializes ExportRecords into a Parquet file buffer using the chosen compression codec.

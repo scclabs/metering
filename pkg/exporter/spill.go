@@ -34,11 +34,12 @@ import (
 )
 
 const (
-	spillMagic     = "MWAL"
-	spillFileExt   = ".wal"
-	spillDirPerm   = 0o750
-	spillFilePerm  = 0o640
-	spillHeaderLen = 8 // 4-byte magic + 4-byte CRC32
+	spillMagic       = "MWAL"
+	spillFileExt     = ".wal"
+	spillDirPerm     = 0o750
+	spillFilePerm    = 0o640
+	spillHeaderLen   = 8 // 4-byte magic + 4-byte CRC32
+	maxSpillSegments = 1024
 )
 
 // SpillEntry is one durable record persisted in the local spillover WAL.
@@ -124,21 +125,18 @@ func (w *SpilloverWAL) Append(entries []SpillEntry) error {
 		return errors.New("spill segment exceeds max spillover bytes")
 	}
 
-	// Evict oldest segments until there is room for the new segment.
-	if w.bytes+int64(len(raw)) > w.maxBytes {
-		segs, _ := w.listSegmentsLocked()
-		for _, name := range segs {
-			if w.bytes+int64(len(raw)) <= w.maxBytes {
-				break
-			}
-			if st, err := root.Stat(name); err == nil {
-				w.bytes = max(0, w.bytes-st.Size())
-			}
-			_ = root.Remove(name)
-			w.dropped++
-			if w.onDrop != nil {
-				w.onDrop(1)
-			}
+	// Evict oldest segments until both byte cap and max segment count (inode DoS cap) are satisfied.
+	segs, _ := listSegmentsInRoot(root)
+	for len(segs) > 0 && (w.bytes+int64(len(raw)) > w.maxBytes || len(segs) >= maxSpillSegments) {
+		name := segs[0]
+		segs = segs[1:]
+		if st, err := root.Stat(name); err == nil {
+			w.bytes = max(0, w.bytes-st.Size())
+		}
+		_ = root.Remove(name)
+		w.dropped++
+		if w.onDrop != nil {
+			w.onDrop(1)
 		}
 	}
 
@@ -160,15 +158,16 @@ func (w *SpilloverWAL) PopOldest(maxSegments int) ([]SpillEntry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	segs, err := w.listSegmentsLocked()
-	if err != nil || len(segs) == 0 {
-		return nil, err
-	}
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
 		return nil, fmt.Errorf("open spill root: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+
+	segs, err := listSegmentsInRoot(root)
+	if err != nil || len(segs) == 0 {
+		return nil, err
+	}
 
 	var out []SpillEntry
 	for _, name := range segs[:min(len(segs), maxSegments)] {
@@ -197,15 +196,15 @@ func (w *SpilloverWAL) PopOldest(maxSegments int) ([]SpillEntry, error) {
 func (w *SpilloverWAL) scanSize() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	segs, err := w.listSegmentsLocked()
-	if err != nil {
-		return err
-	}
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
+	segs, err := listSegmentsInRoot(root)
+	if err != nil {
+		return err
+	}
 	var total int64
 	for _, name := range segs {
 		if st, err := root.Stat(name); err == nil {
@@ -216,8 +215,14 @@ func (w *SpilloverWAL) scanSize() error {
 	return nil
 }
 
-func (w *SpilloverWAL) listSegmentsLocked() ([]string, error) {
-	entries, err := os.ReadDir(w.dir)
+// listSegmentsInRoot lists WAL segments strictly inside the os.Root sandbox.
+func listSegmentsInRoot(root *os.Root) ([]string, error) {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dirFile.Close() }()
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}

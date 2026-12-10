@@ -225,6 +225,8 @@ spec:
 | `Ready` | `False` | 已暂停或配置无效（`message` 给出原因） |
 | `Paused` | `True` / `False` | 与 `spec.paused` 一致 |
 | `OverlapDetected` | `True` | 与其他策略重叠，同一资源会被重复计量；伴随 `Warning` 事件 `OverlappingMeters` |
+| `DryRun` | `True` | 策略处于 `spec.dryRun=true` 预演模式，不落盘账本、不触发外部导出 |
+| `GatewayAvailable` | `False` | 策略选择了 `Gateway` 但集群未安装 Gateway API CRD 或缺少只读 RBAC |
 
 ## 2. ResourceUsage（`Namespaced` 作用域，简称 `rusage`）
 

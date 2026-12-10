@@ -28,10 +28,13 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
@@ -48,7 +51,6 @@ import (
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=apps,resources=replicasets;deployments;statefulsets;daemonsets,verbs=get
 // +kubebuilder:rbac:groups=batch,resources=jobs;cronjobs,verbs=get
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=metering-system,resources=secrets,verbs=get
@@ -109,6 +111,8 @@ type Metering struct {
 	firstSeen *metering.FirstSeen
 	exportQ   chan exportItem
 	spill     *exporter.SpilloverWAL
+	spillMu   sync.Mutex
+	spillBuf  []exporter.SpillEntry
 	vsEnabled atomic.Bool
 	gwEnabled atomic.Bool
 	kick      chan string
@@ -132,7 +136,7 @@ type meterState struct {
 	ready    bool
 	attrs    map[string]*metering.Attribution
 	pending  map[string]metering.RollupContribution
-	nsGroups map[string]map[string]struct{} // key: "ns\x00bucketUnix" -> set of summary names
+	nsGroups map[int64]map[string]map[string]struct{} // bucketUnix -> ns -> set of summary names
 }
 
 func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
@@ -157,6 +161,7 @@ func (s *meterState) intern(a *metering.Attribution) *metering.Attribution {
 
 // New creates the metering runtime.
 func New(mgr manager.Manager, opts Options) *Metering {
+	metering.RegisterMetrics(ctrlmetrics.Registry)
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
@@ -240,6 +245,12 @@ func (m *Metering) SetupWithManager(mgr manager.Manager) error {
 }
 
 func (m *Metering) now() time.Time { return m.opts.Clock().UTC() }
+
+func (m *Metering) objectGetter() metering.ObjectGetter {
+	return func(ctx context.Context, key types.NamespacedName, obj runtime.Object) error {
+		return m.reader.Get(ctx, key, obj.(client.Object))
+	}
+}
 
 // ownsNamespace reports whether this shard owns tenant namespace ns.
 func (m *Metering) ownsNamespace(ns string) bool {
@@ -347,16 +358,17 @@ func (r *leaderRunnable) Start(ctx context.Context) error {
 	} else {
 		<-ctx.Done()
 	}
-	// Shutdown: flush dirty checkpoints so the successor resumes losslessly.
+	// Shutdown: flush dirty checkpoints, drain pending exports, then close sink connections.
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	m.Shutdown(shutdownCtx)
 	stopFlush()
 	wg.Wait()
+	m.CloseAllSinks()
 	return nil
 }
 
-// Shutdown persists the open checkpoints of every dirty slot.
+// Shutdown persists the open checkpoints of every dirty slot and flushes buffered spillover entries.
 func (m *Metering) Shutdown(ctx context.Context) {
 	now := m.now()
 	for _, s := range m.readyStates() {
@@ -364,5 +376,30 @@ func (m *Metering) Shutdown(ctx context.Context) {
 		s.lastCP = time.Time{}
 		s.mu.Unlock()
 		m.checkpoint(ctx, s, now)
+	}
+	m.flushSpillBuffer()
+}
+
+// CloseAllSinks closes every active export sink (called after the export flusher finishes draining).
+func (m *Metering) CloseAllSinks() {
+	m.mu.RLock()
+	states := make([]*meterState, 0, len(m.meters))
+	for _, s := range m.meters {
+		states = append(states, s)
+	}
+	m.mu.RUnlock()
+	for _, s := range states {
+		s.mu.Lock()
+		closeSinks(s.sinks)
+		s.sinks = nil
+		s.mu.Unlock()
+	}
+}
+
+func closeSinks(sinks []exporter.Sink) {
+	for _, sink := range sinks {
+		if c, ok := sink.(interface{ Close() }); ok {
+			c.Close()
+		}
 	}
 }

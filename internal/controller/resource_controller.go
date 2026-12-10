@@ -349,7 +349,7 @@ func (m *Metering) attribution(
 	self := id.Ref()
 	res := metering.ResolvedWorkload{WorkloadRef: self}
 	if id.Kind != meteringv1alpha1.MeteredKindNode {
-		res = m.resolver.ResolveWithMetadata(ctx, m.reader, ns.Name, self, obj.GetOwnerReferences())
+		res = m.resolver.ResolveWithMetadata(ctx, m.objectGetter(), ns.Name, self, obj.GetOwnerReferences())
 		if res.ForbiddenOwner != nil {
 			ctrl.LoggerFrom(ctx).V(1).Info("owner lookup forbidden; stopped workload traversal",
 				"namespace", ns.Name, "owner", res.ForbiddenOwner.Kind+"/"+res.ForbiddenOwner.Name)
@@ -500,19 +500,19 @@ func buildPod(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Names
 	start, end, active := metering.PodLifecycleWithPolicy(pod, deletedAt, policy.EffectiveStartPolicy())
 	var reqs corev1.ResourceList
 	var claims []metering.DRAClaimAllocation
-	if active {
-		if policy.EffectiveIncludeDRA() && (len(pod.Spec.ResourceClaims) > 0 || len(pod.Status.ResourceClaimStatuses) > 0) {
-			var err error
-			if claims, err = metering.ResolvePodDRAClaims(ctx, m.reader, m.draCache, pod, m.now()); err != nil {
-				return nil, err
-			}
+	if (active || deletedAt != nil) && policy.EffectiveIncludeDRA() &&
+		(len(pod.Spec.ResourceClaims) > 0 || len(pod.Status.ResourceClaimStatuses) > 0) {
+		var err error
+		if claims, err = metering.ResolvePodDRAClaims(ctx, m.objectGetter(), m.draCache, pod, m.now()); err != nil {
+			return nil, err
 		}
+	}
+	if active {
 		reqs = metering.EffectivePodRequestsWithPolicy(pod, policy, claims)
 	}
 	o := newObservation(meteringv1alpha1.MeteredKindPod, "v1", pod, ns.Name, start, end, active, reqs)
 	var nodeLabels map[string]string
-	needNode := len(c.meter.Spec.Dimensions.NodeLabels) > 0 || needsNodeTopologyBuiltins(c.meter.Spec.Dimensions.BuiltinFields)
-	if needNode && pod.Spec.NodeName != "" {
+	if metering.NeedsNodeLabels(c.meter.Spec.Dimensions) && pod.Spec.NodeName != "" {
 		var node corev1.Node
 		if err := m.client.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err == nil {
 			nodeLabels = node.Labels
@@ -523,17 +523,6 @@ func buildPod(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Names
 	builtin = metering.AppendDRABuiltinFields(builtin, claims)
 	o.Attr = m.attribution(ctx, c, ns, o.ID, pod, nodeLabels, builtin, nil)
 	return o, nil
-}
-
-func needsNodeTopologyBuiltins(fields []string) bool {
-	for _, f := range fields {
-		switch strings.TrimSpace(f) {
-		case metering.DimensionTopologyZone, metering.DimensionTopologyRegion,
-			metering.DimensionInstanceType, metering.DimensionArch:
-			return true
-		}
-	}
-	return false
 }
 
 func buildPVC(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Namespace, obj client.Object,
@@ -548,7 +537,7 @@ func buildPVC(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Names
 	}
 	var pvCreated *time.Time
 	if pvc.Spec.VolumeName != "" {
-		pvCreated = metering.LookupPVCreationTime(ctx, m.reader, m.pvCache, pvc.Spec.VolumeName, now)
+		pvCreated = metering.LookupPVCreationTime(ctx, m.objectGetter(), m.pvCache, pvc.Spec.VolumeName, now)
 	}
 	boundAt := metering.ResolvePVCBoundStart(pvc, pvCreated, observed)
 	start, end, active := metering.PVCLifecycleWithBoundTime(pvc, deletedAt, boundAt)

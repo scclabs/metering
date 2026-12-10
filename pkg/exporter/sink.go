@@ -19,7 +19,38 @@ package exporter
 import (
 	"context"
 	"fmt"
+	"sync"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
+
+// KafkaSinkBuilder constructs a Kafka Sink; registered by importing pkg/exporter/kafka so
+// lightweight consumers such as kubectl-metering do not link the Kafka client library.
+type KafkaSinkBuilder func(
+	ctx context.Context,
+	name string,
+	cfg *meteringv1alpha1.KafkaSinkSpec,
+	resolve SecretResolverFunc,
+	policy Policy,
+) (Sink, error)
+
+var (
+	kafkaBuilderMu sync.RWMutex
+	kafkaBuilder   KafkaSinkBuilder
+)
+
+// RegisterKafkaSinkBuilder registers the Kafka sink factory (called from pkg/exporter/kafka init).
+func RegisterKafkaSinkBuilder(fn KafkaSinkBuilder) {
+	kafkaBuilderMu.Lock()
+	kafkaBuilder = fn
+	kafkaBuilderMu.Unlock()
+}
+
+func getKafkaSinkBuilder() KafkaSinkBuilder {
+	kafkaBuilderMu.RLock()
+	defer kafkaBuilderMu.RUnlock()
+	return kafkaBuilder
+}
 
 // Stable sink type names returned by Sink.Name() and stored in status.exportedSinks.
 const (

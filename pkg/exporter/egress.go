@@ -145,6 +145,11 @@ func (p Policy) allowsIP(ip netip.Addr) bool {
 
 // dialControl validates the already-resolved destination right before connect(2), so DNS
 // rebinding or hostnames resolving to internal addresses cannot bypass the policy.
+// DialControl returns a net.Dialer Control function enforcing the SSRF egress Policy.
+func (p Policy) DialControl(network, address string, c syscall.RawConn) error {
+	return p.dialControl(network, address, c)
+}
+
 func (p Policy) dialControl(_, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {

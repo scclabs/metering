@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
@@ -225,11 +226,12 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	}
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deploy, rs, cron, job).Build()
+	get := getterFromReader(fakeClient)
 	resolver := NewWorkloadResolver()
 	ctx := context.Background()
 
 	// 1. 3-hop chain: Pod -> ReplicaSet -> Deployment -> InferenceService (unregistered custom CRD)
-	wRef, chain := resolver.Resolve(ctx, fakeClient, testNamespace,
+	wRef, chain := resolver.Resolve(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1, Kind: testKindReplicaSet, Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
@@ -240,7 +242,7 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	}
 
 	// 2. 2-hop native chain: Pod -> Job -> CronJob
-	cronWRef, _ := resolver.Resolve(ctx, fakeClient, testNamespace,
+	cronWRef, _ := resolver.Resolve(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "etl-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &isCtrl,
@@ -251,7 +253,7 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	}
 
 	// 3. Direct 1-hop open-source CRD: Pod -> PyTorchJob (0 API objects needed)
-	ptWRef, _ := resolver.Resolve(ctx, fakeClient, testNamespace,
+	ptWRef, _ := resolver.Resolve(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "sft-worker-0"},
 		[]metav1.OwnerReference{{
 			APIVersion: "kubeflow.org/v1", Kind: "PyTorchJob", Name: "llama3-sft", UID: "uid-pt", Controller: &isCtrl,
@@ -259,5 +261,14 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	)
 	if ptWRef.Kind != "PyTorchJob" || ptWRef.Name != "llama3-sft" {
 		t.Fatalf("PyTorchJob resolution got %+v", ptWRef)
+	}
+}
+
+func getterFromReader(r client.Reader) ObjectGetter {
+	if r == nil {
+		return nil
+	}
+	return func(ctx context.Context, key types.NamespacedName, obj runtime.Object) error {
+		return r.Get(ctx, key, obj.(client.Object))
 	}
 }

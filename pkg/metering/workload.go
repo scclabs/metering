@@ -29,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
@@ -106,12 +105,12 @@ func NewWorkloadResolver() *WorkloadResolver {
 // When owners is empty, selfRef is returned as WorkloadRef with a nil OwnerChain.
 func (r *WorkloadResolver) Resolve(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	namespace string,
 	selfRef meteringv1alpha1.ObjectReference,
 	owners []metav1.OwnerReference,
 ) (meteringv1alpha1.ObjectReference, []meteringv1alpha1.ObjectReference) {
-	res := r.ResolveWithMetadata(ctx, reader, namespace, selfRef, owners)
+	res := r.ResolveWithMetadata(ctx, get, namespace, selfRef, owners)
 	return res.WorkloadRef, res.OwnerChain
 }
 
@@ -120,7 +119,7 @@ func (r *WorkloadResolver) Resolve(
 // ForbiddenOwner that stopped traversal.
 func (r *WorkloadResolver) ResolveWithMetadata(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	namespace string,
 	selfRef meteringv1alpha1.ObjectReference,
 	owners []metav1.OwnerReference,
@@ -130,7 +129,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		return ResolvedWorkload{WorkloadRef: selfRef}
 	}
 
-	canCache := reader != nil && namespace != "" && cur.UID != ""
+	canCache := get != nil && namespace != "" && cur.UID != ""
 	var rootKey ownerCacheKey
 	if canCache {
 		rootKey = makeOwnerCacheKey(namespace, cur)
@@ -171,12 +170,12 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 			UID:        string(cur.UID),
 		})
 
-		if reader == nil || namespace == "" {
+		if get == nil || namespace == "" {
 			rootLabels = nil
 			rootAnnotations = nil
 			break
 		}
-		entry, stepCacheable := r.lookupParentOwner(ctx, reader, namespace, cur)
+		entry, stepCacheable := r.lookupParentOwner(ctx, get, namespace, cur)
 		if !stepCacheable {
 			cacheable = false
 		}
@@ -216,7 +215,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 
 func (r *WorkloadResolver) lookupParentOwner(
 	ctx context.Context,
-	reader client.Reader,
+	get ObjectGetter,
 	namespace string,
 	owner *metav1.OwnerReference,
 ) (parentEntry, bool) {
@@ -234,7 +233,7 @@ func (r *WorkloadResolver) lookupParentOwner(
 
 	metaObj := &metav1.PartialObjectMetadata{}
 	metaObj.SetGroupVersionKind(gv.WithKind(owner.Kind))
-	err = reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: owner.Name}, metaObj)
+	err = get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, metaObj)
 	if err != nil {
 		// When the parent is a custom CRD outside RBAC scope (Forbidden/NoMatch) or already deleted (NotFound),
 		// gracefully treat the current owner as the resolved top-level root and cache that terminal decision.

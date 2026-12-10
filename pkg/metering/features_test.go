@@ -620,7 +620,8 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 		APIVersion: testAppsV1, Kind: testKindReplicaSet, Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 	}}
 
-	res := resolver.ResolveWithMetadata(ctx, recReader, testNamespace, self, owners)
+	get := getterFromReader(recReader)
+	res := resolver.ResolveWithMetadata(ctx, get, testNamespace, self, owners)
 	if res.WorkloadRef.Kind != testKindDeployment || res.WorkloadRef.Name != deploy.Name {
 		t.Fatalf("unexpected WorkloadRef: %+v", res.WorkloadRef)
 	}
@@ -635,7 +636,7 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 
 	// Second call must hit cache without calling reader.Get again.
 	getsBefore := recReader.gets
-	cachedRes := resolver.ResolveWithMetadata(ctx, recReader, testNamespace, self, owners)
+	cachedRes := resolver.ResolveWithMetadata(ctx, get, testNamespace, self, owners)
 	if recReader.gets != getsBefore || cachedRes.Labels[testLabelTier] != testTierTraining {
 		t.Fatalf("expected cached ResolveWithMetadata hit: gets %d->%d labels=%v",
 			getsBefore, recReader.gets, cachedRes.Labels)
@@ -649,7 +650,7 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 		UID:        types.UID("uid-forb"),
 		Controller: &isCtrl,
 	}}
-	forbRes := resolver.ResolveWithMetadata(ctx, recReader, testNamespace, self, forbOwners)
+	forbRes := resolver.ResolveWithMetadata(ctx, get, testNamespace, self, forbOwners)
 	if forbRes.ForbiddenOwner == nil || forbRes.ForbiddenOwner.Kind != testForbiddenKind {
 		t.Fatalf("expected ForbiddenOwner kind %s, got %+v", testForbiddenKind, forbRes.ForbiddenOwner)
 	}

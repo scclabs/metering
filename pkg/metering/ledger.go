@@ -198,6 +198,7 @@ type RollupContribution struct {
 	Kind              meteringv1alpha1.MeteredResourceKind
 	GroupByDimensions map[string]string
 	Dims              map[string]string
+	Overflowed        bool
 	Usage             meteringv1alpha1.UsageQuantities
 	Active            int64
 }
@@ -271,15 +272,16 @@ func NewRollupContribution(
 
 // CollapseToOverflow re-keys a contribution into the per-namespace/window overflow bucket when
 // groupByDimensions cardinality exceeds the configured cap, preserving total usage conservation.
+// Non-grouping dimensions are dropped from the overflow key so all overflowed contributions merge
+// into a single deterministic _overflow summary per (namespace, workload?, kind?, bucket).
 func (r *RollupContribution) CollapseToOverflow(meterName string) {
 	if len(r.GroupByDimensions) == 0 {
 		return
 	}
+	r.Overflowed = true
+	r.Dims = make(map[string]string, len(r.GroupByDimensions))
 	for k := range r.GroupByDimensions {
 		r.GroupByDimensions[k] = OverflowDimensionValue
-		if r.Dims == nil {
-			r.Dims = map[string]string{}
-		}
 		r.Dims[k] = OverflowDimensionValue
 	}
 	r.Summary = computeSummaryName(meterName, r)
@@ -308,7 +310,7 @@ func computeSummaryName(meterName string, c *RollupContribution) string {
 			part("gdim."+k, c.GroupByDimensions[k])
 		}
 	}
-	if len(c.Dims) > 0 {
+	if !c.Overflowed && len(c.Dims) > 0 {
 		dkeys := make([]string, 0, len(c.Dims))
 		for k := range c.Dims {
 			dkeys = append(dkeys, k)

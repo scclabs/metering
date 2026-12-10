@@ -162,16 +162,21 @@ const (
 
 // Slot is the pointer-free integration state of one resource inside its current window.
 type Slot struct {
-	WinStart    int64
-	Mark        int64 // usage is integrated up to Mark (exclusive)
-	First       int32 // first accrued second as offset from WinStart, -1 when none
-	Active      int32 // accrued seconds in this window (bounded by the window length)
-	Rate        Vec
-	Acc         Vec
-	PeakCPU     int64 // optional observed peak CPU in millicores
-	PeakMem     int64 // optional observed peak memory in bytes
-	PeakSamples int32 // number of peak metric samples observed in this window
-	Flags       uint8
+	WinStart int64
+	Mark     int64 // usage is integrated up to Mark (exclusive)
+	First    int32 // first accrued second as offset from WinStart, -1 when none
+	Active   int32 // accrued seconds in this window (bounded by the window length)
+	Rate     Vec
+	Acc      Vec
+	Flags    uint8
+}
+
+// peakSample stores optional observed peak usage in a sparse side table so slots pay zero memory
+// overhead when peak observation is disabled.
+type peakSample struct {
+	cpuMilli int64
+	memBytes int64
+	samples  int32
 }
 
 // slotMeta is the compact identity of a slot; namespace and type strings are interned.
@@ -210,12 +215,28 @@ func (e *Engine) setMeta(i int32, id ResourceID, attr *Attribution) {
 		e.strs[ns] = ns
 	}
 	m := &e.meta[i]
+	if m.ns != ns {
+		if m.ns != "" {
+			if e.nsCounts[m.ns]--; e.nsCounts[m.ns] <= 0 {
+				delete(e.nsCounts, m.ns)
+			}
+		}
+		e.nsCounts[ns]++
+	}
+	if e.podByName != nil {
+		if m.uid != "" && e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod && (m.ns != ns || m.name != id.Name) {
+			delete(e.podByName, m.ns+"\x00"+m.name)
+		}
+	}
 	m.ns, m.typ, m.Attr = ns, uint16(typ), attr
 	if m.name != id.Name {
 		m.name = id.Name
 	}
 	if m.uid != id.UID {
 		m.uid = id.UID
+	}
+	if e.podByName != nil && id.Kind == meteringv1alpha1.MeteredKindPod {
+		e.podByName[ns+"\x00"+m.name] = i
 	}
 }
 
@@ -258,19 +279,22 @@ type Sealed struct {
 // Engine integrates resource-seconds for every resource matched by one ResourceMeter on an
 // integer-second grid aligned to UTC windows. It is safe for concurrent use.
 type Engine struct {
-	mu       sync.Mutex
-	step     int64
-	floor    int64
-	synced   bool
-	syncedAt int64
-	paused   bool
-	index    map[string]int32
-	slots    []Slot
-	meta     []slotMeta
-	ext      map[int32][]ExtEntry
-	types    []slotType
-	strs     map[string]string
-	free     []int32
+	mu        sync.Mutex
+	step      int64
+	floor     int64
+	synced    bool
+	syncedAt  int64
+	paused    bool
+	index     map[string]int32
+	podByName map[string]int32
+	nsCounts  map[string]int32
+	slots     []Slot
+	meta      []slotMeta
+	ext       map[int32][]ExtEntry
+	peaks     map[int32]peakSample
+	types     []slotType
+	strs      map[string]string
+	free      []int32
 }
 
 // NewEngine creates an engine with the given window duration (whole seconds dividing 24h).
@@ -279,7 +303,13 @@ func NewEngine(window time.Duration) *Engine {
 	if step <= 0 {
 		step = int64(meteringv1alpha1.DefaultWindowDuration / time.Second)
 	}
-	return &Engine{step: step, index: make(map[string]int32), ext: map[int32][]ExtEntry{}, strs: map[string]string{}}
+	return &Engine{
+		step:     step,
+		index:    make(map[string]int32),
+		nsCounts: make(map[string]int32),
+		ext:      map[int32][]ExtEntry{},
+		strs:     map[string]string{},
+	}
 }
 
 // Step returns the window length in seconds.
@@ -323,15 +353,11 @@ func (e *Engine) Len() int {
 	return len(e.index)
 }
 
-// Namespaces returns the number of distinct namespaces with tracked slots.
+// Namespaces returns the number of distinct namespaces with tracked slots in O(1).
 func (e *Engine) Namespaces() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	seen := make(map[string]struct{})
-	for _, i := range e.index {
-		seen[e.meta[i].ns] = struct{}{}
-	}
-	return len(seen)
+	return len(e.nsCounts)
 }
 
 // FloorSec converts a time to whole seconds rounding down.
@@ -586,19 +612,50 @@ func (e *Engine) RecordPeak(uid string, cpuMilli, memBytes int64) {
 	if !ok {
 		return
 	}
-	s := &e.slots[i]
-	if cpuMilli > s.PeakCPU {
-		s.PeakCPU = cpuMilli
-	}
-	if memBytes > s.PeakMem {
-		s.PeakMem = memBytes
-	}
-	if s.PeakSamples < math.MaxInt32 {
-		s.PeakSamples++
-	}
+	e.recordPeakLocked(i, cpuMilli, memBytes)
 }
 
-// NamespaceSlotStats returns total active slots and the maximum share held by any single Namespace.
+// RecordPeakByName records an optional observed peak for a Pod identified by (namespace, name),
+// avoiding Kubernetes API Get calls in the metrics sampler. The name index is built lazily on
+// first call so engines without peak observation pay zero memory overhead.
+func (e *Engine) RecordPeakByName(ns, name string, cpuMilli, memBytes int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.podByName == nil {
+		e.podByName = make(map[string]int32, len(e.index))
+		for _, idx := range e.index {
+			m := &e.meta[idx]
+			if e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod {
+				e.podByName[m.ns+"\x00"+m.name] = idx
+			}
+		}
+	}
+	i, ok := e.podByName[ns+"\x00"+name]
+	if !ok {
+		return
+	}
+	e.recordPeakLocked(i, cpuMilli, memBytes)
+}
+
+func (e *Engine) recordPeakLocked(i int32, cpuMilli, memBytes int64) {
+	if e.peaks == nil {
+		e.peaks = make(map[int32]peakSample)
+	}
+	p := e.peaks[i]
+	if cpuMilli > p.cpuMilli {
+		p.cpuMilli = cpuMilli
+	}
+	if memBytes > p.memBytes {
+		p.memBytes = memBytes
+	}
+	if p.samples < math.MaxInt32 {
+		p.samples++
+	}
+	e.peaks[i] = p
+}
+
+// NamespaceSlotStats returns total active slots and the maximum share held by any single Namespace
+// without allocating, using the incrementally maintained nsCounts map.
 func (e *Engine) NamespaceSlotStats() (total int, topRatio float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -606,12 +663,8 @@ func (e *Engine) NamespaceSlotStats() (total int, topRatio float64) {
 	if total == 0 {
 		return 0, 0
 	}
-	counts := make(map[string]int, 16)
-	maxNS := 0
-	for _, i := range e.index {
-		ns := e.meta[i].ns
-		c := counts[ns] + 1
-		counts[ns] = c
+	var maxNS int32
+	for _, c := range e.nsCounts {
 		if c > maxNS {
 			maxNS = c
 		}
@@ -644,10 +697,22 @@ func (e *Engine) alloc() int32 {
 }
 
 func (e *Engine) release(i int32) {
-	delete(e.index, e.meta[i].uid)
+	m := &e.meta[i]
+	if m.ns != "" {
+		if e.nsCounts[m.ns]--; e.nsCounts[m.ns] <= 0 {
+			delete(e.nsCounts, m.ns)
+		}
+	}
+	if e.podByName != nil && m.uid != "" && e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod {
+		delete(e.podByName, m.ns+"\x00"+m.name)
+	}
+	delete(e.index, m.uid)
+	delete(e.ext, i)
+	if e.peaks != nil {
+		delete(e.peaks, i)
+	}
 	e.slots[i] = Slot{}
 	e.meta[i] = slotMeta{}
-	delete(e.ext, i)
 	e.free = append(e.free, i)
 }
 
@@ -686,7 +751,9 @@ func (e *Engine) advance(i int32, t int64, dst []Sealed) []Sealed {
 			dst = append(dst, e.snapshot(i, true, false))
 		}
 		s.WinStart, s.Acc, s.Active, s.First = b, Vec{}, 0, -1
-		s.PeakCPU, s.PeakMem, s.PeakSamples = 0, 0, 0
+		if e.peaks != nil {
+			delete(e.peaks, i)
+		}
 		ext := e.getExt(i)
 		for k := range ext {
 			ext[k].Acc = 0
@@ -719,7 +786,11 @@ func (e *Engine) snapshot(i int32, final, ended bool) Sealed {
 		WindowStart: s.WinStart, WindowEnd: s.WinStart + e.step,
 		First: s.WinStart + int64(s.First), Last: s.Mark, Active: int64(s.Active),
 		Ended: ended, Final: final, Usage: s.Acc, Rate: s.Rate,
-		PeakCPU: s.PeakCPU, PeakMem: s.PeakMem, PeakSamples: s.PeakSamples,
+	}
+	if e.peaks != nil {
+		if p, ok := e.peaks[i]; ok {
+			out.PeakCPU, out.PeakMem, out.PeakSamples = p.cpuMilli, p.memBytes, p.samples
+		}
 	}
 	if s.First < 0 {
 		out.First = min(s.Mark, out.WindowEnd)
