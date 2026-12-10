@@ -3,8 +3,8 @@ name: metering
 description: Deterministic resource-usage metering ledger (metering only, no billing) for Kubernetes namespaces and generic workloads
 type: application
 
-version: 0.5.0
-appVersion: "0.5.0"
+version: 0.6.0
+appVersion: "0.6.0"
 
 home: https://github.com/scclabs/metering
 sources:
