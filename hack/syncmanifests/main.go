@@ -52,6 +52,8 @@ type feature struct {
 	fallbackRP rbacv1.PolicyRule // used when config/rbac/role.yaml does not grant the permission at all
 }
 
+var readOnlyVerbs = []string{"get", "list", "watch"}
+
 var features = []feature{
 	{name: "nodes", group: "", resource: "nodes", defaultOn: true},
 	{name: "services", group: "", resource: "services", defaultOn: true},
@@ -62,7 +64,19 @@ var features = []feature{
 		fallbackRP: rbacv1.PolicyRule{
 			APIGroups: []string{"snapshot.storage.k8s.io"},
 			Resources: []string{"volumesnapshots"},
-			Verbs:     []string{"get", "list", "watch"},
+			Verbs:     readOnlyVerbs,
+		}},
+	{name: "gatewayApi", group: "gateway.networking.k8s.io", resource: "gateways", defaultOn: false,
+		fallbackRP: rbacv1.PolicyRule{
+			APIGroups: []string{"gateway.networking.k8s.io"},
+			Resources: []string{"gateways"},
+			Verbs:     readOnlyVerbs,
+		}},
+	{name: "podMetrics", group: "metrics.k8s.io", resource: "pods", defaultOn: false,
+		fallbackRP: rbacv1.PolicyRule{
+			APIGroups: []string{"metrics.k8s.io"},
+			Resources: []string{"pods"},
+			Verbs:     []string{"get", "list"},
 		}},
 }
 

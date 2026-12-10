@@ -59,10 +59,17 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `manager.kubeAPI.qps` | `50` | `--kube-api-qps` |
 | `manager.kubeAPI.burst` | `100` | `--kube-api-burst` |
 | `manager.gcInterval` | `15m` | `--gc-interval`，导出重试与 TTL 清理后台循环间隔 |
+| `manager.maxSummaryGroupsPerNS` | `500` | `--max-summary-groups-per-ns`，单租户单汇总窗口最大维度分组数（超限折叠至 `_overflow`） |
+| `manager.peakUsageObservation.enabled` | `false` | `--enable-peak-usage-observation`，开启可选 `metrics.k8s.io` PodMetrics 峰值伴生观测 |
+| `manager.peakUsageObservation.interval` | `60s` | `--peak-sample-interval`，峰值伴生观测采样间隔 |
 | `manager.export.allowInsecureHTTP` | `false` | `--export-allow-insecure-http`，允许 `http://` Sink 端点（不推荐） |
 | `manager.export.allowCIDRs` | `[]` | `--export-allow-cidrs`，SSRF 防护下显式放行的私网网段（如集群内 MinIO） |
 | `manager.export.batchSize` | `5000` | `--export-batch-size`，单个导出微批的最大记录数 |
 | `manager.export.flushInterval` | `2s` | `--export-flush-interval`，未满批次的最长刷出延迟 |
+| `manager.export.spillover.enabled` | `false` | 启用本地导出溢出 WAL（`--export-spill-dir` / `--export-spill-max-bytes`） |
+| `manager.export.spillover.path` | `/var/lib/metering/spill` | 溢出 WAL 容器挂载目录 |
+| `manager.export.spillover.maxBytes` | `1073741824` | 溢出 WAL 最大磁盘字节数（默认 1GiB） |
+| `manager.export.spillover.sizeLimit` | `1Gi` | 溢出 WAL `emptyDir` 容量上限 |
 | `manager.export.fileRoot.enabled` | `false` | 启用 File Sink 沙箱根目录（`--export-file-root`）；关闭时所有 File Sink 被拒绝 |
 | `manager.export.fileRoot.path` | `/var/lib/metering/export` | 导出卷在容器内的挂载路径（即 `--export-file-root`） |
 | `manager.export.fileRoot.emptyDir.sizeLimit` | `1Gi` | 未启用持久化时使用的 `emptyDir` 容量上限 |
@@ -99,6 +106,8 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `rbac.features.dra` | `true` | 授予 `resource.k8s.io` `resourceclaims` get（DRA 计量） |
 | `rbac.features.devbox` | `true` | 授予 `devbox.scclabs.dev` `devboxes` get/list/watch（DevBox 根负载归属解析） |
 | `rbac.features.snapshots` | `false` | 授予 `snapshot.storage.k8s.io` `volumesnapshots` get/list/watch（VolumeSnapshot 计量） |
+| `rbac.features.gatewayApi` | `false` | 授予 `gateway.networking.k8s.io` `gateways` get/list/watch（Gateway API 计量） |
+| `rbac.features.podMetrics` | `false` | 授予 `metrics.k8s.io` `pods` get/list（可选实际峰值伴生观测） |
 | `rbac.helpers.enabled` | `false` | 安装辅助 ClusterRole：`resourcemeter` admin/editor/viewer 与账本 admin/viewer（租户对账本只读） |
 | `rbac.extraRules` | `[]` | 追加到 ClusterRole 的规则（如多层自定义属主 CRD 的 `get` 权限） |
 | `serviceAccount.enabled` | `true` | 是否创建 ServiceAccount |
@@ -182,9 +191,14 @@ make deploy IMG=ghcr.io/scclabs/metering:latest
 | `--export-allow-insecure-http` | `false` | 允许 `http://` Sink 端点 |
 | `--export-allow-cidrs` | `""` | 逗号分隔的放行网段（覆盖 SSRF 默认拒绝的私网/保留网段） |
 | `--export-file-root` | `""` | File Sink 沙箱根目录；为空时禁用 File Sink |
+| `--export-spill-dir` | `""` | 本地导出溢出 WAL 目录（`os.Root` 沙箱）；为空时禁用 |
+| `--export-spill-max-bytes` | `0` | 本地导出溢出 WAL 最大磁盘字节数（`0` 表示禁用） |
 | `--export-batch-size` | `5000` | 导出微批最大记录数 |
+| `--max-summary-groups-per-ns` | `500` | 单 Namespace 单汇总窗口最大维度分组数（超限折叠到 `_overflow` 桶） |
 | `--export-flush-interval` | `2s` | 未满批次最长刷出间隔 |
 | `--gc-interval` | `15m` | 导出重试与 TTL 清理循环间隔 |
+| `--enable-peak-usage-observation` | `false` | 启用可选 `metrics.k8s.io` PodMetrics 峰值伴生观测（不影响确定性请求计量） |
+| `--peak-sample-interval` | `60s` | 可选 PodMetrics 峰值伴生观测采样间隔 |
 | `--zap-devel` | `false` | 开发模式日志 |
 | `--zap-encoder` | `json`（devel 为 `console`） | 日志编码 |
 | `--zap-log-level` | `info` | 日志级别（`debug`、`info`、`error` 或整数） |

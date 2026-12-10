@@ -495,7 +495,7 @@ func TestFlagParsingAndDispatch(t *testing.T) {
 		{testCmdQuery, flagFrom, "5000d"},
 		{testCmdQuery, "--unknown-flag"},
 		{testCmdQuery, "stray-arg"},
-		{testCmdExport, flagFormat, "parquet"},
+		{testCmdExport, flagFormat, "avro"},
 		{testCmdExport, flagFormat},
 	} {
 		if _, err := runCLI(t, opts, args...); err == nil {

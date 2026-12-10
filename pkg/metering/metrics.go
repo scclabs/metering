@@ -41,6 +41,8 @@ const (
 	labelMeter                = "meter"
 	labelResult               = "result"
 	labelResourceKind         = "resource_kind"
+	labelSink                 = "sink"
+	labelShard                = "shard"
 	unitByteSeconds           = "byte_seconds"
 	unitMillicoreSeconds      = "millicore_seconds"
 	unitUnitSeconds           = "unit_seconds"
@@ -137,7 +139,7 @@ var (
 			Name:      "export_total",
 			Help:      "Total metering export operations by cluster, meter, sink, and result.",
 		},
-		[]string{labelCluster, labelMeter, "sink", labelResult},
+		[]string{labelCluster, labelMeter, labelSink, labelResult},
 	)
 
 	// ExportDurationSeconds observes external sink export latency in seconds.
@@ -148,7 +150,7 @@ var (
 			Help:      "Duration of metering sink export requests in seconds.",
 			Buckets:   prometheus.DefBuckets,
 		},
-		[]string{"sink"},
+		[]string{labelSink},
 	)
 
 	// RollupSummariesTotal counts ResourceUsageSummary windows produced or updated per cluster and meter.
@@ -206,6 +208,80 @@ var (
 		Help:      "Total usage arithmetic operations clamped at the int64 maximum instead of wrapping.",
 	})
 
+	// RollupCardinalityOverflowTotal counts rollup contributions collapsed into the _overflow bucket.
+	RollupCardinalityOverflowTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "rollup_cardinality_overflow_total",
+			Help:      "Total rollup contributions collapsed into the overflow bucket due to dimension cardinality caps.",
+		},
+		[]string{labelCluster, labelMeter},
+	)
+
+	// ExportSpillDroppedTotal counts spillover WAL segments/records dropped when max disk cap is reached.
+	ExportSpillDroppedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricNamespace,
+		Name:      "export_spill_dropped_total",
+		Help:      "Total export spillover WAL records dropped due to disk capacity limits.",
+	})
+
+	// ExportSpillBytesGauge reports current bytes stored in the local export spillover WAL.
+	ExportSpillBytesGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace,
+		Name:      "export_spill_bytes",
+		Help:      "Current disk bytes occupied by the local export spillover WAL.",
+	})
+
+	// WindowManifestsTotal counts window reconciliation manifests emitted per cluster, meter, sink, and result.
+	WindowManifestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "window_manifests_total",
+			Help:      "Total window reconciliation manifests emitted by cluster, meter, sink, and result.",
+		},
+		[]string{labelCluster, labelMeter, labelSink, labelResult},
+	)
+
+	// DryRunEstimatedRecordsTotal counts sealed windows observed by DryRun meters without persistence or export.
+	DryRunEstimatedRecordsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Name:      "dryrun_estimated_records_total",
+			Help:      "Estimated sealed usage records observed by DryRun meters (not persisted or exported).",
+		},
+		[]string{labelCluster, labelMeter, labelResourceKind},
+	)
+
+	// ShardActiveSlotsGauge reports total live memory slots tracked by this controller shard.
+	ShardActiveSlotsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "shard_active_slots",
+			Help:      "Total active memory slots held by this shard per cluster and meter.",
+		},
+		[]string{labelCluster, labelMeter, labelShard},
+	)
+
+	// ShardTopNamespaceRatioGauge reports the share of slots owned by the largest single Namespace on this shard.
+	ShardTopNamespaceRatioGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "shard_top_namespace_ratio",
+			Help:      "Fraction of active slots on this shard owned by its largest single Namespace (0..1).",
+		},
+		[]string{labelCluster, labelMeter, labelShard},
+	)
+
+	// ShardSealLagSecondsGauge reports seconds elapsed since this shard's last settled window boundary.
+	ShardSealLagSecondsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "shard_seal_lag_seconds",
+			Help:      "Seconds elapsed since this shard's settledWindowEnd watermark.",
+		},
+		[]string{labelCluster, labelMeter, labelShard},
+	)
+
 	metricGuardMu     sync.Mutex
 	trackedWorkloads  = make(map[string]struct{})
 	trackedExtNames   = make(map[string]struct{})
@@ -234,6 +310,14 @@ func init() {
 		ExportQueueDepth,
 		ExportDroppedTotal,
 		UsageSaturatedTotal,
+		RollupCardinalityOverflowTotal,
+		ExportSpillDroppedTotal,
+		ExportSpillBytesGauge,
+		WindowManifestsTotal,
+		DryRunEstimatedRecordsTotal,
+		ShardActiveSlotsGauge,
+		ShardTopNamespaceRatioGauge,
+		ShardSealLagSecondsGauge,
 	)
 }
 

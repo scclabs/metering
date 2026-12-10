@@ -91,6 +91,12 @@ func (m *Metering) setupResourceController(mgr ctrl.Manager) error {
 			}
 			m.vsEnabled.Store(true)
 		}
+		if a.kind == meteringv1alpha1.MeteredKindGateway {
+			if !m.gatewaysServed(context.Background()) {
+				continue
+			}
+			m.gwEnabled.Store(true)
+		}
 		b = b.WatchesRawSource(source.TypedKind[client.Object, resKey](c, a.newObj(), m.objectHandler(a.kind)))
 	}
 	return b.Complete(reconcileFunc(m.reconcileResource))
@@ -107,6 +113,16 @@ func (f reconcileFunc) Reconcile(ctx context.Context, k resKey) (ctrl.Result, er
 func (m *Metering) volumeSnapshotsServed(ctx context.Context) bool {
 	l := &unstructured.UnstructuredList{}
 	l.SetGroupVersionKind(metering.VolumeSnapshotGVK.GroupVersion().WithKind("VolumeSnapshotList"))
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return m.reader.List(ctx, l, client.Limit(1)) == nil
+}
+
+// gatewaysServed probes whether Gateway API Gateways are served and readable; otherwise the watch
+// is disabled and meters selecting Gateway report a condition.
+func (m *Metering) gatewaysServed(ctx context.Context) bool {
+	l := &unstructured.UnstructuredList{}
+	l.SetGroupVersionKind(metering.GatewayGVK.GroupVersion().WithKind("GatewayList"))
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return m.reader.List(ctx, l, client.Limit(1)) == nil
@@ -448,6 +464,23 @@ var adapterTable = []*adapter{
 		},
 		build: buildVolumeSnapshot,
 	},
+	{
+		kind: meteringv1alpha1.MeteredKindGateway, tenantNS: ownNamespace,
+		newObj: func() client.Object {
+			u := &unstructured.Unstructured{}
+			u.SetGroupVersionKind(metering.GatewayGVK)
+			return u
+		},
+		newList: func() client.ObjectList {
+			l := &unstructured.UnstructuredList{}
+			l.SetGroupVersionKind(metering.GatewayGVK.GroupVersion().WithKind("GatewayList"))
+			return l
+		},
+		items: func(l client.ObjectList) []client.Object {
+			return listItems(l.(*unstructured.UnstructuredList).Items)
+		},
+		build: buildGateway,
+	},
 }
 
 // list returns every cached object of the adapter's kind.
@@ -466,8 +499,8 @@ func buildPod(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Names
 	policy := c.meter.Spec.PodPolicy
 	start, end, active := metering.PodLifecycleWithPolicy(pod, deletedAt, policy.EffectiveStartPolicy())
 	var reqs corev1.ResourceList
+	var claims []metering.DRAClaimAllocation
 	if active {
-		var claims []metering.DRAClaimAllocation
 		if policy.EffectiveIncludeDRA() && (len(pod.Spec.ResourceClaims) > 0 || len(pod.Status.ResourceClaimStatuses) > 0) {
 			var err error
 			if claims, err = metering.ResolvePodDRAClaims(ctx, m.reader, m.draCache, pod, m.now()); err != nil {
@@ -478,14 +511,29 @@ func buildPod(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Names
 	}
 	o := newObservation(meteringv1alpha1.MeteredKindPod, "v1", pod, ns.Name, start, end, active, reqs)
 	var nodeLabels map[string]string
-	if len(c.meter.Spec.Dimensions.NodeLabels) > 0 && pod.Spec.NodeName != "" {
+	needNode := len(c.meter.Spec.Dimensions.NodeLabels) > 0 || needsNodeTopologyBuiltins(c.meter.Spec.Dimensions.BuiltinFields)
+	if needNode && pod.Spec.NodeName != "" {
 		var node corev1.Node
 		if err := m.client.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err == nil {
 			nodeLabels = node.Labels
 		}
 	}
-	o.Attr = m.attribution(ctx, c, ns, o.ID, pod, nodeLabels, metering.ExtractPodBuiltinFields(pod), nil)
+	builtin := metering.ExtractPodBuiltinFields(pod)
+	builtin = metering.AppendNodeTopologyBuiltinFields(builtin, nodeLabels)
+	builtin = metering.AppendDRABuiltinFields(builtin, claims)
+	o.Attr = m.attribution(ctx, c, ns, o.ID, pod, nodeLabels, builtin, nil)
 	return o, nil
+}
+
+func needsNodeTopologyBuiltins(fields []string) bool {
+	for _, f := range fields {
+		switch strings.TrimSpace(f) {
+		case metering.DimensionTopologyZone, metering.DimensionTopologyRegion,
+			metering.DimensionInstanceType, metering.DimensionArch:
+			return true
+		}
+	}
+	return false
 }
 
 func buildPVC(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Namespace, obj client.Object,
@@ -559,8 +607,8 @@ func buildNode(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Name
 	start, end, active := metering.NodeLifecycle(node, deletedAt)
 	o := newObservation(meteringv1alpha1.MeteredKindNode, "v1", node, ns.Name, start, end, active,
 		metering.EffectiveNodeRequests(node))
-	o.Attr = m.attribution(ctx, c, ns, o.ID, node, node.Labels,
-		map[string]string{metering.DimensionNodeName: node.Name}, nil)
+	builtin := metering.AppendNodeTopologyBuiltinFields(map[string]string{metering.DimensionNodeName: node.Name}, node.Labels)
+	o.Attr = m.attribution(ctx, c, ns, o.ID, node, node.Labels, builtin, nil)
 	return o, nil
 }
 
@@ -577,5 +625,26 @@ func buildVolumeSnapshot(ctx context.Context, m *Metering, c *meterConfig, ns *c
 		extra = map[string]string{metering.DimensionVolumeSnapshotClass: info.ClassName}
 	}
 	o.Attr = m.attribution(ctx, c, ns, o.ID, vs, nil, nil, extra)
+	return o, nil
+}
+
+func buildGateway(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Namespace, obj client.Object,
+	deletedAt *time.Time,
+) (*metering.Observation, error) {
+	gw := obj.(*unstructured.Unstructured)
+	info := metering.ParseGateway(gw)
+	start := gw.GetCreationTimestamp().UTC()
+	var end *time.Time
+	if deletedAt != nil {
+		t := deletedAt.UTC()
+		end = &t
+	}
+	o := newObservation(meteringv1alpha1.MeteredKindGateway, metering.GatewayAPIVersion, gw, ns.Name,
+		start, end, info.Provisioned, metering.EffectiveGatewayRequests(gw))
+	var extra map[string]string
+	if info.ClassName != "" {
+		extra = map[string]string{metering.DimensionGatewayClass: info.ClassName}
+	}
+	o.Attr = m.attribution(ctx, c, ns, o.ID, gw, nil, nil, extra)
 	return o, nil
 }

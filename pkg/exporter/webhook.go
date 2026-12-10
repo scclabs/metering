@@ -22,6 +22,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sync"
@@ -147,6 +149,29 @@ func (w *WebhookSink) post(ctx context.Context, payload []byte, contentType stri
 		req.Header.Set(headerMeteringSig, computeHMACSignature(payload, w.creds.HMACSecret))
 	}
 	return doRequest(w.client, req, SinkWebhook)
+}
+
+// ExportManifest POSTs a WindowManifest wrapped as a CloudEvents v1.0 envelope to the webhook.
+func (w *WebhookSink) ExportManifest(ctx context.Context, manifest WindowManifest) error {
+	cluster := manifest.ClusterName
+	if cluster == "" {
+		cluster = defaultUnknownValue
+	}
+	evt := map[string]any{
+		"specversion": cloudEventSpecVersion,
+		"id": fmt.Sprintf("%s/%s/shard-%d/%d",
+			cluster, manifest.MeterRef, manifest.ShardIndex, manifest.WindowStart.UTC().Unix()),
+		"source":          fmt.Sprintf("urn:k8s:cluster:%s", cluster),
+		"type":            CloudEventTypeManifest,
+		"datacontenttype": ContentTypeJSON,
+		"time":            manifest.GeneratedAt.UTC().Format(time.RFC3339),
+		"data":            manifest,
+	}
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		return &ExportError{Sink: SinkWebhook, Class: ClassEncode, Detail: err.Error()}
+	}
+	return w.post(ctx, payload, ContentTypeCloudEvents)
 }
 
 func computeHMACSignature(payload []byte, secret string) string {

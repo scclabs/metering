@@ -319,6 +319,30 @@ spec:
                   status update.
                 format: date-time
                 type: string
+              observedPeak:
+                description: |-
+                  ObservedPeak optionally records peak actual CPU/Memory usage observed during the window
+                  when --enable-peak-usage-observation is enabled on the controller.
+                properties:
+                  cpuMillicores:
+                    description: CPUMillicores is the highest observed CPU usage in
+                      millicores during the window.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  memoryBytes:
+                    description: MemoryBytes is the highest observed memory working-set/usage
+                      in bytes during the window.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  sampleCount:
+                    description: SampleCount is the number of metrics samples incorporated
+                      into this peak observation.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               requests:
                 additionalProperties:
                   anyOf:

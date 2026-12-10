@@ -68,9 +68,12 @@ type flags struct {
 	clusterName                                      string
 	workers, shardIndex, shardTotal                  int
 	exportAllowHTTP                                  bool
-	exportAllowCIDRs, exportFileRoot                 string
-	exportBatchSize                                  int
+	exportAllowCIDRs, exportFileRoot, exportSpillDir string
+	exportSpillMaxBytes                              int64
+	exportBatchSize, maxSummaryGroupsPerNS           int
 	exportFlushInterval, gcInterval                  time.Duration
+	enablePeakUsageObservation                       bool
+	peakSampleInterval                               time.Duration
 }
 
 func parseFlags() (*flags, zap.Options) {
@@ -99,9 +102,19 @@ func parseFlags() (*flags, zap.Options) {
 	flag.StringVar(&f.exportAllowCIDRs, "export-allow-cidrs", "",
 		"Comma separated CIDRs re-allowed as export destinations (private ranges are denied by default).")
 	flag.StringVar(&f.exportFileRoot, "export-file-root", "", "Sandbox root for the file sink; empty disables it.")
+	flag.StringVar(&f.exportSpillDir, "export-spill-dir", "",
+		"Local spillover WAL directory for StreamOnly/queue overflow; empty disables it.")
+	flag.Int64Var(&f.exportSpillMaxBytes, "export-spill-max-bytes", 0,
+		"Maximum disk bytes for the local export spillover WAL (0 disables it).")
 	flag.IntVar(&f.exportBatchSize, "export-batch-size", 5000, "Maximum records per export batch.")
+	flag.IntVar(&f.maxSummaryGroupsPerNS, "max-summary-groups-per-ns", 500,
+		"Maximum rollup summary groups per Namespace per rollup window before collapsing to _overflow.")
 	flag.DurationVar(&f.exportFlushInterval, "export-flush-interval", 2*time.Second, "Export batch flush interval.")
 	flag.DurationVar(&f.gcInterval, "gc-interval", 15*time.Minute, "Ledger TTL and export-retry sweep interval.")
+	flag.BoolVar(&f.enablePeakUsageObservation, "enable-peak-usage-observation", false,
+		"Enable optional PodMetrics peak usage observation (informational only; does not affect request metering).")
+	flag.DurationVar(&f.peakSampleInterval, "peak-sample-interval", 60*time.Second,
+		"Sampling interval for optional PodMetrics peak usage observation.")
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -199,6 +212,11 @@ func run(f *flags) error {
 		vs.SetGroupVersionKind(metering.VolumeSnapshotGVK)
 		byObject[vs] = cache.ByObject{Transform: metering.CompactVolumeSnapshotForCache}
 	}
+	if gatewaysServed(restConfig) {
+		gw := &unstructured.Unstructured{}
+		gw.SetGroupVersionKind(metering.GatewayGVK)
+		byObject[gw] = cache.ByObject{Transform: metering.CompactGatewayForCache}
+	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                        scheme,
@@ -226,7 +244,12 @@ func run(f *flags) error {
 		ShardIndex: f.shardIndex, ShardTotal: f.shardTotal, ControllerNamespace: controllerNS,
 		ExportPolicy: exporter.Policy{AllowInsecureHTTP: f.exportAllowHTTP, AllowCIDRs: cidrs,
 			FileRoot: strings.TrimSpace(f.exportFileRoot)},
-		ExportBatchSize: f.exportBatchSize, ExportFlushInterval: f.exportFlushInterval, GCInterval: f.gcInterval,
+		ExportBatchSize: f.exportBatchSize, ExportFlushInterval: f.exportFlushInterval,
+		ExportSpillDir: strings.TrimSpace(f.exportSpillDir), ExportSpillMaxBytes: f.exportSpillMaxBytes,
+		MaxSummaryGroupsPerNS:      f.maxSummaryGroupsPerNS,
+		EnablePeakUsageObservation: f.enablePeakUsageObservation,
+		PeakSampleInterval:         f.peakSampleInterval,
+		GCInterval:                 f.gcInterval,
 		RequestRestart: func() {
 			setupLog.Info("Restarting to widen the informer annotation projection")
 			cancel()
@@ -277,6 +300,24 @@ func volumeSnapshotsServed(cfg *rest.Config) bool {
 	}
 	for i := range resList.APIResources {
 		if res := &resList.APIResources[i]; res.Kind == "VolumeSnapshot" && !strings.Contains(res.Name, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func gatewaysServed(cfg *rest.Config) bool {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		return false
+	}
+	resList, err := dc.ServerResourcesForGroupVersion(metering.GatewayAPIVersion)
+	if err != nil || resList == nil {
+		setupLog.Info("Gateway API not served; Gateway metering disabled")
+		return false
+	}
+	for i := range resList.APIResources {
+		if res := &resList.APIResources[i]; res.Kind == "Gateway" && !strings.Contains(res.Name, "/") {
 			return true
 		}
 	}

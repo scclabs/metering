@@ -159,7 +159,7 @@ func TestFormatRecordAndBatchAllFormats(t *testing.T) {
 	if _, _, err := FormatRecord("csv", rec); err == nil {
 		t.Fatal("expected error for unsupported format")
 	}
-	if _, _, err := FormatBatch("parquet", []ExportRecord{rec}); err == nil {
+	if _, _, err := FormatBatch("avro", []ExportRecord{rec}); err == nil {
 		t.Fatal("expected error for unsupported batch format")
 	}
 

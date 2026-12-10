@@ -30,10 +30,12 @@ import (
 const (
 	// ResourceLoadBalancer is the metered resource name for provisioned LoadBalancer Services.
 	ResourceLoadBalancer = corev1.ResourceName("service.k8s.io/loadbalancer")
-	draResourcePrefix    = "dra.resource.k8s.io/"
-	quotaRequestsPrefix  = "requests."
-	quotaLimitsPrefix    = "limits."
-	quotaCountPrefix     = "count/"
+	// ResourceGateway is the metered resource name for programmed Gateway API Gateways.
+	ResourceGateway     = corev1.ResourceName("gateway.networking.k8s.io/gateway")
+	draResourcePrefix   = "dra.resource.k8s.io/"
+	quotaRequestsPrefix = "requests."
+	quotaLimitsPrefix   = "limits."
+	quotaCountPrefix    = "count/"
 )
 
 // DRAClaimAllocation represents a resolved Dynamic Resource Allocation device claim count.
@@ -65,11 +67,12 @@ func EffectivePodRequestsWithPolicy(
 	includeOverhead := policy.IncludeOverhead && len(spec.Overhead) > 0
 	includeDRA := policy.EffectiveIncludeDRA() && len(draClaims) > 0
 
-	// Fast path: single regular container with default policy and no pod-level/overhead/DRA extras.
+	// Fast path: single regular container with default policy and no pod-level/overhead/DRA/filter extras.
 	if calcPolicy == meteringv1alpha1.ResourceCalculationPolicyRequests &&
 		spec.Resources == nil &&
 		!includeOverhead &&
 		!includeDRA &&
+		policy.ResourceFilter == nil &&
 		len(spec.InitContainers) == 0 &&
 		len(spec.Containers) == 1 {
 		return effectiveSingleContainerRequests(&spec.Containers[0], pod.Status.ContainerStatuses)
@@ -125,7 +128,7 @@ func EffectivePodRequestsWithPolicy(
 
 	out := make(corev1.ResourceList, len(finalUnits))
 	for resName, val := range finalUnits {
-		if val <= 0 {
+		if val <= 0 || !matchesResourceFilter(string(resName), policy.ResourceFilter) {
 			continue
 		}
 		out[resName] = unitsToQuantity(resName, val, formats[resName])
@@ -134,6 +137,27 @@ func EffectivePodRequestsWithPolicy(
 		return nil
 	}
 	return out
+}
+
+// matchesResourceFilter reports whether resource name passes an optional PodMeteringPolicy ResourceFilterSpec.
+func matchesResourceFilter(name string, f *meteringv1alpha1.ResourceFilterSpec) bool {
+	if f == nil {
+		return true
+	}
+	for _, ex := range f.ExcludePrefixes {
+		if ex = strings.TrimSpace(ex); ex != "" && (name == ex || strings.HasPrefix(name, ex)) {
+			return false
+		}
+	}
+	if len(f.IncludePrefixes) == 0 {
+		return true
+	}
+	for _, inc := range f.IncludePrefixes {
+		if inc = strings.TrimSpace(inc); inc != "" && (name == inc || strings.HasPrefix(name, inc)) {
+			return true
+		}
+	}
+	return false
 }
 
 func addDRAClaims(

@@ -95,6 +95,13 @@ spec:
                   - ResourceKind
                   type: string
                 type: array
+              groupByDimensions:
+                additionalProperties:
+                  type: string
+                description: |-
+                  GroupByDimensions records the dimension key/value pairs used to partition this summary
+                  when rollup.groupByDimensions is configured.
+                type: object
               meterRef:
                 description: MeterRef is the name of the cluster-scoped ResourceMeter
                   policy.
@@ -109,6 +116,7 @@ spec:
                 - Service
                 - Node
                 - ResourceQuota
+                - Gateway
                 type: string
               windowEnd:
                 description: WindowEnd is the aligned rollup UTC bucket end boundary
