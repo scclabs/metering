@@ -153,6 +153,8 @@ rbac:
     quotas: true
     ## DRA ResourceClaim metering (resource.k8s.io resourceclaims get)
     dra: true
+    ## DevBox workload owner resolution (devbox.scclabs.dev devboxes get/list/watch)
+    devbox: true
     ## VolumeSnapshot metering (snapshot.storage.k8s.io volumesnapshots get/list/watch)
     snapshots: false
 

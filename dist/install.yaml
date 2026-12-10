@@ -1624,6 +1624,14 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - metering.scclabs.dev
   resources:
   - resourcemeters
