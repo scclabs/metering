@@ -21,7 +21,6 @@ package controller
 
 import (
 	"context"
-	"hash/fnv"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -39,6 +38,7 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
 	"github.com/scclabs/metering/pkg/metering"
+	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
 
 // +kubebuilder:rbac:groups=metering.scclabs.dev,resources=resourcemeters,verbs=get;list;watch
@@ -61,6 +61,8 @@ const (
 	defaultMaxSummaryGroupsPerNS = 500
 	defaultPeakSampleInterval    = 60 * time.Second
 	maxBackfill                  = 24 * time.Hour
+	maxAttrGenEntries            = 100000
+	forbiddenEventCooldown       = 10 * time.Minute
 )
 
 // Options configures the metering runtime.
@@ -69,6 +71,7 @@ type Options struct {
 	Workers                    int
 	ShardIndex                 int
 	ShardTotal                 int
+	SubshardNamespaces         string
 	ControllerNamespace        string
 	ExportPolicy               exporter.Policy
 	ExportBatchSize            int
@@ -83,13 +86,13 @@ type Options struct {
 	CheckpointInterval         time.Duration
 	// Clock returns the current time (injectable for tests).
 	Clock func() time.Time
-	// RequestRestart asks the process to restart gracefully (cache projection widened).
-	RequestRestart func()
 	// SecretResolver overrides the default controller-namespace Secret resolver.
 	SecretResolver exporter.SecretResolverFunc
 	// DisableTimer disables the internal boundary/checkpoint timer (tests drive Tick directly).
 	DisableTimer bool
 }
+
+type winKey struct{ start, end int64 }
 
 // Metering is the shared runtime state of all metering controllers.
 type Metering struct {
@@ -103,9 +106,16 @@ type Metering struct {
 	secrets   exporter.SecretResolverFunc
 	startedAt time.Time
 	protected []string
+	subshard  map[string]struct{}
 
 	mu     sync.RWMutex
 	meters map[string]*meterState
+
+	forbiddenMu   sync.Mutex
+	forbiddenSent map[string]time.Time
+
+	nsAnnMu   sync.RWMutex
+	nsLiveAnn map[string]map[string]string
 
 	deleted   *metering.Tombstones[resKey, client.Object]
 	firstSeen *metering.FirstSeen
@@ -115,7 +125,6 @@ type Metering struct {
 	spillBuf  []exporter.SpillEntry
 	vsEnabled atomic.Bool
 	gwEnabled atomic.Bool
-	kick      chan string
 }
 
 // meterState is the in-memory runtime of one ResourceMeter.
@@ -123,20 +132,22 @@ type meterState struct {
 	name   string
 	engine *metering.Engine
 
-	mu       sync.Mutex
-	meter    *meteringv1alpha1.ResourceMeter
-	gen      int64
-	nsSel    labels.Selector
-	objSel   labels.Selector
-	nodeSel  labels.Selector
-	sinks    []exporter.Sink
-	sinkErr  error
-	settled  time.Time
-	lastCP   time.Time
-	ready    bool
-	attrs    map[string]*metering.Attribution
-	pending  map[string]metering.RollupContribution
-	nsGroups map[int64]map[string]map[string]struct{} // bucketUnix -> ns -> set of summary names
+	mu          sync.Mutex
+	meter       *meteringv1alpha1.ResourceMeter
+	gen         int64
+	nsSel       labels.Selector
+	objSel      labels.Selector
+	nodeSel     labels.Selector
+	sinks       []exporter.Sink
+	sinkErr     error
+	settled     time.Time
+	lastCP      time.Time
+	ready       bool
+	attrsCurr   map[string]*metering.Attribution
+	attrsPrev   map[string]*metering.Attribution
+	pending     map[string]metering.RollupContribution
+	nsGroups    map[int64]map[string]map[string]struct{} // bucketUnix -> ns -> set of summary names
+	manifestAcc map[winKey]*exporter.ManifestAccumulator
 }
 
 func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
@@ -145,23 +156,53 @@ func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
 	return s.meter
 }
 
-// intern deduplicates attributions so thousands of Pods of one workload share one object.
+// intern deduplicates attributions using a generational two-level cache (SEC-07) so label churn
+// in one tenant never triggers a full-cache clear spike across other tenants.
 func (s *meterState) intern(a *metering.Attribution) *metering.Attribution {
+	k := a.Key()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.attrs[a.Key()]; ok {
+	if cur, ok := s.attrsCurr[k]; ok {
 		return cur
 	}
-	if len(s.attrs) > 200000 {
-		clear(s.attrs)
+	if s.attrsPrev != nil {
+		if prev, ok := s.attrsPrev[k]; ok {
+			if len(s.attrsCurr) >= maxAttrGenEntries {
+				s.attrsPrev = s.attrsCurr
+				s.attrsCurr = make(map[string]*metering.Attribution, 1024)
+			}
+			s.attrsCurr[k] = prev
+			return prev
+		}
 	}
-	s.attrs[a.Key()] = a
+	if len(s.attrsCurr) >= maxAttrGenEntries {
+		s.attrsPrev = s.attrsCurr
+		s.attrsCurr = make(map[string]*metering.Attribution, 1024)
+	}
+	s.attrsCurr[k] = a
 	return a
+}
+
+// recordManifestUsage records one sealed window into the per-window manifest accumulator (BUG-01)
+// so both mid-window lifecycle terminations and boundary seals are accounted for.
+func (s *meterState) recordManifestUsage(wsSec, weSec int64, rec exporter.ExportRecord) {
+	k := winKey{start: wsSec, end: weSec}
+	s.mu.Lock()
+	if s.manifestAcc == nil {
+		s.manifestAcc = make(map[winKey]*exporter.ManifestAccumulator)
+	}
+	acc := s.manifestAcc[k]
+	if acc == nil {
+		acc = exporter.NewManifestAccumulator(time.Unix(wsSec, 0).UTC(), time.Unix(weSec, 0).UTC())
+		s.manifestAcc[k] = acc
+	}
+	s.mu.Unlock()
+	acc.Add(rec)
 }
 
 // New creates the metering runtime.
 func New(mgr manager.Manager, opts Options) *Metering {
-	metering.RegisterMetrics(ctrlmetrics.Registry)
+	prommetrics.RegisterMetrics(ctrlmetrics.Registry)
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
@@ -199,37 +240,59 @@ func New(mgr manager.Manager, opts Options) *Metering {
 		opts.ControllerNamespace = "metering-system"
 	}
 	spill, err := exporter.NewSpilloverWAL(opts.ExportSpillDir, opts.ExportSpillMaxBytes, func(n int) {
-		metering.ExportSpillDroppedTotal.Add(float64(n))
+		prommetrics.ExportSpillDroppedTotal.Add(float64(n))
 	})
 	if err != nil {
 		ctrl.Log.WithName("setup").Error(err, "failed to initialize export spillover WAL; spillover disabled",
 			"dir", opts.ExportSpillDir)
 	}
 	m := &Metering{
-		opts:     opts,
-		client:   mgr.GetClient(),
-		reader:   mgr.GetAPIReader(),
-		recorder: mgr.GetEventRecorder("metering-controller"),
-		resolver: metering.NewWorkloadResolver(),
-		draCache: metering.NewLookupCache[[]metering.DRAClaimAllocation](time.Minute, 16384),
-		pvCache:  metering.NewLookupCache[time.Time](10*time.Minute, 16384),
-		meters:   make(map[string]*meterState),
+		opts:          opts,
+		client:        mgr.GetClient(),
+		reader:        mgr.GetAPIReader(),
+		recorder:      mgr.GetEventRecorder("metering-controller"),
+		resolver:      metering.NewWorkloadResolver(),
+		draCache:      metering.NewLookupCache[[]metering.DRAClaimAllocation](time.Minute, 16384),
+		pvCache:       metering.NewLookupCache[time.Time](10*time.Minute, 16384),
+		meters:        make(map[string]*meterState),
+		forbiddenSent: make(map[string]time.Time),
+		nsLiveAnn:     make(map[string]map[string]string),
 		deleted: metering.NewTombstones[resKey, client.Object](100000,
-			func(k resKey) { metering.RecordDeletedBufferEviction(string(k.Kind)) }),
+			func(k resKey) { prommetrics.RecordDeletedBufferEviction(string(k.Kind)) }),
 		firstSeen: metering.NewFirstSeen(),
 		exportQ:   make(chan exportItem, opts.ExportQueueSize),
 		spill:     spill,
-		kick:      make(chan string, 1024),
 		protected: append(slices.Clone(meteringv1alpha1.ProtectedSystemNamespaces), opts.ControllerNamespace),
+		subshard:  metering.ParseSubshardNamespaces(opts.SubshardNamespaces),
 	}
 	if spill != nil {
-		metering.ExportSpillBytesGauge.Set(float64(spill.Bytes()))
+		prommetrics.ExportSpillBytesGauge.Set(float64(spill.Bytes()))
 	}
 	m.secrets = opts.SecretResolver
 	if m.secrets == nil {
 		m.secrets = exporter.NewCachingSecretResolver(m.fetchSecret, 30*time.Second)
 	}
+	prommetrics.DefaultUsageCollector.SetProvider(m.liveEngineViews)
 	return m
+}
+
+func (m *Metering) liveEngineViews() []prommetrics.MeterEngineView {
+	nowSec := metering.FloorSec(m.now())
+	states := m.readyStates()
+	views := make([]prommetrics.MeterEngineView, 0, len(states))
+	for _, s := range states {
+		meter := s.spec()
+		if meter == nil || meter.Spec.Paused || meter.Spec.DryRun {
+			continue
+		}
+		views = append(views, prommetrics.MeterEngineView{
+			Cluster: m.opts.ClusterName,
+			Meter:   s.name,
+			NowSec:  nowSec,
+			Engine:  s.engine,
+		})
+	}
+	return views
 }
 
 // SetupWithManager registers every controller and runnable with the manager.
@@ -252,7 +315,7 @@ func (m *Metering) objectGetter() metering.ObjectGetter {
 	}
 }
 
-// ownsNamespace reports whether this shard owns tenant namespace ns.
+// ownsNamespace reports whether this shard owns tenant namespace ns under whole-namespace hashing.
 func (m *Metering) ownsNamespace(ns string) bool {
 	if ns == "" || slices.Contains(m.protected, ns) {
 		return false
@@ -260,9 +323,34 @@ func (m *Metering) ownsNamespace(ns string) bool {
 	if m.opts.ShardTotal <= 1 {
 		return true
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(ns))
-	return h.Sum64()%uint64(m.opts.ShardTotal) == uint64(m.opts.ShardIndex)
+	return metering.ShardFor(ns, "", "", m.opts.ShardTotal, nil) == m.opts.ShardIndex
+}
+
+// ownsObject reports whether this shard owns an object of kind in tenant namespace ns.
+// Oversized Namespaces configured in --subshard-namespaces distribute objects across all shards.
+func (m *Metering) ownsObject(kind meteringv1alpha1.MeteredResourceKind, ns, name string) bool {
+	if ns == "" || slices.Contains(m.protected, ns) {
+		return false
+	}
+	if m.opts.ShardTotal <= 1 {
+		return true
+	}
+	return metering.ShardFor(ns, kind, name, m.opts.ShardTotal, m.subshard) == m.opts.ShardIndex
+}
+
+// participatesInNamespace reports whether this shard tracks any object in ns (either whole-NS owner
+// or object-level sub-sharded participant).
+func (m *Metering) participatesInNamespace(ns string) bool {
+	if ns == "" || slices.Contains(m.protected, ns) {
+		return false
+	}
+	if m.opts.ShardTotal <= 1 {
+		return true
+	}
+	if metering.IsSubshardedNamespace(ns, m.opts.ShardTotal, m.subshard) {
+		return true
+	}
+	return m.ownsNamespace(ns)
 }
 
 func (m *Metering) state(name string) *meterState {
@@ -307,7 +395,7 @@ func (m *Metering) tickMeter(ctx context.Context, s *meterState, now time.Time) 
 	if due {
 		start := time.Now()
 		seals := s.engine.Advance(nowSec, nil)
-		metering.EngineSealDurationSeconds.WithLabelValues(metering.SanitizeLabelValue(s.name)).
+		prommetrics.EngineSealDurationSeconds.WithLabelValues(metering.SanitizeLabelValue(s.name)).
 			Observe(time.Since(start).Seconds())
 		if err := m.handleSeals(ctx, s, seals); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "sealing windows failed", "meter", s.name)
@@ -317,7 +405,7 @@ func (m *Metering) tickMeter(ctx context.Context, s *meterState, now time.Time) 
 			ctrl.LoggerFrom(ctx).Error(err, "rollup failed", "meter", s.name)
 			return
 		}
-		m.emitWindowManifests(ctx, s, seals, now)
+		m.emitWindowManifests(s, boundary, now)
 		if err := m.persistSettled(ctx, s, boundary); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "persisting settled watermark failed", "meter", s.name)
 			return

@@ -33,8 +33,41 @@ const maxAnnotationBytes = 1024
 // dimension extractor. Every other annotation is dropped from cached objects.
 var annotationWhitelist atomic.Pointer[map[string]struct{}]
 
-// SetAnnotationWhitelist replaces the cached-annotation whitelist. It must be called before the
-// informers start; widening it afterwards requires a cache rebuild (graceful restart).
+// CachedObjectFilter reports whether a namespaced object belongs to this shard and is eligible
+// for full metering projection in the Informer cache. Objects rejected by the filter are reduced
+// to minimal identity stubs ({Namespace, Name, UID, ResourceVersion}) to save memory across shards.
+type CachedObjectFilter func(ns string, kind meteringv1alpha1.MeteredResourceKind, name string) bool
+
+var cacheObjectFilter atomic.Pointer[CachedObjectFilter]
+
+// SetCacheObjectFilter installs an optional shard/protected-namespace filter for Informer cache transforms.
+func SetCacheObjectFilter(fn CachedObjectFilter) {
+	if fn == nil {
+		cacheObjectFilter.Store(nil)
+		return
+	}
+	cacheObjectFilter.Store(&fn)
+}
+
+func keepFullCachedObject(ns string, kind meteringv1alpha1.MeteredResourceKind, name string) bool {
+	fn := cacheObjectFilter.Load()
+	if fn == nil {
+		return true
+	}
+	return (*fn)(ns, kind, name)
+}
+
+func stubObjectMeta(meta *metav1.ObjectMeta) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:              meta.Name,
+		Namespace:         meta.Namespace,
+		UID:               meta.UID,
+		ResourceVersion:   meta.ResourceVersion,
+		DeletionTimestamp: meta.DeletionTimestamp,
+	}
+}
+
+// SetAnnotationWhitelist replaces the cached-annotation whitelist.
 func SetAnnotationWhitelist(keys []string) {
 	m := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
@@ -43,6 +76,56 @@ func SetAnnotationWhitelist(keys []string) {
 		}
 	}
 	annotationWhitelist.Store(&m)
+}
+
+// AddAnnotationWhitelist atomically widens the cached-annotation whitelist in-place without
+// restarting the controller process, returning true if at least one new key was added.
+func AddAnnotationWhitelist(keys []string) bool {
+	for {
+		curPtr := annotationWhitelist.Load()
+		var cur map[string]struct{}
+		if curPtr != nil {
+			cur = *curPtr
+		}
+		var missing []string
+		for _, k := range keys {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			if _, ok := cur[k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) == 0 {
+			return false
+		}
+		next := make(map[string]struct{}, len(cur)+len(missing))
+		for k := range cur {
+			next[k] = struct{}{}
+		}
+		for _, k := range missing {
+			next[k] = struct{}{}
+		}
+		if annotationWhitelist.CompareAndSwap(curPtr, &next) {
+			return true
+		}
+	}
+}
+
+// HasWhitelistedAnnotationChange reports whether oldAnn and newAnn differ on any currently
+// whitelisted annotation key, ignoring noisy non-metered annotations (e.g. last-applied-configuration).
+func HasWhitelistedAnnotationChange(oldAnn, newAnn map[string]string) bool {
+	wl := annotationWhitelist.Load()
+	if wl == nil || len(*wl) == 0 {
+		return false
+	}
+	for k := range *wl {
+		if oldAnn[k] != newAnn[k] {
+			return true
+		}
+	}
+	return false
 }
 
 // AnnotationWhitelistCovers reports whether every key is already part of the whitelist.
@@ -83,6 +166,11 @@ func AnnotationKeysForMeters(meters []meteringv1alpha1.ResourceMeter) []string {
 	return out
 }
 
+// ProjectAnnotations keeps only currently whitelisted annotations with bounded values.
+func ProjectAnnotations(ann map[string]string) map[string]string {
+	return projectAnnotations(ann)
+}
+
 // projectAnnotations keeps only whitelisted annotations with bounded values.
 func projectAnnotations(ann map[string]string) map[string]string {
 	if len(ann) == 0 {
@@ -120,6 +208,12 @@ func CompactPodForCache(obj any) (any, error) {
 	if !ok || pod == nil {
 		return obj, nil
 	}
+	if !keepFullCachedObject(pod.Namespace, meteringv1alpha1.MeteredKindPod, pod.Name) {
+		pod.ObjectMeta = stubObjectMeta(&pod.ObjectMeta)
+		pod.Spec = corev1.PodSpec{}
+		pod.Status = corev1.PodStatus{}
+		return pod, nil
+	}
 	stripObjectMeta(&pod.ObjectMeta)
 
 	pod.Spec = corev1.PodSpec{
@@ -152,6 +246,12 @@ func CompactPVCForCache(obj any) (any, error) {
 	pvc, ok := obj.(*corev1.PersistentVolumeClaim)
 	if !ok || pvc == nil {
 		return obj, nil
+	}
+	if !keepFullCachedObject(pvc.Namespace, meteringv1alpha1.MeteredKindPVC, pvc.Name) {
+		pvc.ObjectMeta = stubObjectMeta(&pvc.ObjectMeta)
+		pvc.Spec = corev1.PersistentVolumeClaimSpec{}
+		pvc.Status = corev1.PersistentVolumeClaimStatus{}
+		return pvc, nil
 	}
 	stripObjectMeta(&pvc.ObjectMeta)
 	pvc.Spec = corev1.PersistentVolumeClaimSpec{
@@ -222,6 +322,12 @@ func CompactServiceForCache(obj any) (any, error) {
 	if !ok || svc == nil {
 		return obj, nil
 	}
+	if !keepFullCachedObject(svc.Namespace, meteringv1alpha1.MeteredKindService, svc.Name) {
+		svc.ObjectMeta = stubObjectMeta(&svc.ObjectMeta)
+		svc.Spec = corev1.ServiceSpec{}
+		svc.Status = corev1.ServiceStatus{}
+		return svc, nil
+	}
 	stripObjectMeta(&svc.ObjectMeta)
 	svc.Spec = corev1.ServiceSpec{
 		Type:              svc.Spec.Type,
@@ -240,6 +346,12 @@ func CompactResourceQuotaForCache(obj any) (any, error) {
 	rq, ok := obj.(*corev1.ResourceQuota)
 	if !ok || rq == nil {
 		return obj, nil
+	}
+	if !keepFullCachedObject(rq.Namespace, meteringv1alpha1.MeteredKindResourceQuota, rq.Name) {
+		rq.ObjectMeta = stubObjectMeta(&rq.ObjectMeta)
+		rq.Spec = corev1.ResourceQuotaSpec{}
+		rq.Status = corev1.ResourceQuotaStatus{}
+		return rq, nil
 	}
 	stripObjectMeta(&rq.ObjectMeta)
 	rq.Spec = corev1.ResourceQuotaSpec{

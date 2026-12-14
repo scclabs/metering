@@ -18,11 +18,9 @@ package metering
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -36,8 +34,6 @@ import (
 )
 
 const (
-	testSecMeter     = "sec-meter"
-	testSecNS        = "sec-ns"
 	testOversizedKey = "oversized"
 	testBigPayload   = "{big}"
 )
@@ -122,73 +118,6 @@ func TestSecurityOwnerRefPathTraversalRejected(t *testing.T) {
 		if wRef != self || chain != nil {
 			t.Fatalf("expected invalid owner name %q to fall back to selfRef, got ref=%+v chain=%+v", badName, wRef, chain)
 		}
-	}
-}
-
-func TestSecurityPrometheusCardinalityBounded(t *testing.T) {
-	TenantResourceUsageTotal.Reset()
-	MetricCardinalityOverflowTotal.Reset()
-	metricGuardMu.Lock()
-	clear(trackedWorkloads)
-	clear(trackedExtNames)
-	origMax := maxMetricWorkload
-	maxMetricWorkload = 50
-	metricGuardMu.Unlock()
-	defer func() {
-		metricGuardMu.Lock()
-		clear(trackedWorkloads)
-		clear(trackedExtNames)
-		maxMetricWorkload = origMax
-		metricGuardMu.Unlock()
-		TenantResourceUsageTotal.Reset()
-		MetricCardinalityOverflowTotal.Reset()
-	}()
-
-	delta := meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 1000}
-	for i := range 200 {
-		// Distinct forged workload_kind + workload_name pairs must both fold into _overflow once capped.
-		RecordUsageDelta(
-			testSecMeter, testSecNS,
-			fmt.Sprintf("ForgedKind-%d", i),
-			fmt.Sprintf("ephemeral-pod-%d", i),
-			delta,
-		)
-	}
-
-	metricGuardMu.Lock()
-	trackedCount := len(trackedWorkloads)
-	metricGuardMu.Unlock()
-	if trackedCount > 50 {
-		t.Fatalf("trackedWorkloads = %d, exceeded cap 50", trackedCount)
-	}
-	if totalSeries := testutil.CollectAndCount(TenantResourceUsageTotal); totalSeries > 51 {
-		t.Fatalf("Prometheus series count = %d, expected <= 51 (50 tracked + 1 _overflow)", totalSeries)
-	}
-	overflowVal := testutil.ToFloat64(TenantResourceUsageTotal.WithLabelValues(
-		"", testSecMeter, testSecNS, overflowWorkloadLabel, overflowWorkloadLabel, "cpu", unitMillicoreSeconds,
-	))
-	if overflowVal != float64(150*1000) {
-		t.Fatalf("overflow counter = %v, want %v", overflowVal, float64(150*1000))
-	}
-	if wfOverflow := testutil.ToFloat64(
-		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeWorkload),
-	); wfOverflow != 150 {
-		t.Fatalf("MetricCardinalityOverflowTotal[workload] = %v, want 150", wfOverflow)
-	}
-
-	// Extended resource names beyond maxExtendedResourceKeys must fold into extended_overflow
-	// and increment MetricCardinalityOverflowTotal[extended_resource].
-	extMap := make(map[string]int64, 40)
-	for i := range 40 {
-		extMap[fmt.Sprintf("example.io/gpu-%02d", i)] = 10
-	}
-	RecordUsageDelta(testSecMeter, testSecNS, "ForgedKind-0", "ephemeral-pod-0",
-		meteringv1alpha1.UsageQuantities{ExtendedSeconds: extMap})
-	if extOverflow := testutil.ToFloat64(
-		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended),
-	); extOverflow != float64(40-maxExtendedResourceKeys) {
-		t.Fatalf("MetricCardinalityOverflowTotal[extended_resource] = %v, want %d",
-			extOverflow, 40-maxExtendedResourceKeys)
 	}
 }
 

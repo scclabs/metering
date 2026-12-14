@@ -19,12 +19,14 @@ package exporter
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -33,17 +35,17 @@ const (
 	fileDataPerm = 0o640
 )
 
-// FileSink writes JSONL files inside the --export-file-root sandbox. Every filesystem operation
-// goes through an *os.Root, so ".." components and symlinks resolving outside the root are
+// FileSink writes partitioned metering files inside the --export-file-root sandbox. Every filesystem
+// operation goes through an *os.Root, so ".." components and symlinks resolving outside the root are
 // rejected by the kernel-backed root API (immune to symlink/TOCTOU escapes).
 //
-// Layout: one file per record (idempotent: retries atomically overwrite the same file):
+// Layout: partitioned by (cluster, tenant namespace, record kind, UTC window) in bounded chunks of
+// up to maxBatchRecords records per atomic file write (1 fsync per partition chunk):
 //
-//	<directory>/<cluster>/<namespace>/<kind>/<windowStamp>/<name>-<uid16>.jsonl
+//	<directory>/<cluster>/<namespace>/<kind>/<windowStamp>/<name>-<uid16>.<ext>[.gz]         (1 record)
+//	<directory>/<cluster>/<namespace>/<kind>/<windowStamp>/batch-<hash16>.<ext>[.gz]         (>1 records)
 //
-// Each component is sanitized; uid16 makes names collision-free across tenants
-// (ns=team,name=a-foo and ns=team-a,name=foo land in different directories anyway).
-// Records producing no lines (zero-usage FOCUS) are skipped.
+// Both forms are deterministic on the sorted record set so retries atomically overwrite the same file.
 type FileSink struct {
 	root        string
 	directory   string
@@ -54,53 +56,74 @@ type FileSink struct {
 // Name returns the sink identifier.
 func (f *FileSink) Name() string { return SinkFile }
 
-// Export atomically writes one file per record (JSONL, CSV, or Parquet).
+// Export partitions records by (cluster, namespace, recordKind, windowStamp) and writes one atomic
+// batch file per partition chunk (1 fsync per up to 10,000 records instead of 1 fsync per record).
 func (f *FileSink) Export(ctx context.Context, records []ExportRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
 	root, err := os.OpenRoot(f.root)
 	if err != nil {
-		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "open export root: " + err.Error(), Err: err}
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "open export root failed", Err: err}
 	}
 	defer func() { _ = root.Close() }()
 
 	madeDirs := make(map[string]struct{})
-	for _, rec := range records {
-		if err := ctx.Err(); err != nil {
-			return &ExportError{Sink: SinkFile, Class: classifyError(err), Err: err}
+	parts := partitionRecords(records, func(rec ExportRecord) string {
+		return sanitizeKeyComponent(effectiveClusterName(rec)) + "\x00" +
+			sanitizeKeyComponent(rec.Namespace) + "\x00" +
+			recordKind(rec) + "\x00" + windowStamp(rec)
+	})
+	for _, part := range parts {
+		slices.SortFunc(part, func(a, b ExportRecord) int {
+			return strings.Compare(a.UID+"/"+a.Namespace+"/"+a.Name, b.UID+"/"+b.Namespace+"/"+b.Name)
+		})
+		for chunk := range slices.Chunk(part, maxBatchRecords) {
+			if err := ctx.Err(); err != nil {
+				return &ExportError{Sink: SinkFile, Class: classifyError(err), Err: err}
+			}
+			if err := f.writeChunk(root, madeDirs, chunk); err != nil {
+				return err
+			}
 		}
-		var payload []byte
-		switch f.format {
-		case FormatParquet:
-			payload, err = EncodeParquet([]ExportRecord{rec}, f.compression)
-		case FormatCSV:
-			payload, err = EncodeCSV([]ExportRecord{rec})
-		default:
-			payload, err = FormatJSONL(f.format, []ExportRecord{rec})
-		}
-		if err != nil {
+	}
+	return nil
+}
+
+func (f *FileSink) writeChunk(root *os.Root, madeDirs map[string]struct{}, chunk []ExportRecord) error {
+	var (
+		payload []byte
+		err     error
+	)
+	switch f.format {
+	case FormatParquet:
+		payload, err = EncodeParquet(chunk, f.compression)
+	case FormatCSV:
+		payload, err = EncodeCSV(chunk)
+	default:
+		payload, err = FormatJSONL(f.format, chunk)
+	}
+	if err != nil {
+		return &ExportError{Sink: SinkFile, Class: ClassEncode, Detail: err.Error()}
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	useGzip := strings.EqualFold(f.compression, "gzip") && f.format != FormatParquet
+	if useGzip {
+		if payload, err = gzipBytes(payload); err != nil {
 			return &ExportError{Sink: SinkFile, Class: ClassEncode, Detail: err.Error()}
 		}
-		if len(payload) == 0 {
-			continue
+	}
+	dir, name := chunkFilePathWithFormat(f.directory, chunk, f.format, useGzip)
+	if _, ok := madeDirs[dir]; !ok {
+		if err := root.MkdirAll(dir, fileDirPerm); err != nil {
+			return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "create export directory failed", Err: err}
 		}
-		useGzip := strings.EqualFold(f.compression, "gzip") && f.format != FormatParquet
-		if useGzip {
-			if payload, err = gzipBytes(payload); err != nil {
-				return &ExportError{Sink: SinkFile, Class: ClassEncode, Detail: err.Error()}
-			}
-		}
-		dir, name := recordFilePathWithFormat(f.directory, rec, f.format, useGzip)
-		if _, ok := madeDirs[dir]; !ok {
-			if err := root.MkdirAll(dir, fileDirPerm); err != nil {
-				return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "create export directory: " + err.Error(), Err: err}
-			}
-			madeDirs[dir] = struct{}{}
-		}
-		if err := writeFileAtomically(root, filepath.Join(dir, name), payload); err != nil {
-			return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "write export file: " + err.Error(), Err: err}
-		}
+		madeDirs[dir] = struct{}{}
+	}
+	if err := writeFileAtomically(root, filepath.Join(dir, name), payload); err != nil {
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "write export file failed", Err: err}
 	}
 	return nil
 }
@@ -116,7 +139,7 @@ func (f *FileSink) ExportManifest(ctx context.Context, manifest WindowManifest) 
 	}
 	root, err := os.OpenRoot(f.root)
 	if err != nil {
-		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "open export root: " + err.Error(), Err: err}
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "open export root failed", Err: err}
 	}
 	defer func() { _ = root.Close() }()
 
@@ -124,21 +147,22 @@ func (f *FileSink) ExportManifest(ctx context.Context, manifest WindowManifest) 
 	rel := filepath.Join(segs...)
 	dir := filepath.Dir(rel)
 	if err := root.MkdirAll(dir, fileDirPerm); err != nil {
-		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "create manifest dir: " + err.Error(), Err: err}
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "create manifest dir failed", Err: err}
 	}
 	if err := writeFileAtomically(root, rel, payload); err != nil {
-		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "write manifest file: " + err.Error(), Err: err}
+		return &ExportError{Sink: SinkFile, Class: ClassIO, Detail: "write manifest file failed", Err: err}
 	}
 	return nil
 }
 
-func recordFilePathWithFormat(directory string, rec ExportRecord, format string, gzipped bool) (dir, name string) {
+func chunkFilePathWithFormat(directory string, chunk []ExportRecord, format string, gzipped bool) (dir, name string) {
+	first := chunk[0]
 	dir = filepath.Join(
 		directory,
-		sanitizeKeyComponent(effectiveClusterName(rec)),
-		sanitizeKeyComponent(rec.Namespace),
-		recordKind(rec),
-		windowStamp(rec),
+		sanitizeKeyComponent(effectiveClusterName(first)),
+		sanitizeKeyComponent(first.Namespace),
+		recordKind(first),
+		windowStamp(first),
 	)
 	ext := jsonlExtension
 	switch format {
@@ -150,7 +174,14 @@ func recordFilePathWithFormat(directory string, rec ExportRecord, format string,
 	if gzipped {
 		ext += gzipExtension
 	}
-	return dir, sanitizeKeyComponent(rec.Name) + "-" + uid16(rec) + ext
+	if len(chunk) == 1 {
+		return dir, sanitizeKeyComponent(first.Name) + "-" + uid16(first) + ext
+	}
+	h := sha256.New()
+	for i := range chunk {
+		_, _ = h.Write([]byte(uid16(chunk[i]) + "/" + chunk[i].Name + "\n"))
+	}
+	return dir, "batch-" + hex.EncodeToString(h.Sum(nil)[:8]) + ext
 }
 
 // validateFileDirectory checks that dir is a non-empty local relative path (no absolute paths,
@@ -173,11 +204,15 @@ func validateFileDirectory(dir string) (string, error) {
 }
 
 func writeFileAtomically(root *os.Root, target string, payload []byte) error {
+	return writeFileAtomicallyPerm(root, target, payload, fileDataPerm)
+}
+
+func writeFileAtomicallyPerm(root *os.Root, target string, payload []byte, perm os.FileMode) error {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmp := filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+"."+hex.EncodeToString(rnd[:])+".tmp")
 
-	fh, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileDataPerm)
+	fh, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}

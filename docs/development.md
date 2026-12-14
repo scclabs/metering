@@ -11,9 +11,12 @@ cmd/
   main.go                            # 控制器 Manager 入口（参数、缓存投影、分片、选主、优雅停机检查点刷写）
   kubectl-metering/main.go           # kubectl-metering CLI 入口
 internal/controller/                 # ResourceMeter 事件驱动计量、封账落盘、Namespace 刷盘、导出重试与 TTL 清理
-internal/consistency/                # 一致性门禁测试：参数 ↔ 文档、values ↔ 文档、CRD 字段 ↔ 文档、Chart CRD ↔ 生成物
-pkg/metering/                        # 槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、维度、缓存投影、饱和算术与指标
-pkg/exporter/                        # 导出记录转换、JSON/CloudEvents/FOCUS 编码、批量导出队列、Webhook/S3/File Sink 与出口策略
+internal/consistency/                # 12 项一致性门禁测试：参数/values/三类 CRD/Chart/RBAC/解耦/指标/枚举/安全头/文档索引
+pkg/metering/                        # 纯净槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、选择器、饱和算术（零 controller-runtime / prometheus 依赖）
+pkg/metering/prommetrics/            # 控制器专用惰性实时 Prometheus 用量采集器与自监控指标注册
+pkg/exporter/                        # 100% 纯 Go 标准库导出核心：零反射 JSON/CloudEvents/FOCUS/CSV 编码、Webhook/S3/File/OTLP Sink、溢出 WAL 与 SSRF 策略
+pkg/exporter/parquet/                # 可选 Apache Parquet 列式编码独立子包
+pkg/exporter/kafka/                  # 可选 Apache Kafka / Redpanda 流式导出独立子包
 pkg/cli/                             # kubectl-metering 子命令（client-go REST 分页 + 标准库 flag）
 config/
   crd/bases/                         # 自动生成的 3 个 CRD（严禁手动编辑）

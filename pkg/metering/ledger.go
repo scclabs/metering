@@ -40,6 +40,9 @@ import (
 type LedgerContext struct {
 	Meter       string
 	ClusterName string
+	// ShardIndex stamps metering.scclabs.dev/shard when HasShard is true.
+	ShardIndex int
+	HasShard   bool
 	// TrackExport adds the exported=false label to new records.
 	TrackExport bool
 	Now         time.Time
@@ -50,6 +53,9 @@ func (c LedgerContext) labels(extra map[string]string) map[string]string {
 	maps.Copy(l, extra)
 	if c.ClusterName != "" {
 		l[meteringv1alpha1.LabelClusterName] = SanitizeLabelValue(c.ClusterName)
+	}
+	if c.HasShard {
+		l[meteringv1alpha1.LabelShard] = strconv.Itoa(max(c.ShardIndex, 0))
 	}
 	if c.TrackExport {
 		l[meteringv1alpha1.LabelExported] = "false"
@@ -174,11 +180,7 @@ func selectorMatchesNS(sel meteringv1alpha1.ResourceSelector, compiled labels.Se
 }
 
 func sharesResourceKind(a, b *meteringv1alpha1.ResourceMeterSpec) bool {
-	for _, k := range []meteringv1alpha1.MeteredResourceKind{
-		meteringv1alpha1.MeteredKindPod, meteringv1alpha1.MeteredKindPVC,
-		meteringv1alpha1.MeteredKindService, meteringv1alpha1.MeteredKindNode,
-		meteringv1alpha1.MeteredKindResourceQuota, meteringv1alpha1.MeteredKindVolumeSnapshot,
-	} {
+	for _, k := range meteringv1alpha1.AllMeteredResourceKinds {
 		if a.MetersKind(k) && b.MetersKind(k) {
 			return true
 		}
@@ -190,6 +192,7 @@ func sharesResourceKind(a, b *meteringv1alpha1.ResourceMeterSpec) bool {
 type RollupContribution struct {
 	Summary           string
 	Namespace         string
+	ShardSuffix       string
 	WindowEnd         time.Time
 	Bucket            time.Time
 	BucketEnd         time.Time
@@ -221,12 +224,21 @@ func observedPeakFromSealed(sd *Sealed) *meteringv1alpha1.ObservedPeakUsage {
 func NewRollupContribution(
 	meter *meteringv1alpha1.ResourceMeter, u *meteringv1alpha1.ResourceUsage,
 ) RollupContribution {
+	return NewRollupContributionWithShard(meter, u, "")
+}
+
+// NewRollupContributionWithShard derives the summary bucket and group key, optionally scoping the
+// summary name by shardSuffix (e.g. "s1") when the tenant Namespace uses object-level sub-sharding.
+func NewRollupContributionWithShard(
+	meter *meteringv1alpha1.ResourceMeter, u *meteringv1alpha1.ResourceUsage, shardSuffix string,
+) RollupContribution {
 	r := meter.Spec.Rollup
 	step := r.EffectiveWindowDuration()
 	ws := u.Spec.WindowStart.Unix()
 	bucket := time.Unix(ws-ws%int64(step/time.Second), 0).UTC()
 	c := RollupContribution{
-		Namespace: u.Namespace, WindowEnd: u.Spec.WindowEnd.UTC(), Bucket: bucket, BucketEnd: bucket.Add(step),
+		Namespace: u.Namespace, ShardSuffix: shardSuffix,
+		WindowEnd: u.Spec.WindowEnd.UTC(), Bucket: bucket, BucketEnd: bucket.Add(step),
 		GroupBy: r.EffectiveGroupBy(), Usage: u.Status.Usage, Active: u.Status.ActiveSeconds,
 	}
 	if slices.Contains(c.GroupBy, meteringv1alpha1.RollupGroupByWorkload) {
@@ -320,7 +332,14 @@ func computeSummaryName(meterName string, c *RollupContribution) string {
 			part("dim."+k, c.Dims[k])
 		}
 	}
-	return SummaryRecordName(meterName, c.Bucket, hex.EncodeToString(h.Sum(nil)[:6]))
+	if c.ShardSuffix != "" {
+		part("shard", c.ShardSuffix)
+	}
+	hashHex := hex.EncodeToString(h.Sum(nil)[:6])
+	if c.ShardSuffix != "" {
+		hashHex += "-" + c.ShardSuffix
+	}
+	return SummaryRecordName(meterName, c.Bucket, hashHex)
 }
 
 // NewSummary renders the empty ResourceUsageSummary the contribution folds into.

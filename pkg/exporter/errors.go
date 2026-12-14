@@ -118,10 +118,20 @@ func SanitizeError(sink string, err error) string {
 
 func isKnownSink(name string) bool {
 	switch name {
-	case SinkWebhook, SinkS3, SinkFile:
+	case SinkWebhook, SinkS3, SinkFile, SinkOTLP, SinkKafka:
 		return true
 	}
-	return false
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0 && i < len(name)-1)
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // classifyError maps transport/IO errors onto a fixed class.

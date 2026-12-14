@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ import (
 	"github.com/scclabs/metering/internal/controller"
 	"github.com/scclabs/metering/pkg/exporter"
 	_ "github.com/scclabs/metering/pkg/exporter/kafka"
+	_ "github.com/scclabs/metering/pkg/exporter/parquet"
 	"github.com/scclabs/metering/pkg/metering"
 	// +kubebuilder:scaffold:imports
 )
@@ -68,6 +70,7 @@ type flags struct {
 	kubeAPIBurst                                     int
 	clusterName                                      string
 	workers, shardIndex, shardTotal                  int
+	subshardNamespaces                               string
 	exportAllowHTTP                                  bool
 	exportAllowCIDRs, exportFileRoot, exportSpillDir string
 	exportSpillMaxBytes                              int64
@@ -99,6 +102,8 @@ func parseFlags() (*flags, zap.Options) {
 	flag.IntVar(&f.shardIndex, "shard-index", -1,
 		"Shard index of this replica; -1 derives it from the StatefulSet ordinal of POD_NAME or the hostname.")
 	flag.IntVar(&f.shardTotal, "shard-total", 1, "Total number of tenant Namespace shards.")
+	flag.StringVar(&f.subshardNamespaces, "subshard-namespaces", "",
+		"Comma-separated oversized tenant Namespaces (or '*' for all) sub-sharded across all shards by object key.")
 	flag.BoolVar(&f.exportAllowHTTP, "export-allow-insecure-http", false, "Allow plain http:// export destinations.")
 	flag.StringVar(&f.exportAllowCIDRs, "export-allow-cidrs", "",
 		"Comma separated CIDRs re-allowed as export destinations (private ranges are denied by default).")
@@ -196,9 +201,22 @@ func run(f *flags) error {
 		controllerNS = "metering-system"
 	}
 
-	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
-	defer cancel()
+	ctx := ctrl.SetupSignalHandler()
 	loadAnnotationWhitelist(ctx, restConfig)
+	protected := append(append([]string(nil), meteringv1alpha1.ProtectedSystemNamespaces...), controllerNS)
+	subshard := metering.ParseSubshardNamespaces(f.subshardNamespaces)
+	metering.SetCacheObjectFilter(func(ns string, kind meteringv1alpha1.MeteredResourceKind, name string) bool {
+		if ns == "" {
+			return true
+		}
+		if slices.Contains(protected, ns) {
+			return false
+		}
+		if f.shardTotal <= 1 {
+			return true
+		}
+		return metering.ShardFor(ns, kind, name, f.shardTotal, subshard) == f.shardIndex
+	})
 
 	byObject := map[client.Object]cache.ByObject{
 		&corev1.Pod{}:                   {Transform: metering.CompactPodForCache, UnsafeDisableDeepCopy: new(true)},
@@ -242,7 +260,8 @@ func run(f *flags) error {
 
 	m := controller.New(mgr, controller.Options{
 		ClusterName: f.clusterName, Workers: f.workers,
-		ShardIndex: f.shardIndex, ShardTotal: f.shardTotal, ControllerNamespace: controllerNS,
+		ShardIndex: f.shardIndex, ShardTotal: f.shardTotal,
+		SubshardNamespaces: f.subshardNamespaces, ControllerNamespace: controllerNS,
 		ExportPolicy: exporter.Policy{AllowInsecureHTTP: f.exportAllowHTTP, AllowCIDRs: cidrs,
 			FileRoot: strings.TrimSpace(f.exportFileRoot)},
 		ExportBatchSize: f.exportBatchSize, ExportFlushInterval: f.exportFlushInterval,
@@ -251,10 +270,6 @@ func run(f *flags) error {
 		EnablePeakUsageObservation: f.enablePeakUsageObservation,
 		PeakSampleInterval:         f.peakSampleInterval,
 		GCInterval:                 f.gcInterval,
-		RequestRestart: func() {
-			setupLog.Info("Restarting to widen the informer annotation projection")
-			cancel()
-		},
 	})
 	if err := m.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up controllers: %w", err)

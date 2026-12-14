@@ -12,6 +12,7 @@
 {{- $metricsPort := $metrics.port | default 8443 }}
 {{- $shards := int (include "metering.shards" .) }}
 {{- $sharded := gt $shards 1 }}
+{{- $subshardNS := (.Values.sharding | default dict).subshardNamespaces | default "" }}
 {{- $mountCerts := and $metrics.enabled $metrics.secure $tls.existingSecret }}
 {{- if or (not (hasKey $mgr "enabled")) ($mgr.enabled) }}
 {{- /* Non-removable container security baseline. mergo ignores `false` overrides, so booleans are set explicitly. */}}
@@ -166,6 +167,9 @@ spec:
         {{- if $sharded }}
         - {{ printf "--shard-total=%d" $shards | quote }}
         - "--shard-index=-1"
+        {{- end }}
+        {{- with $subshardNS }}
+        - {{ printf "--subshard-namespaces=%s" . | quote }}
         {{- end }}
         {{- with $log.level }}
         - {{ printf "--zap-log-level=%v" . | quote }}

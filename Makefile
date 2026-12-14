@@ -118,11 +118,11 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/manager cmd/main.go
 
 .PHONY: build-cli
 build-cli: fmt vet ## Build kubectl-metering CLI plugin.
-	go build -o bin/kubectl-metering ./cmd/kubectl-metering
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kubectl-metering ./cmd/kubectl-metering
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.

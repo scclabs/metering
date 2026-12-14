@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
 	"github.com/scclabs/metering/pkg/metering"
+	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
 
 const (
@@ -47,7 +50,8 @@ const (
 )
 
 // handleSeals records metrics, persists the sealed windows according to the ledger mode, queues
-// rollup contributions and enqueues exports. DryRun meters skip all persistence and exports.
+// rollup contributions, accumulates window manifests and enqueues exports. DryRun meters skip all
+// persistence and external exports.
 func (m *Metering) handleSeals(ctx context.Context, s *meterState, seals []metering.Sealed) error {
 	if len(seals) == 0 {
 		return nil
@@ -55,7 +59,7 @@ func (m *Metering) handleSeals(ctx context.Context, s *meterState, seals []meter
 	meter := s.spec()
 	if meter.Spec.DryRun {
 		for i := range seals {
-			metering.DryRunEstimatedRecordsTotal.WithLabelValues(
+			prommetrics.DryRunEstimatedRecordsTotal.WithLabelValues(
 				m.opts.ClusterName, meter.Name, string(seals[i].ID.Kind),
 			).Inc()
 		}
@@ -64,28 +68,27 @@ func (m *Metering) handleSeals(ctx context.Context, s *meterState, seals []meter
 	persist := meter.Spec.PersistsResourceUsage()
 	rollup := meter.Spec.PersistsSummaries()
 	export := meter.Spec.Export.HasSinks()
+	wantManifest := export && meter.Spec.Export != nil && meter.Spec.Export.EmitWindowManifest
 	return metering.Parallel(m.opts.Workers*2, seals, func(sd metering.Sealed) error {
 		u := m.usageRecord(meter, &sd, true)
-		wn := u.Spec.WorkloadRef.Name
-		if u.Spec.WorkloadRef.UID == u.Spec.ResourceRef.UID {
-			wn = standaloneWorkload // BUG-15: standalone objects share one series per kind
-		}
 		if persist {
 			if err := m.writeUsage(ctx, u); err != nil {
 				return err
 			}
 		}
-		metering.RecordUsageDeltaWithCluster(m.opts.ClusterName, meter.Name, u.Namespace,
-			u.Spec.WorkloadRef.Kind, wn, u.Status.Usage)
-		metering.RecordWindowSealed(m.opts.ClusterName, meter.Name, u.Spec.ResourceRef.Kind)
+		prommetrics.RecordWindowSealed(m.opts.ClusterName, meter.Name, u.Spec.ResourceRef.Kind)
 		if rollup {
-			c := metering.NewRollupContribution(meter, u)
+			c := metering.NewRollupContributionWithShard(meter, u, m.rollupShardSuffix(u.Namespace))
 			if s.addPendingWithCap(u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
-				metering.RollupCardinalityOverflowTotal.WithLabelValues(m.opts.ClusterName, meter.Name).Inc()
+				prommetrics.RollupCardinalityOverflowTotal.WithLabelValues(m.opts.ClusterName, meter.Name).Inc()
 			}
 		}
 		if export {
-			item := exportItem{meter: meter.Name, rec: exporter.FromResourceUsage(u, m.opts.ClusterName)}
+			rec := exporter.FromResourceUsage(u, m.opts.ClusterName)
+			if wantManifest {
+				s.recordManifestUsage(sd.WindowStart, sd.WindowEnd, rec)
+			}
+			item := exportItem{meter: meter.Name, rec: rec}
 			if persist {
 				item.ref = &types.NamespacedName{Namespace: u.Namespace, Name: u.Name}
 			}
@@ -95,12 +98,28 @@ func (m *Metering) handleSeals(ctx context.Context, s *meterState, seals []meter
 	})
 }
 
-func (m *Metering) ledgerCtx(meter *meteringv1alpha1.ResourceMeter, summary bool) metering.LedgerContext {
-	track := meter.Spec.Export.HasSinks() && (!summary || meter.Spec.Export.IncludeSummaries)
-	return metering.LedgerContext{Meter: meter.Name, ClusterName: m.opts.ClusterName, TrackExport: track, Now: m.now()}
+func (m *Metering) rollupShardSuffix(ns string) string {
+	if metering.IsSubshardedNamespace(ns, m.opts.ShardTotal, m.subshard) {
+		return "s" + strconv.Itoa(m.opts.ShardIndex)
+	}
+	return ""
 }
 
-func (m *Metering) usageRecord(meter *meteringv1alpha1.ResourceMeter, sd *metering.Sealed, final bool) *meteringv1alpha1.ResourceUsage {
+func (m *Metering) ledgerCtx(meter *meteringv1alpha1.ResourceMeter, summary bool) metering.LedgerContext {
+	track := meter.Spec.Export.HasSinks() && (!summary || meter.Spec.Export.IncludeSummaries)
+	return metering.LedgerContext{
+		Meter:       meter.Name,
+		ClusterName: m.opts.ClusterName,
+		ShardIndex:  m.opts.ShardIndex,
+		HasShard:    true,
+		TrackExport: track,
+		Now:         m.now(),
+	}
+}
+
+func (m *Metering) usageRecord(
+	meter *meteringv1alpha1.ResourceMeter, sd *metering.Sealed, final bool,
+) *meteringv1alpha1.ResourceUsage {
 	return metering.UsageRecord(m.ledgerCtx(meter, false), sd, final)
 }
 
@@ -112,7 +131,7 @@ func (m *Metering) writeUsage(ctx context.Context, desired *meteringv1alpha1.Res
 	err := m.client.Create(ctx, obj)
 	switch {
 	case err == nil:
-		metering.LedgerWritesTotal.WithLabelValues(recordUsage, "create", "success").Inc()
+		prommetrics.LedgerWritesTotal.WithLabelValues(recordUsage, "create", "success").Inc()
 		obj.Status = status
 		return m.ledgerStatusUpdate(ctx, obj, recordUsage)
 	case apierrors.IsNotFound(err):
@@ -120,7 +139,7 @@ func (m *Metering) writeUsage(ctx context.Context, desired *meteringv1alpha1.Res
 	case apierrors.IsForbidden(err) && strings.Contains(err.Error(), "being terminated"):
 		// Terminating Namespace: creates are rejected but an existing checkpoint can still be closed.
 	case !apierrors.IsAlreadyExists(err):
-		metering.LedgerWritesTotal.WithLabelValues(recordUsage, "create", "error").Inc()
+		prommetrics.LedgerWritesTotal.WithLabelValues(recordUsage, "create", "error").Inc()
 		return err
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -150,7 +169,7 @@ func (m *Metering) writeUsage(ctx context.Context, desired *meteringv1alpha1.Res
 
 func (m *Metering) ledgerStatusUpdate(ctx context.Context, obj client.Object, typ string) error {
 	err := m.client.Status().Update(ctx, obj)
-	metering.LedgerWritesTotal.WithLabelValues(typ, "status", metering.Result(err)).Inc()
+	prommetrics.LedgerWritesTotal.WithLabelValues(typ, "status", prommetrics.Result(err)).Inc()
 	return err
 }
 
@@ -178,7 +197,9 @@ func (m *Metering) checkpoint(ctx context.Context, s *meterState, now time.Time)
 
 // addPendingWithCap enforces per-(namespace, rollup bucket) summary cardinality bounds when
 // groupByDimensions is used, collapsing excess groups into the overflow bucket while conserving totals.
-func (s *meterState) addPendingWithCap(name string, c metering.RollupContribution, meterName string, maxGroups int) bool {
+func (s *meterState) addPendingWithCap(
+	name string, c metering.RollupContribution, meterName string, maxGroups int,
+) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	overflowed := false
@@ -210,26 +231,29 @@ func (s *meterState) addPendingWithCap(name string, c metering.RollupContributio
 	return overflowed
 }
 
-// emitWindowManifests enqueues per-window reconciliation manifests onto exportQ behind the
-// window's sealed records so downstream consumers receive data before the manifest barrier.
-func (m *Metering) emitWindowManifests(_ context.Context, s *meterState, seals []metering.Sealed, now time.Time) {
+// emitWindowManifests pops every completed window manifest accumulator ending at or before boundary
+// (capturing both mid-window lifecycle terminations and boundary seals, BUG-01) and enqueues them
+// onto exportQ behind the window's sealed records.
+func (m *Metering) emitWindowManifests(s *meterState, boundary, now time.Time) {
 	meter := s.spec()
-	if meter == nil || meter.Spec.DryRun || meter.Spec.Export == nil || !meter.Spec.Export.EmitWindowManifest || len(seals) == 0 {
+	if meter == nil || meter.Spec.DryRun || meter.Spec.Export == nil || !meter.Spec.Export.EmitWindowManifest {
 		return
 	}
-	type winKey struct{ start, end int64 }
-	grouped := map[winKey][]exporter.ExportRecord{}
-	for i := range seals {
-		u := m.usageRecord(meter, &seals[i], true)
-		k := winKey{start: seals[i].WindowStart, end: seals[i].WindowEnd}
-		grouped[k] = append(grouped[k], exporter.FromResourceUsage(u, m.opts.ClusterName))
+	boundUnix := boundary.Unix()
+	var ready []*exporter.ManifestAccumulator
+	s.mu.Lock()
+	for k, acc := range s.manifestAcc {
+		if k.end <= boundUnix {
+			ready = append(ready, acc)
+			delete(s.manifestAcc, k)
+		}
 	}
-	for k, recs := range grouped {
-		manifest := exporter.BuildWindowManifest(
-			m.opts.ClusterName, meter.Name, m.opts.ShardIndex, m.opts.ShardTotal,
-			time.Unix(k.start, 0).UTC(), time.Unix(k.end, 0).UTC(), now, recs,
-		)
-		m.enqueueExport(exportItem{meter: meter.Name, manifest: &manifest})
+	s.mu.Unlock()
+	for _, acc := range ready {
+		manifest := acc.Build(m.opts.ClusterName, meter.Name, m.opts.ShardIndex, m.opts.ShardTotal, now)
+		if manifest.RecordCount > 0 {
+			m.enqueueExport(exportItem{meter: meter.Name, manifest: &manifest})
+		}
 	}
 }
 
@@ -268,7 +292,6 @@ func (m *Metering) foldRollup(ctx context.Context, s *meterState, boundary time.
 		s.mu.Unlock()
 		return nil
 	})
-	// BUG-01: Prune historical rollup cardinality tracking sets whose rollup bucket has elapsed.
 	if err == nil {
 		stepSec := int64(meter.Spec.Rollup.EffectiveWindowDuration() / time.Second)
 		boundUnix := boundary.Unix()
@@ -284,7 +307,8 @@ func (m *Metering) foldRollup(ctx context.Context, s *meterState, boundary time.
 }
 
 func (m *Metering) upsertSummary(
-	ctx context.Context, meter *meteringv1alpha1.ResourceMeter, k types.NamespacedName, cs []metering.RollupContribution,
+	ctx context.Context, meter *meteringv1alpha1.ResourceMeter,
+	k types.NamespacedName, cs []metering.RollupContribution,
 ) error {
 	c0 := cs[0]
 	var closed bool
@@ -295,9 +319,13 @@ func (m *Metering) upsertSummary(
 		if apierrors.IsNotFound(err) {
 			cur = c0.NewSummary(m.ledgerCtx(meter, true))
 			if err = m.client.Create(ctx, cur); err != nil {
+				if apierrors.IsNotFound(err) ||
+					(apierrors.IsForbidden(err) && strings.Contains(err.Error(), "being terminated")) {
+					return nil
+				}
 				return err
 			}
-			metering.LedgerWritesTotal.WithLabelValues(recordSummary, "create", "success").Inc()
+			prommetrics.LedgerWritesTotal.WithLabelValues(recordSummary, "create", "success").Inc()
 		} else if err != nil {
 			return err
 		}
@@ -314,8 +342,8 @@ func (m *Metering) upsertSummary(
 				continue // already folded before a restart
 			}
 			metering.AddUsage(&cur.Status.Usage, c.Usage)
-			cur.Status.ActiveSeconds += c.Active
-			cur.Status.RecordCount++
+			cur.Status.ActiveSeconds = metering.SatAddInt64(cur.Status.ActiveSeconds, c.Active)
+			cur.Status.RecordCount = metering.SatAddInt32(cur.Status.RecordCount, 1) // BUG-09: saturating int32
 			if c.WindowEnd.After(latest) {
 				latest = c.WindowEnd
 			}
@@ -349,7 +377,7 @@ func (m *Metering) upsertSummary(
 	if err != nil || sum == nil {
 		return client.IgnoreNotFound(err)
 	}
-	metering.RecordRollupSummary(m.opts.ClusterName, meter.Name)
+	prommetrics.RecordRollupSummary(m.opts.ClusterName, meter.Name)
 	if closed {
 		return m.closeSummary(ctx, meter, sum)
 	}
@@ -357,7 +385,9 @@ func (m *Metering) upsertSummary(
 }
 
 // closeSummary flips the window-closed label and enqueues the summary export.
-func (m *Metering) closeSummary(ctx context.Context, meter *meteringv1alpha1.ResourceMeter, sum *meteringv1alpha1.ResourceUsageSummary) error {
+func (m *Metering) closeSummary(
+	ctx context.Context, meter *meteringv1alpha1.ResourceMeter, sum *meteringv1alpha1.ResourceUsageSummary,
+) error {
 	if sum.Labels[meteringv1alpha1.LabelWindowClosed] != labelTrue {
 		patch := client.MergeFrom(sum.DeepCopy())
 		sum.Labels[meteringv1alpha1.LabelWindowClosed] = labelTrue
@@ -393,13 +423,13 @@ func (m *Metering) enqueueExport(it exportItem) {
 			return
 		}
 		// Persisted records are retried by the GC loop; streamed records without spillover are lost.
-		metering.ExportDroppedTotal.WithLabelValues(metering.SanitizeLabelValue(it.meter), "queue_full").Inc()
+		prommetrics.ExportDroppedTotal.WithLabelValues(metering.SanitizeLabelValue(it.meter), "queue_full").Inc()
 	}
-	metering.ExportQueueDepth.Set(float64(len(m.exportQ)))
+	prommetrics.ExportQueueDepth.Set(float64(len(m.exportQ)))
 }
 
 // bufferSpill batches spilled records in memory before writing one compressed WAL segment,
-// avoiding 1-file-per-record inode exhaustion under burst overflow (BUG-03 / SEC-02).
+// avoiding 1-file-per-record inode exhaustion under burst overflow.
 func (m *Metering) bufferSpill(e exporter.SpillEntry) {
 	var toFlush []exporter.SpillEntry
 	m.spillMu.Lock()
@@ -433,11 +463,11 @@ func (m *Metering) writeSpillBatch(entries []exporter.SpillEntry) {
 	}
 	if err := m.spill.Append(entries); err != nil {
 		for _, e := range entries {
-			metering.ExportDroppedTotal.WithLabelValues(metering.SanitizeLabelValue(e.Meter), "spill_error").Inc()
+			prommetrics.ExportDroppedTotal.WithLabelValues(metering.SanitizeLabelValue(e.Meter), "spill_error").Inc()
 		}
 		return
 	}
-	metering.ExportSpillBytesGauge.Set(float64(m.spill.Bytes()))
+	prommetrics.ExportSpillBytesGauge.Set(float64(m.spill.Bytes()))
 }
 
 // runExportFlusher batches queued records per meter and exports them to every sink that has not
@@ -459,7 +489,7 @@ func (m *Metering) runExportFlusher(ctx context.Context) {
 						dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						m.flushExports(dctx, batch)
 						cancel()
-						metering.ExportQueueDepth.Set(float64(len(m.exportQ)))
+						prommetrics.ExportQueueDepth.Set(float64(len(m.exportQ)))
 					}
 					return
 				}
@@ -474,20 +504,20 @@ func (m *Metering) runExportFlusher(ctx context.Context) {
 					for _, e := range entries {
 						batch = append(batch, exportItem{meter: e.Meter, rec: e.Record})
 					}
-					metering.ExportSpillBytesGauge.Set(float64(m.spill.Bytes()))
+					prommetrics.ExportSpillBytesGauge.Set(float64(m.spill.Bytes()))
 				}
 			}
 			flush = len(batch) > 0
 		}
 		if flush {
 			batch = m.flushExports(ctx, batch)
-			metering.ExportQueueDepth.Set(float64(len(m.exportQ)))
+			prommetrics.ExportQueueDepth.Set(float64(len(m.exportQ)))
 		}
 	}
 }
 
-// flushExports exports one batch of records and then delivers any queued window manifest barriers,
-// returning streamed items that must be retried.
+// flushExports exports one batch of records and then delivers window manifest barriers only after
+// all records of that window in the batch succeeded (BUG-03), returning items that must be retried.
 func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []exportItem {
 	byMeter := map[string][]int{}
 	var manifests []exportItem
@@ -499,6 +529,7 @@ func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []expor
 		byMeter[it.meter] = append(byMeter[it.meter], i)
 	}
 	errs := make([]string, len(batch))
+	failedWin := map[string]bool{} // "<meter>|<windowStartUnix>" -> had record failure in this batch
 	for name, idx := range byMeter {
 		s := m.state(name)
 		var sinks []exporter.Sink
@@ -520,25 +551,40 @@ func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []expor
 			}
 			start := time.Now()
 			err := sink.Export(ctx, recs)
-			metering.ObserveExportDuration(sink.Name(), time.Since(start))
+			prommetrics.ObserveExportDuration(sink.Name(), time.Since(start))
 			for _, i := range pick {
 				if err != nil {
 					errs[i] = exporter.SanitizeError(sink.Name(), err)
+					failedWin[fmt.Sprintf("%s|%d", name, batch[i].rec.WindowStart.UTC().Unix())] = true
 				} else {
 					batch[i].done = append(batch[i].done, sink.Name())
 				}
 			}
-			metering.RecordExport(m.opts.ClusterName, name, sink.Name(), metering.Result(err))
+			prommetrics.RecordExport(m.opts.ClusterName, name, sink.Name(), prommetrics.Result(err))
 		}
 		if len(sinks) == 0 {
 			for _, i := range idx {
 				errs[i] = "no export sink is configured"
+				failedWin[fmt.Sprintf("%s|%d", name, batch[i].rec.WindowStart.UTC().Unix())] = true
 			}
 		}
 	}
+
+	var again []exportItem
+	spillPending := m.spill != nil && m.spill.Bytes() > 0
 	for _, mi := range manifests {
-		m.deliverManifest(ctx, mi.meter, *mi.manifest)
+		winID := fmt.Sprintf("%s|%d", mi.meter, mi.manifest.WindowStart.UTC().Unix())
+		if (failedWin[winID] || spillPending) && mi.attempts < maxStreamRetry {
+			mi.attempts++
+			again = append(again, mi)
+			continue
+		}
+		if !m.deliverManifest(ctx, mi.meter, *mi.manifest) && mi.attempts < maxStreamRetry {
+			mi.attempts++
+			again = append(again, mi)
+		}
 	}
+
 	idx := make([]int, 0, len(batch))
 	for i := range batch {
 		if batch[i].manifest != nil {
@@ -553,7 +599,6 @@ func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []expor
 		}
 		return nil
 	})
-	var again []exportItem
 	var toSpill []exporter.SpillEntry
 	for i, it := range batch {
 		if it.manifest != nil || it.ref != nil || errs[i] == "" {
@@ -564,7 +609,9 @@ func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []expor
 				toSpill = append(toSpill, exporter.SpillEntry{Meter: it.meter, Record: it.rec})
 				continue
 			}
-			metering.ExportDroppedTotal.WithLabelValues(metering.SanitizeLabelValue(it.meter), "retries_exhausted").Inc()
+			prommetrics.ExportDroppedTotal.WithLabelValues(
+				metering.SanitizeLabelValue(it.meter), "retries_exhausted",
+			).Inc()
 			continue
 		}
 		again = append(again, it)
@@ -575,27 +622,31 @@ func (m *Metering) flushExports(ctx context.Context, batch []exportItem) []expor
 	return again
 }
 
-func (m *Metering) deliverManifest(ctx context.Context, meterName string, manifest exporter.WindowManifest) {
+func (m *Metering) deliverManifest(ctx context.Context, meterName string, manifest exporter.WindowManifest) bool {
 	s := m.state(meterName)
 	if s == nil {
-		return
+		return true
 	}
 	s.mu.Lock()
 	sinks := slices.Clone(s.sinks)
 	s.mu.Unlock()
+	allOK := true
 	for _, sink := range sinks {
-		ms, ok := sink.(exporter.ManifestSink)
+		ms, ok := exporter.SupportsManifest(sink)
 		if !ok {
 			continue
 		}
 		err := ms.ExportManifest(ctx, manifest)
-		metering.WindowManifestsTotal.WithLabelValues(
-			m.opts.ClusterName, meterName, sink.Name(), metering.Result(err),
+		prommetrics.WindowManifestsTotal.WithLabelValues(
+			m.opts.ClusterName, meterName, sink.Name(), prommetrics.Result(err),
 		).Inc()
 		if err != nil {
-			ctrl.LoggerFrom(ctx).Error(err, "failed to emit window manifest", "meter", meterName, "sink", sink.Name())
+			allOK = false
+			ctrl.LoggerFrom(ctx).Info("window manifest delivery failed; will retry",
+				"meter", meterName, "sink", sink.Name(), "reason", exporter.SanitizeError(sink.Name(), err))
 		}
 	}
+	return allOK
 }
 
 // patchExportStatus records acknowledged sinks on the persisted ledger object.
@@ -605,10 +656,13 @@ func (m *Metering) patchExportStatus(ctx context.Context, it *exportItem, errMsg
 	typ := recordUsage
 	if it.summary {
 		o := &meteringv1alpha1.ResourceUsageSummary{}
-		obj, ledger, typ = o, func() *meteringv1alpha1.LedgerWindowStatus { return &o.Status.LedgerWindowStatus }, recordSummary
+		obj = o
+		ledger = func() *meteringv1alpha1.LedgerWindowStatus { return &o.Status.LedgerWindowStatus }
+		typ = recordSummary
 	} else {
 		o := &meteringv1alpha1.ResourceUsage{}
-		obj, ledger = o, func() *meteringv1alpha1.LedgerWindowStatus { return &o.Status.LedgerWindowStatus }
+		obj = o
+		ledger = func() *meteringv1alpha1.LedgerWindowStatus { return &o.Status.LedgerWindowStatus }
 	}
 	var exported bool
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -655,11 +709,15 @@ func (m *Metering) patchExportStatus(ctx context.Context, it *exportItem, errMsg
 	}
 }
 
-// fetchSecret reads sink credentials from the controller Namespace (never cached in an informer).
+// fetchSecret reads sink credentials from the controller Namespace (never cached in an informer)
+// and enforces an Opaque Secret.Type allowlist so TLS keys, Helm releases and SA tokens are refused (SEC-05).
 func (m *Metering) fetchSecret(ctx context.Context, name string) (map[string][]byte, error) {
 	var sec corev1.Secret
 	if err := m.reader.Get(ctx, types.NamespacedName{Namespace: m.opts.ControllerNamespace, Name: name}, &sec); err != nil {
 		return nil, err
+	}
+	if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
+		return nil, fmt.Errorf("secret %q has disallowed type %q (only Opaque secrets are accepted)", name, sec.Type)
 	}
 	return sec.Data, nil
 }

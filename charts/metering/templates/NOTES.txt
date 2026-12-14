@@ -13,3 +13,11 @@ To learn more about the release, try:
 
   $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
   $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $apiCidrs := ($np.apiServer | default dict).cidrs | default list }}
+{{- if and $np.enabled (eq (len $apiCidrs) 0) }}
+
+SECURITY NOTE: networkPolicy.enabled is true while networkPolicy.apiServer.cidrs is empty.
+Egress on ports {{ ($np.apiServer | default dict).ports | default (list 443 6443) }} is currently open to 0.0.0.0/0.
+Set networkPolicy.apiServer.cidrs to your Kubernetes API server endpoint CIDRs for strict egress lockdown.
+{{- end }}

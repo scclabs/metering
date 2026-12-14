@@ -31,7 +31,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/client-go/rest"
@@ -57,7 +57,8 @@ Usage:
   kubectl-metering explain <kind>/<name> [-n NAMESPACE] [flags]
 
 Supported kinds:
-  pod (po), pvc (persistentvolumeclaim), service (svc), node (no), resourcequota (quota)
+  pod (po), pvc (persistentvolumeclaim), volumesnapshot (vs), service (svc),
+  gateway (gw), node (no), resourcequota (quota)
 
 Flags:
   -n, --namespace NS   Namespace of the resource (defaults to kubeconfig context namespace)
@@ -287,7 +288,7 @@ func runExplain(ctx context.Context, opts Options, g *globalFlags, args []string
 		return fmt.Errorf("list resourcemeters: %w", err)
 	}
 
-	target, err := fetchExplainTarget(ctx, coreRC, kind, namespace, resName)
+	target, err := fetchExplainTarget(ctx, cfg, coreRC, kind, namespace, resName)
 	if err != nil {
 		return err
 	}
@@ -296,7 +297,7 @@ func runExplain(ctx context.Context, opts Options, g *globalFlags, args []string
 	rep := explainReport{Kind: string(kind), Namespace: namespace, Name: resName, Protected: protected}
 	for i := range meters.Items {
 		m := &meters.Items[i]
-		match := explainOneMeter(m, kind, target, protected)
+		match := explainOneMeter(ctx, coreRC, m, kind, target)
 		rep.Meters = append(rep.Meters, match)
 	}
 
@@ -311,11 +312,14 @@ type explainTarget struct {
 	svc        *corev1.Service
 	node       *corev1.Node
 	rq         *corev1.ResourceQuota
+	vs         *unstructured.Unstructured
+	gw         *unstructured.Unstructured
 	nodeLabels map[string]string
 }
 
 func fetchExplainTarget(
-	ctx context.Context, coreRC rest.Interface, kind meteringv1alpha1.MeteredResourceKind, namespace, resName string,
+	ctx context.Context, cfg *rest.Config, coreRC rest.Interface,
+	kind meteringv1alpha1.MeteredResourceKind, namespace, resName string,
 ) (explainTarget, error) {
 	var t explainTarget
 	if namespace != "" {
@@ -358,6 +362,18 @@ func fetchExplainTarget(
 			return t, fmt.Errorf("get node %s: %w", resName, err)
 		}
 		t.obj = t.node
+	case meteringv1alpha1.MeteredKindVolumeSnapshot:
+		u, err := fetchUnstructuredREST(ctx, cfg, metering.VolumeSnapshotGroup, "v1", "volumesnapshots", namespace, resName)
+		if err != nil {
+			return t, err
+		}
+		t.vs, t.obj = u, u
+	case meteringv1alpha1.MeteredKindGateway:
+		u, err := fetchUnstructuredREST(ctx, cfg, metering.GatewayGroup, "v1", "gateways", namespace, resName)
+		if err != nil {
+			return t, err
+		}
+		t.gw, t.obj = u, u
 	}
 	if t.pod != nil && t.pod.Spec.NodeName != "" {
 		var n corev1.Node
@@ -368,6 +384,24 @@ func fetchExplainTarget(
 		t.nodeLabels = t.node.Labels
 	}
 	return t, nil
+}
+
+func fetchUnstructuredREST(
+	ctx context.Context, base *rest.Config, group, version, resource, namespace, name string,
+) (*unstructured.Unstructured, error) {
+	rc, err := newCoreRESTClient(base)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := rc.Get().AbsPath("/apis", group, version, "namespaces", namespace, resource, name).DoRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get %s %s/%s: %w", resource, namespace, name, err)
+	}
+	u := &unstructured.Unstructured{}
+	if err := json.Unmarshal(raw, &u.Object); err != nil {
+		return nil, fmt.Errorf("decode %s %s/%s: %w", resource, namespace, name, err)
+	}
+	return u, nil
 }
 
 func writeExplainReport(out io.Writer, rep explainReport, output string) error {
@@ -397,40 +431,32 @@ func writeExplainReport(out io.Writer, rep explainReport, output string) error {
 }
 
 func explainOneMeter(
+	ctx context.Context, coreRC rest.Interface,
 	m *meteringv1alpha1.ResourceMeter, kind meteringv1alpha1.MeteredResourceKind,
-	t explainTarget, protected bool,
+	t explainTarget,
 ) explainMeterMatch {
 	ns, obj, pod, pvc, svc, node, rq, nodeLabels := t.ns, t.obj, t.pod, t.pvc, t.svc, t.node, t.rq, t.nodeLabels
 	res := explainMeterMatch{Meter: m.Name}
-	if protected {
-		res.Reason = "namespace is a protected system namespace"
+	okObj, reasonObj := metering.MatchObject(&m.Spec, nil, nil, kind, obj, meteringv1alpha1.ProtectedSystemNamespaces)
+	if !okObj {
+		res.Reason = reasonObj
 		return res
 	}
-	if !m.Spec.MetersKind(kind) {
-		res.Reason = fmt.Sprintf("resourceTypes does not include %s", kind)
-		return res
+	if kind == meteringv1alpha1.MeteredKindNode && ns == nil {
+		lblKey := m.Spec.NodeMetering.EffectiveTenantNamespaceLabel()
+		tenantNSName := strings.TrimSpace(obj.GetLabels()[lblKey])
+		var tenantNS corev1.Namespace
+		if err := coreRC.Get().Resource("namespaces").Name(tenantNSName).Do(ctx).Into(&tenantNS); err != nil {
+			res.Reason = fmt.Sprintf("node tenant namespace %q not found", tenantNSName)
+			return res
+		}
+		ns = &tenantNS
 	}
 	if ns != nil {
-		if slices.Contains(m.Spec.Selector.ExcludeNamespaces, ns.Name) {
-			res.Reason = "namespace is in selector.excludeNamespaces"
-			return res
-		}
-		if len(m.Spec.Selector.Namespaces) > 0 && !slices.Contains(m.Spec.Selector.Namespaces, ns.Name) {
-			res.Reason = "namespace is not in selector.namespaces allowlist"
-			return res
-		}
-		if m.Spec.Selector.NamespaceSelector != nil {
-			sel, err := metav1.LabelSelectorAsSelector(m.Spec.Selector.NamespaceSelector)
-			if err != nil || !sel.Matches(labels.Set(ns.Labels)) {
-				res.Reason = "namespace labels do not match selector.namespaceSelector"
-				return res
-			}
-		}
-	}
-	if kind != meteringv1alpha1.MeteredKindNode && m.Spec.Selector.LabelSelector != nil {
-		sel, err := metav1.LabelSelectorAsSelector(m.Spec.Selector.LabelSelector)
-		if err != nil || !sel.Matches(labels.Set(obj.GetLabels())) {
-			res.Reason = "resource labels do not match selector.labelSelector"
+		if okNS, reasonNS := metering.MatchNamespace(
+			m.Spec.Selector, nil, ns, meteringv1alpha1.ProtectedSystemNamespaces,
+		); !okNS {
+			res.Reason = reasonNS
 			return res
 		}
 	}
@@ -462,6 +488,20 @@ func explainOneMeter(
 		res.Active = len(reqs) > 0
 		base := map[string]string{metering.DimensionNodeName: node.Name}
 		builtin = metering.AppendNodeTopologyBuiltinFields(base, nodeLabels)
+	case meteringv1alpha1.MeteredKindVolumeSnapshot:
+		info := metering.ParseVolumeSnapshot(t.vs)
+		res.Active = info.ReadyToUse && info.RestoreSize != nil && info.RestoreSize.Sign() > 0
+		reqs = metering.EffectiveVolumeSnapshotRequests(info.RestoreSize)
+		if info.ClassName != "" {
+			extra = map[string]string{metering.DimensionVolumeSnapshotClass: info.ClassName}
+		}
+	case meteringv1alpha1.MeteredKindGateway:
+		info := metering.ParseGateway(t.gw)
+		res.Active = info.Provisioned
+		reqs = metering.EffectiveGatewayRequests(t.gw)
+		if info.ClassName != "" {
+			extra = map[string]string{metering.DimensionGatewayClass: info.ClassName}
+		}
 	}
 	if len(reqs) > 0 {
 		res.Requests = make(map[string]string, len(reqs))
@@ -487,8 +527,12 @@ func canonicalExplainKind(raw string) (meteringv1alpha1.MeteredResourceKind, err
 		return meteringv1alpha1.MeteredKindPod, nil
 	case "pvc", "pvcs", "persistentvolumeclaim", "persistentvolumeclaims":
 		return meteringv1alpha1.MeteredKindPVC, nil
+	case "vs", "volumesnapshot", "volumesnapshots":
+		return meteringv1alpha1.MeteredKindVolumeSnapshot, nil
 	case "svc", "service", "services":
 		return meteringv1alpha1.MeteredKindService, nil
+	case "gw", "gateway", "gateways":
+		return meteringv1alpha1.MeteredKindGateway, nil
 	case "node", "nodes", "no":
 		return meteringv1alpha1.MeteredKindNode, nil
 	case "quota", "rq", "resourcequota", "resourcequotas":

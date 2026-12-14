@@ -116,6 +116,29 @@ func (f *FilteredSink) Export(ctx context.Context, records []ExportRecord) error
 	return f.inner.Export(ctx, filtered)
 }
 
+// SupportsManifest reports whether sink genuinely supports per-window ResourceUsage manifests (BUG-03).
+// FilteredSinks only qualify when their underlying sink implements ManifestSink and their recordTypes
+// filter accepts ResourceUsage records.
+func SupportsManifest(sink Sink) (ManifestSink, bool) {
+	if sink == nil {
+		return nil, false
+	}
+	if fs, ok := sink.(*FilteredSink); ok {
+		if len(fs.recordTypes) > 0 {
+			if _, acceptsUsage := fs.recordTypes[RecordTypeUsage]; !acceptsUsage {
+				return nil, false
+			}
+		}
+		ms, ok := fs.inner.(ManifestSink)
+		if !ok {
+			return nil, false
+		}
+		return fs, ms != nil
+	}
+	ms, ok := sink.(ManifestSink)
+	return ms, ok
+}
+
 // ExportManifest delegates manifest delivery if the inner sink implements ManifestSink.
 func (f *FilteredSink) ExportManifest(ctx context.Context, manifest WindowManifest) error {
 	if ms, ok := f.inner.(ManifestSink); ok {

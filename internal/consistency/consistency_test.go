@@ -32,6 +32,13 @@ import (
 	"testing"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
+	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/metering"
+	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
 
 const repoRoot = "../.."
@@ -307,11 +314,17 @@ func TestHelmValuesDocumented(t *testing.T) {
 	diff(t, "docs/deployment.md Helm table rows that do not exist in values.yaml", stale, map[string]bool{})
 }
 
+type xValidation struct {
+	Rule    string `json:"rule"`
+	Message string `json:"message"`
+}
+
 type schema struct {
 	Type                 string             `json:"type"`
 	Properties           map[string]*schema `json:"properties"`
 	Items                *schema            `json:"items"`
 	AdditionalProperties any                `json:"additionalProperties"`
+	XValidations         []xValidation      `json:"x-kubernetes-validations"`
 }
 
 type crdDoc struct {
@@ -459,11 +472,15 @@ func TestArchitectureDecouplingGates(t *testing.T) {
 
 	const (
 		pkgControllerRuntime = "sigs.k8s.io/controller-runtime"
+		pkgPrometheus        = "github.com/prometheus/client_golang"
 		pkgFranzGo           = "github.com/twmb/franz-go"
+		pkgParquetGo         = "github.com/parquet-go/parquet-go"
+		pkgDeprecatedAuth    = "k8s.io/client-go/plugin/pkg/client/auth"
 	)
-	checkDir("pkg/metering", []string{pkgControllerRuntime})
-	checkDir("pkg/exporter", []string{pkgControllerRuntime, pkgFranzGo})
-	checkDir("pkg/cli", []string{pkgControllerRuntime, pkgFranzGo})
+	checkDir("pkg/metering", []string{pkgControllerRuntime, pkgPrometheus})
+	checkDir("pkg/exporter", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgParquetGo})
+	checkDir("pkg/cli", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth})
+	checkDir("cmd/kubectl-metering", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth})
 
 	roleYAML := readFile(t, "config/rbac/role.yaml")
 	clusterSection, _, _ := strings.Cut(roleYAML, "\n---\n")
@@ -505,6 +522,192 @@ func TestCLISubcommandsDocumented(t *testing.T) {
 		cmd := m[1]
 		if !strings.Contains(depDoc, "kubectl metering "+cmd) {
 			t.Errorf("CLI subcommand %q registered in pkg/cli/cli.go is not documented in docs/deployment.md", cmd)
+		}
+	}
+}
+
+// (h) Every ResourceUsage and ResourceUsageSummary spec.* / status.* field path is documented in docs/crd.md.
+func TestLedgerFieldsDocumented(t *testing.T) {
+	doc := readFile(t, "docs/crd.md")
+	for _, crdFile := range []string{
+		"config/crd/bases/metering.scclabs.dev_resourceusages.yaml",
+		"config/crd/bases/metering.scclabs.dev_resourceusagesummaries.yaml",
+	} {
+		var crd crdDoc
+		if err := yaml.Unmarshal([]byte(readFile(t, crdFile)), &crd); err != nil {
+			t.Fatalf("parse %s: %v", crdFile, err)
+		}
+		if len(crd.Spec.Versions) == 0 {
+			t.Fatalf("%s has no versions", crdFile)
+		}
+		root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties
+		paths := map[string]bool{}
+		specPaths("spec", root["spec"], paths)
+		specPaths("status", root["status"], paths)
+		missing := map[string]bool{}
+		for p := range paths {
+			if !strings.Contains(doc, "`"+p+"`") {
+				missing[p] = true
+			}
+		}
+		diff(t, crd.Spec.Names.Kind+" fields missing from docs/crd.md", missing, map[string]bool{})
+	}
+}
+
+// (i) 3-way Prometheus metrics parity:
+//   - Every metric registered in pkg/metering/prommetrics <-> docs/deployment.md Prometheus table;
+//   - Every metering_* metric referenced in Grafana dashboard and PrometheusRule exists in code.
+func TestPrometheusMetricsParity(t *testing.T) {
+	descCh := make(chan *prometheus.Desc, 64)
+	go func() {
+		for _, c := range prommetrics.AllCollectors() {
+			c.Describe(descCh)
+		}
+		close(descCh)
+	}()
+	fqRe := regexp.MustCompile(`fqName:\s*"([^"]+)"`)
+	codeMetrics := map[string]bool{}
+	for d := range descCh {
+		if m := fqRe.FindStringSubmatch(d.String()); m != nil {
+			codeMetrics[m[1]] = true
+		}
+	}
+	if len(codeMetrics) == 0 {
+		t.Fatal("no Prometheus metrics described by prommetrics.AllCollectors()")
+	}
+
+	promSec := section(t, readFile(t, "docs/deployment.md"), "Prometheus 指标")
+	docRows := tableKeys(promSec)
+	docMetrics := map[string]bool{}
+	for k := range docRows {
+		docMetrics[k] = true
+	}
+	diff(t, "metrics registered in prommetrics but missing from docs/deployment.md", codeMetrics, docMetrics)
+	diff(t, "metrics in docs/deployment.md but not registered in prommetrics", docMetrics, codeMetrics)
+
+	metricRefRe := regexp.MustCompile(`\b(metering_[a-z0-9_]+)\b`)
+	checkRefs := func(rel string) {
+		raw := readFile(t, rel)
+		for _, m := range metricRefRe.FindAllStringSubmatch(raw, -1) {
+			name := m[1]
+			if codeMetrics[name] {
+				continue
+			}
+			for _, suffix := range []string{"_bucket", "_count", "_sum"} {
+				if base, ok := strings.CutSuffix(name, suffix); ok && codeMetrics[base] {
+					name = base
+					break
+				}
+			}
+			if !codeMetrics[name] {
+				t.Errorf("%s references unregistered Prometheus metric %q", rel, m[1])
+			}
+		}
+	}
+	checkRefs("examples/dashboards/metering-overview.json")
+	checkRefs("charts/metering/templates/prometheus/prometheus-rule.yaml")
+}
+
+// (j) Every MeteredResourceKind, BuiltinField, and ResourceMeter Condition is documented in docs/crd.md.
+func TestResourceMeterEnumsAndConditionsDocumented(t *testing.T) {
+	doc := readFile(t, "docs/crd.md")
+	for _, k := range meteringv1alpha1.AllMeteredResourceKinds {
+		if !strings.Contains(doc, "`"+string(k)+"`") {
+			t.Errorf("MeteredResourceKind %q is not documented in docs/crd.md", k)
+		}
+	}
+	builtins := []string{
+		metering.DimensionPriorityClassName,
+		metering.DimensionRuntimeClassName,
+		metering.DimensionQOSClass,
+		metering.DimensionNodeName,
+		metering.DimensionSchedulerName,
+		metering.DimensionServiceAccountName,
+		metering.DimensionTopologyZone,
+		metering.DimensionTopologyRegion,
+		metering.DimensionInstanceType,
+		metering.DimensionArch,
+		metering.DimensionDRADeviceClasses,
+	}
+	for _, b := range builtins {
+		if !strings.Contains(doc, "`"+b+"`") {
+			t.Errorf("builtin dimension field %q is not documented in docs/crd.md", b)
+		}
+	}
+	conditions := []string{
+		meteringv1alpha1.ConditionReady,
+		meteringv1alpha1.ConditionPaused,
+		meteringv1alpha1.ConditionOverlapDetected,
+		meteringv1alpha1.ConditionExportConfigured,
+		meteringv1alpha1.ConditionDryRun,
+		meteringv1alpha1.ConditionVolumeSnapshotAvailable,
+		meteringv1alpha1.ConditionGatewayAvailable,
+	}
+	for _, c := range conditions {
+		if !strings.Contains(doc, "`"+c+"`") {
+			t.Errorf("ResourceMeter condition %q is not documented in docs/crd.md", c)
+		}
+	}
+}
+
+// (k) Webhook and OTLP header denylists in pkg/exporter match CRD OpenAPI CEL rules 1-to-1.
+func TestDeniedHeadersMatchCRDCEL(t *testing.T) {
+	var crd crdDoc
+	if err := yaml.Unmarshal([]byte(readFile(t, "config/crd/bases/metering.scclabs.dev_resourcemeters.yaml")), &crd); err != nil {
+		t.Fatalf("parse ResourceMeter CRD: %v", err)
+	}
+	expProps := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["export"].Properties
+	targets := map[string]*schema{
+		"webhook.headers": expProps["webhook"].Properties["headers"],
+		"otlp.headers":    expProps["otlp"].Properties["headers"],
+	}
+	names := exporter.DeniedHeaderNames()
+	prefixes := exporter.DeniedHeaderPrefixes()
+	if len(names) == 0 || len(prefixes) == 0 {
+		t.Fatal("exporter denied header sets must not be empty")
+	}
+	for label, s := range targets {
+		if s == nil || len(s.XValidations) == 0 {
+			t.Fatalf("%s has no x-kubernetes-validations CEL rules in generated CRD", label)
+		}
+		var combined strings.Builder
+		for _, xv := range s.XValidations {
+			combined.WriteString(strings.ToLower(xv.Rule))
+			combined.WriteByte('\n')
+		}
+		cel := combined.String()
+		for _, n := range names {
+			if !strings.Contains(cel, "'"+n+"'") && !strings.Contains(cel, "\""+n+"\"") {
+				t.Errorf("%s CRD CEL rule is missing runtime denied header %q", label, n)
+			}
+		}
+		for _, p := range prefixes {
+			if !strings.Contains(cel, "'"+p+"'") && !strings.Contains(cel, "\""+p+"\"") {
+				t.Errorf("%s CRD CEL rule is missing runtime denied header prefix %q", label, p)
+			}
+		}
+	}
+}
+
+// (l) Every docs/*.md file is indexed in README.md and every docs/*.md link in README.md exists on disk.
+func TestDocumentationIndexParity(t *testing.T) {
+	readme := readFile(t, "README.md")
+	linkRe := regexp.MustCompile(`\(?(docs/[a-zA-Z0-9._-]+\.md)\)?`)
+	linked := map[string]bool{}
+	for _, m := range linkRe.FindAllStringSubmatch(readme, -1) {
+		linked[m[1]] = true
+		if _, err := os.Stat(filepath.Join(repoRoot, m[1])); err != nil {
+			t.Errorf("README.md links to non-existent document %q", m[1])
+		}
+	}
+	onDisk, err := filepath.Glob(filepath.Join(repoRoot, "docs", "*.md"))
+	if err != nil || len(onDisk) == 0 {
+		t.Fatalf("glob docs/*.md: %v", err)
+	}
+	for _, f := range onDisk {
+		rel := "docs/" + filepath.Base(f)
+		if !linked[rel] {
+			t.Errorf("document %q exists under docs/ but is not indexed in README.md", rel)
 		}
 	}
 }

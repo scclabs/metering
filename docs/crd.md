@@ -48,14 +48,16 @@ spec:
     keyAliases:
       node.kubernetes.io/instance-type: instance_type
   export:
-    s3:
-      endpoint: https://minio.example.org
-      bucket: metering
-      prefix: clusters/prod
-      usePathStyle: true
-      compression: gzip
-      secretRef:
-        name: metering-s3-credentials   # 必须位于控制器所在 Namespace（metering-system）
+    sinks:
+      - name: primary-s3
+        s3:
+          endpoint: https://minio.example.org
+          bucket: metering
+          prefix: clusters/prod
+          usePathStyle: true
+          compression: gzip
+          secretRef:
+            name: metering-s3-credentials   # 必须位于控制器所在 Namespace（metering-system）
     requireExportBeforeDelete: true
     exportMaxHoldPeriod: 24h
     includeSummaries: true
@@ -88,7 +90,7 @@ spec:
 | `spec.selector.excludeNamespaces` | []string | `[]` | 额外排除的 Namespace |
 | `spec.selector.namespaceSelector` | LabelSelector | — | 按 Namespace 标签筛选租户 |
 | `spec.selector.labelSelector` | LabelSelector | — | 按被计量资源（Pod/PVC 等）标签筛选 |
-| `spec.selector.resourceTypes` | []enum | `["Pod","PersistentVolumeClaim"]` | 计量资源类型：`Pod`、`PersistentVolumeClaim`、`VolumeSnapshot`、`Service`（LoadBalancer）、`Node`、`ResourceQuota` |
+| `spec.selector.resourceTypes` | []enum | `["Pod","PersistentVolumeClaim"]` | 计量资源类型：`Pod`、`PersistentVolumeClaim`、`VolumeSnapshot`、`Service`（LoadBalancer）、`Gateway`（Gateway API）、`Node`、`ResourceQuota` |
 
 **受保护 Namespace**：`kube-system`、`kube-public`、`kube-node-lease`、`metering-system` 以及控制器自身所在 Namespace（环境变量 `POD_NAMESPACE`）**始终被排除**，即使显式列入 `spec.selector.namespaces` 也不会被计量。
 
@@ -127,14 +129,14 @@ spec:
 | `spec.dimensions.nodeLabels` | []string | 5. Pod 所在节点标签键 |
 | `spec.dimensions.resourceLabels` | []string | 6. 被计量资源自身标签键 |
 | `spec.dimensions.resourceAnnotations` | []string | 7. 被计量资源自身注解键 |
-| `spec.dimensions.builtinFields` | []string | 8. 内置字段：`priorityClassName`、`runtimeClassName`、`qosClass`、`nodeName` |
+| `spec.dimensions.builtinFields` | []string | 8. 内置字段：`priorityClassName`、`runtimeClassName`、`qosClass`、`nodeName`、`schedulerName`、`serviceAccountName`、`topologyZone`、`topologyRegion`、`instanceType`、`arch`、`draDeviceClasses` |
 | `spec.dimensions.keyAliases` | map | 最终输出时的键重命名映射（如 `nvidia.com/gpu.product: gpu_model`） |
 
-此外资源固有属性（PVC `storageClassName`/`volumeMode`、LoadBalancer `loadBalancerClass`、VolumeSnapshot `volumeSnapshotClassName`）作为第 9 层自动写入。
+此外资源固有属性（PVC `storageClassName`/`volumeMode`、LoadBalancer `loadBalancerClass`、Gateway `gatewayClassName`、VolumeSnapshot `volumeSnapshotClassName`）作为第 9 层自动写入。新增注解维度键时控制器在进程内原子热扩展白名单，无需重启分片实例。
 
 ### `spec.export` — 外部导出
 
-所有 Sink 的凭据 Secret **只能**位于控制器所在 Namespace（`metering-system`），`secretRef` 不再接受 `namespace` 字段，租户无法借控制器读取其他 Namespace 的 Secret。
+所有 Sink 的凭据 Secret **只能**位于控制器所在 Namespace（`metering-system`）且类型必须为 `Opaque`，`secretRef` 不接受 `namespace` 字段。推荐使用 `spec.export.sinks[]` 声明命名多 Sink；顶层单 Sink 简写字段（`spec.export.webhook`/`s3`/`file`/`otlp`/`kafka`）标记为 **Deprecated**（保留兼容，且禁止与同名 `sinks[].name` 混用）。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -142,31 +144,31 @@ spec:
 | `spec.export.requireExportBeforeDelete` | bool | `false` | 为 `true` 时，未导出到全部 Sink 的记录在 TTL 到期后继续保留，最长再保持 `exportMaxHoldPeriod` |
 | `spec.export.exportMaxHoldPeriod` | duration | `24h` | 导出保持的最长时长（非负） |
 | `spec.export.includeSummaries` | bool | `false` | 同时导出已封账 `ResourceUsageSummary` |
-| `spec.export.emitWindowManifest` | bool | `false` | 每个 UTC 窗口封账后向支持 `ManifestSink` 的目标（S3 / File / Webhook）输出窗口对账回执（含记录数、资源总量与批次哈希） |
-| `spec.export.webhook` | object | — | HTTP(S) POST Sink |
+| `spec.export.emitWindowManifest` | bool | `false` | 每个 UTC 窗口全部明细（含中途删除/终止资源与边界封账资源）在批次落盘成功后，向支持 `ManifestSink` 的目标（S3 / File / Webhook）输出窗口对账回执 `window-<YYYYMMDDTHHmmssZ>-shard-<i>-of-<S>.json` |
+| `spec.export.webhook` | object | — | （Deprecated：请改用 `spec.export.sinks[]`）HTTP(S) POST Sink |
 | `spec.export.webhook.url` | string | — | 必填；必须为 `https://`（`http://` 需控制器开启 `--export-allow-insecure-http`），最长 2048 |
 | `spec.export.webhook.format` | enum | `json` | `json`、`cloudevents`（v1.0）或 `focus`（FOCUS 列规范的纯用量行，不含任何单价） |
-| `spec.export.webhook.headers` | map | — | 额外静态请求头（最多 32 个）；禁止设置 `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`Host`、`X-Metering-Signature`、`X-Forwarded-*`、`Metadata*`、`X-Amz-*`、`X-Aws-*` 等凭据/路由/云元数据头 |
-| `spec.export.webhook.secretRef` | object | — | 引用控制器 Namespace 中的 Secret |
-| `spec.export.webhook.secretRef.name` | string | — | Secret 名称；键 `bearerToken`（或 `token`）作为 Bearer 凭据，键 `hmacSecret` 生成 `X-Metering-Signature: sha256=<hex>` 签名 |
+| `spec.export.webhook.headers` | map | — | 额外静态请求头（最多 32 个）；禁止设置 `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`Host`、`Content-Length`、`Content-Type`、`Content-Encoding`、`Transfer-Encoding`、`Connection`、`Upgrade`、`X-Real-IP`、`Forwarded`、`True-Client-IP`、`CF-Connecting-IP`、`X-Metering-Signature`、`X-Forwarded-*`、`Proxy-*`、`Metadata*`、`X-Google-Metadata*`、`X-Amz-*`、`X-Aws-*`、`X-Azure-*` 等黑名单头 |
+| `spec.export.webhook.secretRef` | object | — | 引用控制器 Namespace 中的 `Opaque` Secret |
+| `spec.export.webhook.secretRef.name` | string | — | Secret 名称；键 `bearerToken` 作为 Bearer 凭据，键 `hmacSecret` 生成 `X-Metering-Signature: sha256=<hex>` 签名 |
 | `spec.export.webhook.timeout` | duration | `10s` | 单次请求超时 |
 | `spec.export.webhook.insecureSkipVerify` | bool | `false` | 跳过 TLS 证书校验（仅测试环境） |
-| `spec.export.s3` | object | — | S3 兼容对象存储 Sink（原生 SigV4，无第三方 SDK） |
+| `spec.export.s3` | object | — | （Deprecated：请改用 `spec.export.sinks[]`）S3 兼容对象存储 Sink（原生 SigV4，无第三方 SDK） |
 | `spec.export.s3.endpoint` | string | AWS 区域端点 | 自定义端点（MinIO、Ceph RGW 等） |
 | `spec.export.s3.region` | string | `us-east-1` | 签名区域（未设置 `endpoint` 时必填） |
 | `spec.export.s3.bucket` | string | — | 必填，桶名 |
-| `spec.export.s3.prefix` | string | `""` | 对象键前缀；对象键为 `<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<window>-<batchhash>.jsonl[.gz]`，重试同一批次幂等覆盖 |
+| `spec.export.s3.prefix` | string | `""` | 对象键前缀；对象键为 `<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<window>-<batchhash>.<ext>[.gz]`，重试同一批次幂等覆盖 |
 | `spec.export.s3.format` | enum | `json` | `json`、`cloudevents`、`focus`、`parquet` 或 `csv` |
 | `spec.export.s3.compression` | enum | `none` | `none`、`gzip`、`zstd` 或 `snappy`（`zstd`/`snappy` 仅用于 `parquet`） |
 | `spec.export.s3.usePathStyle` | bool | `false` | 使用 path-style 寻址（IP 字面量端点自动启用） |
 | `spec.export.s3.secretRef` | object | — | **必填** |
 | `spec.export.s3.secretRef.name` | string | — | Secret 名称；键 `accessKeyId`、`secretAccessKey`、可选 `sessionToken` |
 | `spec.export.s3.timeout` | duration | `30s` | 单次 PUT 超时 |
-| `spec.export.file` | object | — | 本地文件 Sink；控制器未设置 `--export-file-root` 时一律拒绝 |
+| `spec.export.file` | object | — | （Deprecated：请改用 `spec.export.sinks[]`）本地文件 Sink；按 `(cluster, namespace, kind, window)` 分区微批原子落盘（单条为 `<name>-<uid16>.<ext>`，多条为 `batch-<hash16>.<ext>`），未设置 `--export-file-root` 时一律拒绝 |
 | `spec.export.file.directory` | string | — | 必填，`--export-file-root` 下的相对子目录（禁止绝对路径与 `..`，经 `os.Root` 沙箱解析） |
 | `spec.export.file.format` | enum | `json` | `json`、`cloudevents`、`focus`、`parquet` 或 `csv` |
 | `spec.export.file.compression` | enum | `none` | `none`、`gzip`、`zstd` 或 `snappy` |
-| `spec.export.otlp` | object | — | OpenTelemetry OTLP/HTTP Logs Sink |
+| `spec.export.otlp` | object | — | （Deprecated：请改用 `spec.export.sinks[]`）OpenTelemetry OTLP/HTTP Logs Sink |
 | `spec.export.otlp.endpoint` | string | — | 必填，OTLP/HTTP Logs 端点 URL（例如 `https://otel-collector:4318/v1/logs`） |
 | `spec.export.otlp.headers` | map | — | 额外静态非敏感请求头（受同 Webhook 的安全黑名单校验） |
 | `spec.export.otlp.secretRef` | object | — | 可选，引用控制器 Namespace 中的 Secret |
@@ -174,12 +176,12 @@ spec:
 | `spec.export.otlp.compression` | enum | `gzip` | `none` 或 `gzip` |
 | `spec.export.otlp.timeout` | duration | `15s` | 单次请求超时 |
 | `spec.export.otlp.insecureSkipVerify` | bool | `false` | 跳过 TLS 证书校验（仅测试环境） |
-| `spec.export.kafka` | object | — | Apache Kafka / Redpanda 流式导出 Sink（按 `<cluster>/<namespace>` 分区） |
+| `spec.export.kafka` | object | — | （Deprecated：请改用 `spec.export.sinks[]`）Apache Kafka / Redpanda 流式导出 Sink（按 `<cluster>/<namespace>` 分区） |
 | `spec.export.kafka.brokers` | []string | — | 必填，Broker `host:port` 地址列表（1~16 个） |
 | `spec.export.kafka.topic` | string | — | 必填，目标 Topic 名称 |
 | `spec.export.kafka.format` | enum | `json` | `json`、`cloudevents` 或 `focus` |
 | `spec.export.kafka.compression` | enum | `snappy` | `none`、`gzip`、`zstd` 或 `snappy` |
-| `spec.export.kafka.tls` | bool | `false` | 启用 TLS 传输加密 |
+| `spec.export.kafka.tls` | bool | `false` | 启用 TLS 传输加密（未设置 `--export-allow-insecure-http` 时控制器强制要求 `tls: true`） |
 | `spec.export.kafka.insecureSkipVerify` | bool | `false` | 启用 TLS 时跳过证书校验 |
 | `spec.export.kafka.saslMechanism` | enum | `NONE` | `NONE`、`PLAIN`、`SCRAM-SHA-256` 或 `SCRAM-SHA-512` |
 | `spec.export.kafka.secretRef` | object | — | 启用 SASL 时必填，引用控制器 Namespace 中的 Secret |
@@ -225,8 +227,10 @@ spec:
 | `Ready` | `False` | 已暂停或配置无效（`message` 给出原因） |
 | `Paused` | `True` / `False` | 与 `spec.paused` 一致 |
 | `OverlapDetected` | `True` | 与其他策略重叠，同一资源会被重复计量；伴随 `Warning` 事件 `OverlappingMeters` |
+| `ExportConfigured` | `True` / `False` | 导出 Sink 配置与凭据校验状态（`SinksReady` / `InvalidSinkConfig`） |
 | `DryRun` | `True` | 策略处于 `spec.dryRun=true` 预演模式，不落盘账本、不触发外部导出 |
-| `GatewayAvailable` | `False` | 策略选择了 `Gateway` 但集群未安装 Gateway API CRD 或缺少只读 RBAC |
+| `VolumeSnapshotAvailable` | `False` | 策略显式选择了 `VolumeSnapshot` 但集群未安装快照 CRD 或缺少只读 RBAC |
+| `GatewayAvailable` | `False` | 策略显式选择了 `Gateway` 但集群未安装 Gateway API CRD 或缺少只读 RBAC |
 
 ## 2. ResourceUsage（`Namespaced` 作用域，简称 `rusage`）
 
@@ -238,26 +242,28 @@ spec:
 |---|---|
 | `spec.meterRef` | 所属 `ResourceMeter` 名称 |
 | `spec.clusterName` | 来源集群（`--cluster-name`） |
-| `spec.resourceRef` | 被计量资源 `apiVersion`/`kind`/`name`/`uid` |
-| `spec.workloadRef` | 递归解析 `ownerReferences` 得到的顶层根负载（无属主时为资源自身） |
-| `spec.ownerChain` | 资源与根负载之间的中间控制器链 |
+| `spec.resourceRef` | 被计量资源引用（`spec.resourceRef.apiVersion`、`spec.resourceRef.kind`、`spec.resourceRef.name`、`spec.resourceRef.uid`） |
+| `spec.workloadRef` | 递归解析 `ownerReferences` 得到的顶层根负载（`spec.workloadRef.apiVersion`、`spec.workloadRef.kind`、`spec.workloadRef.name`、`spec.workloadRef.uid`，无属主时为资源自身） |
+| `spec.ownerChain` | 资源与根负载之间的中间控制器链（`spec.ownerChain[].apiVersion`、`spec.ownerChain[].kind`、`spec.ownerChain[].name`、`spec.ownerChain[].uid`） |
 | `spec.windowStart` / `spec.windowEnd` | 对齐 UTC 窗口 `[start, end)` |
 | `status.requests` | 窗口内最后一段有效请求配额 |
+| `status.usage` | 无损资源·秒总量对象 |
 | `status.usage.cpuMilliCoreSeconds` | CPU 毫核·秒 |
 | `status.usage.memoryByteSeconds` | 内存字节·秒 |
 | `status.usage.ephemeralStorageByteSeconds` | 临时存储字节·秒 |
 | `status.usage.storageByteSeconds` | PVC 持久存储字节·秒 |
 | `status.usage.snapshotStorageByteSeconds` | VolumeSnapshot 存储字节·秒 |
-| `status.usage.extendedSeconds` | 扩展资源单位·秒（`nvidia.com/gpu`、`rdma/hca`、`dra.resource.k8s.io/*`、`service.k8s.io/loadbalancer` 等） |
+| `status.usage.extendedSeconds` | 扩展资源单位·秒（`nvidia.com/gpu`、`rdma/hca`、`dra.resource.k8s.io/*`、`service.k8s.io/loadbalancer`、`gateway.networking.k8s.io/gateway` 等） |
+| `status.observedPeak` | 可选实际资源使用峰值伴生观测（开启 `--enable-peak-usage-observation` 时写入，纯参考信息，不影响确定性 `requests` 积分：`status.observedPeak.cpuMillicores`、`status.observedPeak.memoryBytes`、`status.observedPeak.sampleCount`） |
 | `status.activeSeconds` | 窗口内实际计量的秒数 |
-| `status.activeRange` | `startTime`、`endTime`、`lastSampleTime`（积分水位线） |
+| `status.activeRange` | 活跃区间与水位线（`status.activeRange.startTime`、`status.activeRange.endTime`、`status.activeRange.lastSampleTime`） |
 | `status.dimensions` | 按 `spec.dimensions` 提取的维度 |
 | `status.windowClosed` | 是否已封账 |
 | `status.exported` / `status.exportedAt` | 是否已成功导出到全部 Sink 及时间 |
 | `status.exportedSinks` | 已成功导出的 Sink 列表（逐 Sink 进度，重试只补发未成功的 Sink） |
 | `status.exportAttempts` / `status.lastExportError` | 导出重试次数与最近错误（≤256 字符） |
 | `status.lastUpdateTime` | 最近更新时间 |
-| `status.conditions` | 见 [Condition 状态机](#4-condition-状态机) |
+| `status.conditions` | 见 [Condition 状态机](#4-condition-状态机)（`status.conditions[].type`、`status.conditions[].status`、`status.conditions[].reason`、`status.conditions[].message`、`status.conditions[].lastTransitionTime`、`status.conditions[].observedGeneration`） |
 
 数值字段均为非负 `int64`，算术采用饱和运算：溢出时钳制在 `int64` 最大值并递增 `metering_usage_saturated_total`，绝不回绕为负数。
 
@@ -268,13 +274,14 @@ spec:
 | `spec.meterRef` / `spec.clusterName` | 所属策略与来源集群 |
 | `spec.windowStart` / `spec.windowEnd` | 对齐 UTC 汇总窗口 |
 | `spec.groupBy` | 生成该汇总所用的分组键（空表示按 Namespace 汇总） |
-| `spec.workloadRef` | 按 `Workload` 分组时的根负载 |
+| `spec.workloadRef` | 按 `Workload` 分组时的根负载（`spec.workloadRef.apiVersion`、`spec.workloadRef.kind`、`spec.workloadRef.name`、`spec.workloadRef.uid`） |
 | `spec.resourceKind` | 按 `ResourceKind` 分组时的资源类型 |
+| `spec.groupByDimensions` | 按 `rollup.groupByDimensions` 分组时的维度键值（超限折叠为 `_overflow`） |
 | `spec.dimensions` | 按 `rollup.dimensionKeys` 保留的共享维度 |
-| `status.recordCount` | 已汇入的明细窗口数 |
-| `status.activeSeconds` / `status.usage` | 汇总的活跃秒数与资源·秒 |
+| `status.recordCount` | 已汇入的明细窗口数（饱和累加防溢出） |
+| `status.activeSeconds` / `status.usage` | 汇总的活跃秒数与资源·秒（子字段同 `ResourceUsage`：`status.usage.cpuMilliCoreSeconds`、`status.usage.memoryByteSeconds`、`status.usage.ephemeralStorageByteSeconds`、`status.usage.storageByteSeconds`、`status.usage.snapshotStorageByteSeconds`、`status.usage.extendedSeconds`） |
 | `status.sealedThrough` | 已折叠进本汇总的最新计量窗口边界；早于或等于该时刻的封账不会重复累加（幂等） |
-| `status.windowClosed` / `exported` / `exportedAt` / `exportedSinks` / `exportAttempts` / `lastExportError` / `lastUpdateTime` / `conditions` | 同 `ResourceUsage` |
+| `status.windowClosed` / `status.exported` / `status.exportedAt` / `status.exportedSinks` / `status.exportAttempts` / `status.lastExportError` / `status.lastUpdateTime` / `status.conditions` | 同 `ResourceUsage` |
 
 汇总在墙钟越过汇总窗口结束边界、且本窗口所有计量窗口均已封账（`sealedThrough >= windowEnd`）时封账。
 
@@ -317,6 +324,7 @@ spec:
 | `metering.scclabs.dev/window-start` / `metering.scclabs.dev/window-end` | 两类账本 | UTC 窗口边界（`YYYYMMDDHHmm`） |
 | `metering.scclabs.dev/window-closed` | 两类账本 | `"true"` 表示已封账 |
 | `metering.scclabs.dev/exported` | 两类账本 | `"true"` 表示已导出 |
+| `metering.scclabs.dev/shard` | 两类账本 | 负责计量与封账该记录的分片序号（`0..S-1`），用于重启检查点恢复与后台 GC 的服务端分片过滤 |
 
 后台 GC 使用 `window-closed`、`exported` 与 `window-end` 标签做服务端分页筛选（`PartialObjectMetadata`，每页 500）。
 
@@ -330,10 +338,11 @@ spec:
 | `ResourceMeter.spec` | `ledgerMode: SummaryOnly` 要求 `rollup.enabled`；`ledgerMode: StreamOnly` 要求至少一个 Sink |
 | `retentionPeriod` / `rollup.retentionPeriod` / `exportMaxHoldPeriod` | 非负 |
 | `spec.export.webhook.url` | `https://` 或 `http://` 方案 |
-| `spec.export.webhook.headers` | 凭据、路由与云元数据请求头黑名单 |
+| `spec.export.webhook.headers` / `spec.export.otlp.headers` | 凭据、路由、协议帧与云元数据请求头黑名单（与运行时校验完全一致） |
+| `spec.export` | 顶层单 Sink 简写与 `spec.export.sinks[].name` 禁止重名碰撞 |
 | `spec.export.s3` | `secretRef` 必填 |
 | 账本 `spec` | 整体不可变（`self == oldSelf`），且 `windowEnd > windowStart` |
-| 账本 `status` | `windowClosed` 不可由 `true` 回退；封账后 `usage`、`activeSeconds` 冻结；`usage` 各分量、`activeSeconds`、`recordCount` 单调不减 |
+| 账本 `status` | `windowClosed` 不可由 `true` 回退；封账后 `usage`、`activeSeconds` 冻结；`usage` 各分量（含 `extendedSeconds[*]`）、`activeSeconds`、`recordCount` 单调不减 |
 
 在此之上，默认开启的 `ValidatingAdmissionPolicy`（Kubernetes 1.30+）仅允许控制器 ServiceAccount、`exemptUsers` 与 `exemptGroups`（默认 `system:masters`）创建、修改、删除账本及其 `/status`；Namespace 控制器在删除 Namespace 时的级联删除不受影响。
 

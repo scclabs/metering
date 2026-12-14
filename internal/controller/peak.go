@@ -25,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
 var podMetricsListGVK = schema.GroupVersionKind{
@@ -82,14 +84,14 @@ func (m *Metering) samplePodPeaks(ctx context.Context) bool {
 		for i := range list.Items {
 			pm := &list.Items[i]
 			ns := pm.GetNamespace()
-			if !m.ownsNamespace(ns) {
+			name := pm.GetName()
+			if !m.ownsObject(meteringv1alpha1.MeteredKindPod, ns, name) {
 				continue
 			}
 			cpuMilli, memBytes := extractPodMetricsTotals(pm.Object)
 			if cpuMilli <= 0 && memBytes <= 0 {
 				continue
 			}
-			name := pm.GetName()
 			for _, s := range states {
 				s.engine.RecordPeakByName(ns, name, cpuMilli, memBytes)
 			}

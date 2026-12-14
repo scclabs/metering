@@ -11,14 +11,16 @@ spec:
   windowDuration: 1h
   ledgerMode: SummaryOnly
   export:
-    s3:
-      endpoint: https://minio.example.org
-      bucket: metering
-      prefix: clusters/prod
-      usePathStyle: true
-      compression: gzip
-      secretRef:
-        name: metering-s3-credentials
+    sinks:
+      - name: primary-s3
+        s3:
+          endpoint: https://minio.example.org
+          bucket: metering
+          prefix: clusters/prod
+          usePathStyle: true
+          compression: gzip
+          secretRef:
+            name: metering-s3-credentials
     includeSummaries: true
   rollup:
     enabled: true

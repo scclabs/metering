@@ -21,8 +21,6 @@ package exporter
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -96,27 +94,35 @@ type UsageQuantities struct {
 	ExtendedSeconds             map[string]int64 `json:"extendedSeconds,omitempty"`
 }
 
+// ObservedPeakUsage holds optional observed actual CPU/Memory utilization peaks within a window.
+type ObservedPeakUsage struct {
+	CPUMillicores int64 `json:"cpuMillicores,omitempty"`
+	MemoryBytes   int64 `json:"memoryBytes,omitempty"`
+	SampleCount   int32 `json:"sampleCount,omitempty"`
+}
+
 // ExportRecord represents a sealed ResourceUsage or ResourceUsageSummary record ready for export.
 type ExportRecord struct {
-	RecordType    string            `json:"recordType"`
-	UID           string            `json:"uid,omitempty"`
-	Name          string            `json:"name"`
-	Namespace     string            `json:"namespace"`
-	ClusterName   string            `json:"clusterName,omitempty"`
-	MeterRef      string            `json:"meterRef"`
-	ResourceRef   ObjectReference   `json:"resourceRef,omitzero"`
-	WorkloadRef   ObjectReference   `json:"workloadRef,omitzero"`
-	OwnerChain    []ObjectReference `json:"ownerChain,omitempty"`
-	WindowStart   time.Time         `json:"windowStart"`
-	WindowEnd     time.Time         `json:"windowEnd"`
-	ActiveStart   *time.Time        `json:"activeStart,omitempty"`
-	ActiveEnd     *time.Time        `json:"activeEnd,omitempty"`
-	ActiveSeconds int64             `json:"activeSeconds"`
-	Requests      map[string]string `json:"requests,omitempty"`
-	RecordCount   int32             `json:"recordCount,omitempty"`
-	Usage         UsageQuantities   `json:"usage"`
-	Dimensions    map[string]string `json:"dimensions,omitempty"`
-	ExportedAt    time.Time         `json:"exportedAt"`
+	RecordType    string             `json:"recordType"`
+	UID           string             `json:"uid,omitempty"`
+	Name          string             `json:"name"`
+	Namespace     string             `json:"namespace"`
+	ClusterName   string             `json:"clusterName,omitempty"`
+	MeterRef      string             `json:"meterRef"`
+	ResourceRef   ObjectReference    `json:"resourceRef,omitzero"`
+	WorkloadRef   ObjectReference    `json:"workloadRef,omitzero"`
+	OwnerChain    []ObjectReference  `json:"ownerChain,omitempty"`
+	WindowStart   time.Time          `json:"windowStart"`
+	WindowEnd     time.Time          `json:"windowEnd"`
+	ActiveStart   *time.Time         `json:"activeStart,omitempty"`
+	ActiveEnd     *time.Time         `json:"activeEnd,omitempty"`
+	ActiveSeconds int64              `json:"activeSeconds"`
+	Requests      map[string]string  `json:"requests,omitempty"`
+	RecordCount   int32              `json:"recordCount,omitempty"`
+	Usage         UsageQuantities    `json:"usage"`
+	ObservedPeak  *ObservedPeakUsage `json:"observedPeak,omitempty"`
+	Dimensions    map[string]string  `json:"dimensions,omitempty"`
+	ExportedAt    time.Time          `json:"exportedAt"`
 }
 
 // CloudEvent models a CloudEvents v1.0 structured JSON envelope wrapping an ExportRecord.
@@ -184,24 +190,21 @@ func FormatRecord(format string, rec ExportRecord) ([]byte, string, error) {
 
 	switch norm {
 	case FormatJSON:
-		raw, err := json.Marshal(rec)
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal json record: %w", err)
-		}
-		return raw, ContentTypeJSON, nil
+		return rec.AppendJSON(make([]byte, 0, 384)), ContentTypeJSON, nil
 	case FormatCloudEvents:
-		raw, err := json.Marshal(BuildCloudEvent(rec))
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal cloudevent record: %w", err)
-		}
-		return raw, ContentTypeCloudEvents, nil
+		return BuildCloudEvent(rec).AppendJSON(make([]byte, 0, 512)), ContentTypeCloudEvents, nil
 	case FormatFOCUS:
 		rows := BuildFOCUSRows(rec)
-		raw, err := json.Marshal(rows)
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal focus rows: %w", err)
+		dst := make([]byte, 0, max(2, len(rows)*256))
+		dst = append(dst, '[')
+		for i := range rows {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = rows[i].AppendJSON(dst)
 		}
-		return raw, ContentTypeJSON, nil
+		dst = append(dst, ']')
+		return dst, ContentTypeJSON, nil
 	default:
 		return nil, "", unsupportedFormatError(format)
 	}
@@ -219,31 +222,42 @@ func FormatBatch(format string, recs []ExportRecord) ([]byte, string, error) {
 		if len(recs) == 0 {
 			return []byte("[]"), ContentTypeJSON, nil
 		}
-		raw, err := json.Marshal(recs)
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal json batch: %w", err)
+		dst := make([]byte, 0, len(recs)*384+2)
+		dst = append(dst, '[')
+		for i := range recs {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = recs[i].AppendJSON(dst)
 		}
-		return raw, ContentTypeJSON, nil
+		dst = append(dst, ']')
+		return dst, ContentTypeJSON, nil
 	case FormatCloudEvents:
-		events := make([]CloudEvent, 0, len(recs))
-		for _, rec := range recs {
-			events = append(events, BuildCloudEvent(rec))
+		dst := make([]byte, 0, len(recs)*512+2)
+		dst = append(dst, '[')
+		for i := range recs {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = BuildCloudEvent(recs[i]).AppendJSON(dst)
 		}
-		raw, err := json.Marshal(events)
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal cloudevents batch: %w", err)
-		}
-		return raw, ContentTypeCloudEventsBatch, nil
+		dst = append(dst, ']')
+		return dst, ContentTypeCloudEventsBatch, nil
 	case FormatFOCUS:
-		rows := make([]FOCUSRow, 0, len(recs))
-		for _, rec := range recs {
-			rows = append(rows, BuildFOCUSRows(rec)...)
+		dst := make([]byte, 0, len(recs)*256+2)
+		dst = append(dst, '[')
+		written := 0
+		for i := range recs {
+			for _, row := range BuildFOCUSRows(recs[i]) {
+				if written > 0 {
+					dst = append(dst, ',')
+				}
+				dst = row.AppendJSON(dst)
+				written++
+			}
 		}
-		raw, err := json.Marshal(rows)
-		if err != nil {
-			return nil, "", fmt.Errorf("marshal focus batch: %w", err)
-		}
-		return raw, ContentTypeJSON, nil
+		dst = append(dst, ']')
+		return dst, ContentTypeJSON, nil
 	case FormatParquet:
 		raw, err := EncodeParquet(recs, "zstd")
 		if err != nil {
@@ -269,40 +283,27 @@ func FormatJSONL(format string, recs []ExportRecord) ([]byte, error) {
 		return nil, err
 	}
 
-	var buf bytes.Buffer
+	dst := make([]byte, 0, len(recs)*384)
 	switch norm {
 	case FormatJSON:
-		for _, rec := range recs {
-			if err := appendJSONLine(&buf, rec); err != nil {
-				return nil, err
-			}
+		for i := range recs {
+			dst = recs[i].AppendJSON(dst)
+			dst = append(dst, '\n')
 		}
 	case FormatCloudEvents:
-		for _, rec := range recs {
-			if err := appendJSONLine(&buf, BuildCloudEvent(rec)); err != nil {
-				return nil, err
-			}
+		for i := range recs {
+			dst = BuildCloudEvent(recs[i]).AppendJSON(dst)
+			dst = append(dst, '\n')
 		}
 	case FormatFOCUS:
-		for _, rec := range recs {
-			for _, row := range BuildFOCUSRows(rec) {
-				if err := appendJSONLine(&buf, row); err != nil {
-					return nil, err
-				}
+		for i := range recs {
+			for _, row := range BuildFOCUSRows(recs[i]) {
+				dst = row.AppendJSON(dst)
+				dst = append(dst, '\n')
 			}
 		}
 	}
-	return buf.Bytes(), nil
-}
-
-func appendJSONLine(buf *bytes.Buffer, item any) error {
-	raw, err := json.Marshal(item)
-	if err != nil {
-		return fmt.Errorf("marshal jsonl item: %w", err)
-	}
-	buf.Write(raw)
-	buf.WriteByte('\n')
-	return nil
+	return dst, nil
 }
 
 // BuildCloudEvent wraps an ExportRecord in a CloudEvents v1.0 envelope.
@@ -544,32 +545,28 @@ func isHex(s string) bool {
 	return true
 }
 
-// encodeElements encodes the JSON elements produced by rec in format (one record, one CloudEvent,
-// or zero or more FOCUS rows) into buf through enc (which must write to buf), separated by commas.
-// It returns the number of elements written.
-func encodeElements(enc *json.Encoder, buf *bytes.Buffer, format string, rec ExportRecord) (int, error) {
-	encode := func(item any) error {
-		if err := enc.Encode(item); err != nil {
-			return fmt.Errorf("marshal %s element: %w", format, err)
-		}
-		return nil
-	}
+// appendElements appends the JSON elements produced by rec in format into buf, separated by commas.
+// It returns the number of elements written with zero reflection allocations.
+func appendElements(buf *bytes.Buffer, format string, rec ExportRecord) int {
 	switch format {
 	case FormatCloudEvents:
-		return 1, encode(BuildCloudEvent(rec))
+		raw := BuildCloudEvent(rec).AppendJSON(buf.AvailableBuffer())
+		_, _ = buf.Write(raw)
+		return 1
 	case FormatFOCUS:
 		rows := BuildFOCUSRows(rec)
-		for i, row := range rows {
+		for i := range rows {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if err := encode(row); err != nil {
-				return i, err
-			}
+			raw := rows[i].AppendJSON(buf.AvailableBuffer())
+			_, _ = buf.Write(raw)
 		}
-		return len(rows), nil
+		return len(rows)
 	default:
-		return 1, encode(rec)
+		raw := rec.AppendJSON(buf.AvailableBuffer())
+		_, _ = buf.Write(raw)
+		return 1
 	}
 }
 
@@ -586,39 +583,35 @@ type encodedSegment struct {
 
 // encodeSegments encodes records in format, splitting large batches across up to GOMAXPROCS
 // goroutines. Segment order matches record order. Callers must releaseSegments the result.
-func encodeSegments(format string, records []ExportRecord) ([]encodedSegment, error) {
+func encodeSegments(format string, records []ExportRecord) []encodedSegment {
 	workers := max(1, min(runtime.GOMAXPROCS(0), len(records)/minRecordsPerEncoder))
 	segments := make([]encodedSegment, workers)
-	errs := make([]error, workers)
 	per := (len(records) + workers - 1) / workers
 	var wg sync.WaitGroup
 	for w := range workers {
 		lo, hi := min(w*per, len(records)), min((w+1)*per, len(records))
 		wg.Go(func() {
-			segments[w], errs[w] = encodeSegment(format, records[lo:hi])
+			segments[w] = encodeSegment(format, records[lo:hi])
 		})
 	}
 	wg.Wait()
-	return segments, errors.Join(errs...)
+	return segments
 }
 
-func encodeSegment(format string, records []ExportRecord) (encodedSegment, error) {
+func encodeSegment(format string, records []ExportRecord) encodedSegment {
 	seg := encodedSegment{
 		buf:   chunkBufferPool.Get().(*bytes.Buffer),
 		ends:  make([]int, 0, len(records)),
 		items: make([]int, 0, len(records)),
 	}
 	seg.buf.Reset()
-	enc := json.NewEncoder(seg.buf)
-	for _, rec := range records {
-		n, err := encodeElements(enc, seg.buf, format, rec)
-		if err != nil {
-			return seg, err
-		}
+	seg.buf.Grow(len(records) * 320)
+	for i := range records {
+		n := appendElements(seg.buf, format, records[i])
 		seg.ends = append(seg.ends, seg.buf.Len())
 		seg.items = append(seg.items, n)
 	}
-	return seg, nil
+	return seg
 }
 
 func releaseSegments(segments []encodedSegment) {

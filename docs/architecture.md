@@ -30,7 +30,7 @@ Informer（白名单投影缓存：Pod / PVC / Service / Node / ResourceQuota / 
 ## 1. 事件驱动的分段常量积分引擎
 
 - **零中途写入**：窗口内的用量只存在于内存槽位中，窗口内对 etcd 的写入为零。资源的有效配额在两次事件之间恒定，因此用量 = Σ(配额 × 区间秒数)，积分只在事件发生和窗口边界时计算，不需要周期轮询。
-- **槽位引擎**：每个 `ResourceMeter` 拥有一个槽位数组，槽位为定长、无指针结构（GC 无需扫描），Namespace、Workload、维度等字符串经驻留表去重存储；时间统一在整数秒网格上计算，结果可复现。
+- **槽位引擎**：每个 `ResourceMeter` 拥有一个槽位数组，槽位为 88 字节定长无指针结构（`[16]byte` `UIDKey` 索引，`noscan` 零 GC 扫描），Namespace、Workload、维度等字符串经驻留表与双代有界缓存去重存储；时间统一在整数秒网格上计算，结果可复现。
 - **多段累积**：窗口内发生配额变化（KEP-753 原地扩缩容、PVC 扩容、LoadBalancer 变更、资源不再匹配选择器等）时，先按旧配额结算前一段，再以新配额开始新的一段。存在多段累积的槽位会以未封账（`windowClosed=false`）`ResourceUsage` 检查点落盘，供重启恢复。
 - **饱和算术**：资源·秒乘法与累加采用饱和运算，溢出时钳制在 `int64` 最大值并递增 `metering_usage_saturated_total`，绝不回绕为负数。
 
@@ -52,7 +52,7 @@ Informer（白名单投影缓存：Pod / PVC / Service / Node / ResourceQuota / 
 - **检查点恢复**：启动时先恢复未封账检查点，再对存活对象从 `max(资源起点, 本分片 settledWindowEnd)` 开始积分。
 - **不回补**：绝不回补早于 `status.shards[i].settledWindowEnd` 或策略 `creationTimestamp` 的用量，避免时钟偏移或长时间停机后一次性回补大量历史窗口。
 - **优雅停机**：一个感知选主的 Runnable 在**释放租约之前**刷写全部检查点，保证接任实例从一致状态继续。
-- **水平分片**：`--shard-total=S`、`--shard-index=i`（`-1` 从 `POD_NAME` 的 StatefulSet 序号解析）。分片 `i` 只处理满足 `fnv1a64(ns) % S == i` 的 Namespace，`Node` 按其 `tenantNamespaceLabel` 指向的 Namespace 归属。每个分片使用独立租约 `metering.scclabs.dev-shard-<i>`，并只更新 `ResourceMeter.status.shards[]` 中自己的条目。
+- **水平分片与超大租户子分片**：`--shard-total=S`、`--shard-index=i`（`-1` 从 `POD_NAME` 的 StatefulSet 序号解析）。默认分片 `i` 只处理满足 `fnv1a64(ns) % S == i` 的 Namespace，`Node` 按其 `tenantNamespaceLabel` 指向的 Namespace 归属；对 `--subshard-namespaces` 指定的超大租户 Namespace，按 `fnv1a64(ns/kind/name) % S == i` 在对象粒度跨全部分片打散。非本分片归属的对象在 Informer Transform 阶段即裁剪为空壳以节省内存。每个分片使用独立租约 `metering.scclabs.dev-shard-<i>`，在账本上标记 `metering.scclabs.dev/shard=<i>`，并只更新 `ResourceMeter.status.shards[]` 中自己的条目。
 
 ## 4. 缓存与 API 负载
 
@@ -64,7 +64,7 @@ Informer（白名单投影缓存：Pod / PVC / Service / Node / ResourceQuota / 
 
 - **异步有界队列**：封账记录进入有界内存队列，按微批（默认 5,000 条，上限 10,000）或每 2s 刷出发送；队列满时丢弃并计数 `metering_export_dropped_total`，被丢弃的记录仍在账本中，由后台循环补发（`StreamOnly` 模式下需关注此指标）。
 - **逐 Sink 进度**：账本 `status.exportedSinks` 记录已成功的 Sink，重试只补发失败的 Sink；全部成功后置 `status.exported=true` 与标签 `metering.scclabs.dev/exported=true`，Condition `Exported` 置为 `ExportSucceeded`。
-- **Sink 与格式**：Webhook（Bearer / HMAC 签名）、S3 兼容对象存储（原生 SigV4，可选 gzip）、File（`--export-file-root` 沙箱）；格式 `json`、`cloudevents`、`focus`（纯用量行，无任何单价字段）。S3 与 File 的对象路径由记录内容确定，重试幂等覆盖。
+- **Sink 与格式**：Webhook（Bearer / HMAC 签名）、S3 兼容对象存储（原生 SigV4）、File（`--export-file-root` 沙箱，按分区微批单次 `fsync` 原子落盘）、OTLP/HTTP Logs 与可选独立插件 Kafka；零反射编码支持 `json`、`cloudevents`、`focus`（纯用量行，无任何单价字段）、`parquet`（独立插件）与防公式注入 `csv`。S3 与 File 的对象路径及 `WindowManifest` 对账回执路径由窗口与记录内容唯一确定，重试幂等覆盖。
 - **出口安全**：SSRF 拨号校验、仅 HTTPS（可显式放行 HTTP）、请求头黑名单，详见 [deployment.md](deployment.md#安全模型)。
 
 ## 6. 后台循环：导出重试与 TTL 清理
@@ -90,6 +90,7 @@ Informer（白名单投影缓存：Pod / PVC / Service / Node / ResourceQuota / 
 | `PersistentVolumeClaim` | `ClaimBound`（`WaitForFirstConsumer` 以实际绑定时刻为起点） | 优先 `status.capacity.storage`，回退 `spec.resources.requests.storage` |
 | `VolumeSnapshot` | `status.readyToUse == true` | `status.restoreSize`（需安装快照 CRD 且开启 `rbac.features.snapshots`） |
 | `Service` | `type: LoadBalancer` 且已分配 ingress | `service.k8s.io/loadbalancer: 1` |
+| `Gateway` | `Programmed=True` 或已分配 `status.addresses` | `gateway.networking.k8s.io/gateway: 1`（需安装 Gateway API CRD 且开启 `rbac.features.gatewayApi`） |
 | `Node` | 匹配 `nodeMetering.nodeSelector` 且带租户标签 | `status.allocatable`，记账到租户 Namespace |
 | `ResourceQuota` | 存在 `status.hard` | `requests.*` 承诺容量（忽略 `pods`、`count/*`、`limits.*`） |
 

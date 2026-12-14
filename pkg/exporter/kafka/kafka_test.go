@@ -32,11 +32,21 @@ func TestKafkaSinkBuildAndSecurity(t *testing.T) {
 		return exporter.Credentials{SASLUsername: "u", SASLPassword: "p"}, nil
 	}
 
-	// Bad broker without port must fail.
+	// Bad broker without port must fail (even when TLS=true).
 	if _, err := exporter.BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
-		Kafka: &meteringv1alpha1.KafkaSinkSpec{Brokers: []string{"invalid-broker"}, Topic: testTopic},
+		Kafka: &meteringv1alpha1.KafkaSinkSpec{Brokers: []string{"invalid-broker"}, Topic: testTopic, TLS: true},
 	}, resolver, strictPolicy); err == nil {
 		t.Fatalf("expected error for broker without port")
+	}
+
+	// SEC-03: Cleartext Kafka (even with SASL=NONE) without tls=true and without AllowInsecureHTTP must be refused.
+	if _, err := exporter.BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
+		Kafka: &meteringv1alpha1.KafkaSinkSpec{
+			Brokers: []string{"127.0.0.1:9092"},
+			Topic:   testTopic,
+		},
+	}, resolver, strictPolicy); err == nil {
+		t.Fatalf("expected error for cleartext kafka without TLS")
 	}
 
 	// SEC-01: SASL over cleartext TCP without tls=true and without AllowInsecureHTTP must be refused.
@@ -64,6 +74,15 @@ func TestKafkaSinkBuildAndSecurity(t *testing.T) {
 	}, resolver, strictPolicy)
 	if err != nil || len(sinks) != 1 || sinks[0].Name() != exporter.SinkKafka {
 		t.Fatalf("BuildSinks(Kafka): err=%v sinks=%v", err, sinks)
+	}
+	// SEC-03: Dialing 127.0.0.1 without AllowCIDRs must be blocked by policy.DialControl SSRF guard.
+	if expErr := sinks[0].Export(context.Background(), []exporter.ExportRecord{{
+		RecordType: exporter.RecordTypeUsage, UID: "u1", Name: "r1", Namespace: "ns1", MeterRef: "m1",
+	}}); expErr == nil {
+		t.Fatalf("expected loopback Kafka broker to be blocked by SSRF DialControl")
+	}
+	if _, ok := exporter.SupportsManifest(sinks[0]); ok {
+		t.Fatalf("Kafka sink must not report ManifestSink capability")
 	}
 	if c, ok := sinks[0].(interface{ Close() }); ok {
 		c.Close()

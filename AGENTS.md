@@ -21,8 +21,11 @@ cmd/
   kubectl-metering/main.go        # kubectl-metering CLI 入口
 internal/controller/              # ResourceMeter 事件驱动计量、封账落盘、导出重试与 TTL 清理
 internal/consistency/             # 代码 / 文档 / Chart / CRD 一致性门禁测试（make verify-consistency）
-pkg/metering/                     # 槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、维度、饱和算术与指标
-pkg/exporter/                     # 导出记录转换、JSON/CloudEvents/FOCUS 格式、Webhook/S3/File Sink 与出口安全策略
+pkg/metering/                     # 槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、选择器、维度与饱和算术（零 controller-runtime / prometheus 依赖）
+pkg/metering/prommetrics/         # 惰性实时 Prometheus 用量采集器与控制器监控指标
+pkg/exporter/                     # 纯 Go 标准库导出核心：零反射 JSON/CloudEvents/FOCUS/CSV 格式、Webhook/S3/File/OTLP Sink、WAL 与出口安全策略
+pkg/exporter/parquet/             # 可选 Parquet 列式编码独立子包
+pkg/exporter/kafka/               # 可选 Kafka 流式导出独立子包
 pkg/cli/                          # kubectl-metering 子命令（仅依赖 client-go REST 与标准库 flag）
 config/
   crd/bases/                      # 自动生成的 CRD（严禁手动编辑）

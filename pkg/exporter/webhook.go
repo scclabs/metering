@@ -65,11 +65,8 @@ func (w *WebhookSink) Name() string { return SinkWebhook }
 
 // Export encodes records (in parallel for large batches) into bounded chunks and POSTs each chunk.
 func (w *WebhookSink) Export(ctx context.Context, records []ExportRecord) error {
-	segments, err := encodeSegments(w.format, records)
+	segments := encodeSegments(w.format, records)
 	defer releaseSegments(segments)
-	if err != nil {
-		return &ExportError{Sink: SinkWebhook, Class: ClassEncode, Detail: err.Error()}
-	}
 
 	buf := chunkBufferPool.Get().(*bytes.Buffer) // '[' + comma separated elements
 	defer chunkBufferPool.Put(buf)

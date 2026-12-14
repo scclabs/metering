@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/parquet"
 )
 
 const (
@@ -110,7 +111,7 @@ func newRecordWriter(w io.Writer, format, compression string) (recordWriter, err
 	case exporter.FormatJSON:
 		return &jsonArrayWriter{w: w}, nil
 	case formatParquet:
-		return &parquetRecordWriter{sw: exporter.NewParquetStreamWriter(w, compression)}, nil
+		return &parquetRecordWriter{sw: parquet.NewStreamWriter(w, compression)}, nil
 	case formatCSV:
 		cw := newSafeCSVWriter(w)
 		if err := cw.Write(exportCSVHeader()); err != nil {
@@ -124,7 +125,7 @@ func newRecordWriter(w io.Writer, format, compression string) (recordWriter, err
 }
 
 type parquetRecordWriter struct {
-	sw *exporter.ParquetStreamWriter
+	sw *parquet.StreamWriter
 }
 
 func (p *parquetRecordWriter) write(rec exporter.ExportRecord) error {

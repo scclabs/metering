@@ -17,7 +17,6 @@ limitations under the License.
 package exporter
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -31,8 +30,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/parquet-go/parquet-go"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
@@ -61,32 +58,21 @@ func sampleExportRecord(uid, ns, recordType string) ExportRecord {
 	}
 }
 
-// F1: Parquet and CSV encoding + S3/File sink delivery.
-func TestParquetAndCSVEncodeAndSinks(t *testing.T) {
+// F1: CSV encoding (with formula-injection escaping) + File sink delivery (Parquet covered in pkg/exporter/parquet).
+func TestCSVEncodeFormulaEscapingAndFileSink(t *testing.T) {
 	rec := sampleExportRecord("uid-1", "team-ai", RecordTypeUsage)
+	rec.ObservedPeak = &ObservedPeakUsage{CPUMillicores: 1500, MemoryBytes: 512 << 20, SampleCount: 4}
 
-	for _, codec := range []string{"zstd", "snappy", codecGzip, "none"} {
-		raw, err := EncodeParquet([]ExportRecord{rec}, codec)
-		if err != nil {
-			t.Fatalf("EncodeParquet(%s): %v", codec, err)
-		}
-		if len(raw) == 0 {
-			t.Fatalf("EncodeParquet(%s): empty output", codec)
-		}
-		f, err := parquet.OpenFile(bytes.NewReader(raw), int64(len(raw)))
-		if err != nil {
-			t.Fatalf("parquet.OpenFile(%s): %v", codec, err)
-		}
-		rows, err := parquet.Read[ParquetRow](bytes.NewReader(raw), int64(len(raw)))
-		if err != nil {
-			t.Fatalf("parquet.Read(%s): %v", codec, err)
-		}
-		if f.NumRows() != 3 || len(rows) != 3 {
-			t.Fatalf("codec %s: got %d rows, want 3 (cpu, memory, nvidia.com/gpu)", codec, len(rows))
-		}
-		if rows[0].ClusterName != "prod-east" || rows[0].Namespace != "team-ai" {
-			t.Fatalf("unexpected row metadata: %+v", rows[0])
-		}
+	rawJSON, _, err := FormatRecord(FormatJSON, rec)
+	if err != nil {
+		t.Fatalf("FormatRecord: %v", err)
+	}
+	var roundTrip ExportRecord
+	if err := json.Unmarshal(rawJSON, &roundTrip); err != nil {
+		t.Fatalf("Unmarshal(AppendJSON): %v\n%s", err, string(rawJSON))
+	}
+	if roundTrip.ObservedPeak == nil || roundTrip.ObservedPeak.CPUMillicores != 1500 {
+		t.Fatalf("expected ObservedPeak preserved in ExportRecord JSON, got %+v", roundTrip.ObservedPeak)
 	}
 
 	csvRaw, err := EncodeCSV([]ExportRecord{rec})
@@ -97,21 +83,52 @@ func TestParquetAndCSVEncodeAndSinks(t *testing.T) {
 		t.Fatalf("unexpected csv payload: %s", string(csvRaw))
 	}
 
-	// FileSink writing Parquet and Manifest.
-	tmp := t.TempDir()
-	fs := &FileSink{root: tmp, directory: "exports", format: FormatParquet, compression: "zstd"}
-	if err := fs.Export(context.Background(), []ExportRecord{rec}); err != nil {
-		t.Fatalf("FileSink.Export(parquet): %v", err)
+	// SEC-01: Verify server-side CSV export escapes spreadsheet formula prefixes.
+	evil := rec
+	evil.ResourceRef.Name = "=cmd|' /C calc'!A0"
+	evil.WorkloadRef.Name = "@SUM(A1:A9)"
+	evilCSV, err := EncodeCSV([]ExportRecord{evil})
+	if err != nil {
+		t.Fatalf("EncodeCSV(evil): %v", err)
 	}
-	var foundParquet bool
+	if !strings.Contains(string(evilCSV), "'=cmd|") || !strings.Contains(string(evilCSV), "'@SUM(") {
+		t.Fatalf("expected CSV formula injection cells to be escaped, got:\n%s", string(evilCSV))
+	}
+
+	// FileSink writing CSV and sub-hour non-colliding Manifests (BUG-02).
+	tmp := t.TempDir()
+	fs := &FileSink{root: tmp, directory: "exports", format: FormatCSV, compression: "none"}
+	if err := fs.Export(context.Background(), []ExportRecord{rec}); err != nil {
+		t.Fatalf("FileSink.Export(csv): %v", err)
+	}
+	ws15 := rec.WindowStart.Add(15 * time.Minute)
+	m1 := BuildWindowManifest(
+		"prod-east", "cluster-default", 0, 1, rec.WindowStart, ws15, time.Now(), []ExportRecord{rec},
+	)
+	m2 := BuildWindowManifest(
+		"prod-east", "cluster-default", 0, 1, ws15, ws15.Add(15*time.Minute), time.Now(), []ExportRecord{rec},
+	)
+	if err := fs.ExportManifest(context.Background(), m1); err != nil {
+		t.Fatalf("ExportManifest(m1): %v", err)
+	}
+	if err := fs.ExportManifest(context.Background(), m2); err != nil {
+		t.Fatalf("ExportManifest(m2): %v", err)
+	}
+	var manifestFiles int
+	var foundCSV bool
 	_ = filepath.WalkDir(tmp, func(path string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".parquet") {
-			foundParquet = true
+		if err == nil && !d.IsDir() {
+			if strings.HasSuffix(path, ".csv") {
+				foundCSV = true
+			}
+			if strings.Contains(path, "_manifests") && strings.HasSuffix(path, ".json") {
+				manifestFiles++
+			}
 		}
 		return nil
 	})
-	if !foundParquet {
-		t.Fatalf("expected .parquet file written under %s", tmp)
+	if !foundCSV || manifestFiles != 2 {
+		t.Fatalf("expected .csv and 2 distinct sub-hour manifest files, got csv=%v manifests=%d", foundCSV, manifestFiles)
 	}
 }
 
@@ -140,7 +157,8 @@ func TestWindowManifestBuildAndDeliver(t *testing.T) {
 		t.Fatalf("FileSink.ExportManifest: %v", err)
 	}
 	wantPath := filepath.Join(tmp, "out", "_manifests",
-		"cluster=prod-east", "meter=cluster-meter", "date=2026-05-01", "hour=10", "shard-0-of-2.json")
+		"cluster=prod-east", "meter=cluster-meter", "date=2026-05-01", "hour=10",
+		"window-20260501T100000Z-shard-0-of-2.json")
 	if _, err := os.Stat(wantPath); err != nil {
 		t.Fatalf("expected manifest at %s: %v", wantPath, err)
 	}
@@ -223,6 +241,14 @@ func TestNamedMultiSinksAndSpilloverWAL(t *testing.T) {
 		t.Fatalf("hits = (%d, %d), want (1, 1)", usageHits, summaryHits)
 	}
 
+	// SEC-02: Symlink WAL directory must be rejected.
+	symlinkWAL := filepath.Join(t.TempDir(), "wal-link")
+	if err := os.Symlink(t.TempDir(), symlinkWAL); err == nil {
+		if _, symErr := NewSpilloverWAL(symlinkWAL, 4096, nil); symErr == nil {
+			t.Fatalf("expected symlink spillover WAL directory to be rejected")
+		}
+	}
+
 	// SpilloverWAL FIFO + corruption tolerance + bounded eviction
 	walDir := t.TempDir()
 	wal, err := NewSpilloverWAL(walDir, 4096, nil)
@@ -259,7 +285,7 @@ func TestOTLPAndKafkaSinks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		var reader io.Reader = r.Body
-		if r.Header.Get("Content-Encoding") == codecGzip {
+		if r.Header.Get("Content-Encoding") == "gzip" {
 			gr, err := gzip.NewReader(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -295,5 +321,21 @@ func TestOTLPAndKafkaSinks(t *testing.T) {
 	}
 	if len(gotBody.ResourceLogs) != 1 || len(gotBody.ResourceLogs[0].ScopeLogs[0].LogRecords) != 1 {
 		t.Fatalf("unexpected OTLP payload: %+v", gotBody)
+	}
+
+	// BUG-05: Duplicate sink name collision must be rejected.
+	if _, dupErr := BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
+		OTLP: &meteringv1alpha1.OTLPSinkSpec{Endpoint: srv.URL + "/v1/logs"},
+		Sinks: []meteringv1alpha1.NamedExportSinkSpec{{
+			Name: "otlp",
+			OTLP: &meteringv1alpha1.OTLPSinkSpec{Endpoint: srv.URL + "/v1/logs"},
+		}},
+	}, resolver, pol); dupErr == nil {
+		t.Fatalf("expected duplicate sink name 'otlp' to be rejected")
+	}
+	// BUG-03: OTLP sink wrapped in FilteredSink must NOT falsely report ManifestSink support.
+	wrapped := NewFilteredSink("custom-otlp", sinks[0], []string{RecordTypeUsage})
+	if _, ok := SupportsManifest(wrapped); ok {
+		t.Fatalf("OTLP FilteredSink must not falsely report ManifestSink support")
 	}
 }

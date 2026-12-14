@@ -34,7 +34,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 
 `sharding.shards > 1` 时 Chart 渲染 `StatefulSet`（`replicas = shards`，`podManagementPolicy: Parallel`）与无头 Service `<release>-shards`，并向每个 Pod 传入 `--shard-total=<shards> --shard-index=-1`：控制器从 `POD_NAME` 的 StatefulSet 序号解析自身分片号。分片规则：
 
-- Namespace `ns` 归属分片 `fnv1a64(ns) % shards`，同一租户的全部资源始终由同一分片计量；
+- Namespace `ns` 归属分片 `fnv1a64(ns) % shards`，同一租户的全部资源始终由同一分片计量；对于单 Namespace 承载数十万 Pod 的超大租户，可通过 `sharding.subshardNamespaces`（`--subshard-namespaces`，支持逗号分隔列表或 `"*"`）启用对象级子分片（`fnv1a64(ns/kind/name) % shards`），将该租户资源跨全部分片均匀打散；
 - `Node` 按其 `tenantNamespaceLabel` 指向的 Namespace 归属分片；
 - 每个分片使用独立的选主租约 `metering.scclabs.dev-shard-<i>`，并在 `ResourceMeter.status.shards[]` 中维护各自的 `settledWindowEnd` 与统计；
 - 调整分片数时，各分片在停机前先刷写检查点再释放租约，新拓扑从 `settledWindowEnd` 接续，不重复也不遗漏。
@@ -100,6 +100,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `manager.extraVolumes` | `[]` | 额外卷 |
 | `manager.extraVolumeMounts` | `[]` | 额外挂载 |
 | `sharding.shards` | `1` | 分片数；`>1` 渲染 StatefulSet、无头 Service 并传入 `--shard-total`/`--shard-index=-1` |
+| `sharding.subshardNamespaces` | `""` | `--subshard-namespaces`，逗号分隔的超大租户 Namespace 列表（或 `"*"`），对其下资源按对象粒度跨全部分片一致性哈希打散 |
 | `rbac.features.nodes` | `true` | 授予 `nodes` get/list/watch（Node 计量） |
 | `rbac.features.services` | `true` | 授予 `services` get/list/watch（LoadBalancer 计量） |
 | `rbac.features.quotas` | `true` | 授予 `resourcequotas` get/list/watch（ResourceQuota 计量） |
@@ -144,7 +145,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `grafana.dashboard.annotations` | `{}` | ConfigMap 注解 |
 | `networkPolicy.enabled` | `false` | 创建入口与出口 NetworkPolicy |
 | `networkPolicy.metrics.namespaceSelector` | `matchLabels: {metrics: enabled}` | 允许抓取指标的来源 Namespace |
-| `networkPolicy.apiServer.cidrs` | `[]` | API Server 地址段；为空时允许访问任意目的地的 `ports` |
+| `networkPolicy.apiServer.cidrs` | `[]` | API Server 地址段；为空时允许访问任意目的地的 `ports`（建议生产环境显式填写 `kubernetes` Endpoints IP 以严格锁死出口） |
 | `networkPolicy.apiServer.ports` | `[443, 6443]` | API Server 端口 |
 | `networkPolicy.egress.dns` | kube-system / `k8s-app: kube-dns` | DNS 出口（53 UDP/TCP）的 `namespaceSelector` 与 `podSelector` |
 | `networkPolicy.egress.extraRules` | `[]` | 导出目的地（Webhook / S3）的额外出口规则 |
@@ -187,6 +188,7 @@ make deploy IMG=ghcr.io/scclabs/metering:latest
 | `--workers` | `4` | 并发资源事件处理 Worker 数 |
 | `--shard-index` | `-1` | 分片序号；`-1` 从 `POD_NAME` 的 StatefulSet 序号解析（非 StatefulSet 时为 `0`） |
 | `--shard-total` | `1` | 分片总数 |
+| `--subshard-namespaces` | `""` | 逗号分隔的超大租户 Namespace 列表（或 `"*"`），按对象键跨全部分片打散计量 |
 | `--export-allow-insecure-http` | `false` | 允许 `http://` Sink 端点 |
 | `--export-allow-cidrs` | `""` | 逗号分隔的放行网段（覆盖 SSRF 默认拒绝的私网/保留网段） |
 | `--export-file-root` | `""` | File Sink 沙箱根目录；为空时禁用 File Sink |
@@ -211,10 +213,10 @@ make deploy IMG=ghcr.io/scclabs/metering:latest
 
 ## 安全模型
 
-- **最小权限 RBAC**：ClusterRole 仅包含资源只读（get/list/watch）、账本读写与事件写入；不包含 `secrets`。Secret 读取由发布 Namespace 内的 `Role`（仅 `get`）授予，Sink 凭据因此只能来自控制器 Namespace。可选计量类型的读权限可通过 `rbac.features.*` 裁剪；`VolumeSnapshot` 权限默认关闭。
+- **最小权限 RBAC**：ClusterRole 仅包含资源只读（get/list/watch）、账本读写与事件写入；不包含 `secrets`。Secret 读取由发布 Namespace 内的 `Role`（仅 `get`）授予，Sink 凭据因此只能来自控制器 Namespace，且仅接受 `Opaque` 类型 Secret（拒绝 `kubernetes.io/tls`、`kubernetes.io/service-account-token` 等系统凭据）。可选计量类型的读权限可通过 `rbac.features.*` 裁剪；`VolumeSnapshot` 与 `Gateway` 权限默认关闭。
 - **Secret 非缓存读取**：控制器对 `Secret`、`ResourceUsage`、`ResourceUsageSummary` 禁用 Informer 缓存，Secret 以 30s TTL 的进程内缓存按需读取，不 Watch 全集群 Secret。
-- **出口 SSRF 防护**：Webhook / S3 Sink 默认仅允许 `https://`；拨号时校验解析出的实际 IP，拒绝回环、链路本地（云元数据）、私网、CGNAT 与保留网段，可通过 `--export-allow-cidrs` 显式放行；Webhook 请求头受 CRD CEL 黑名单约束。
-- **File Sink 沙箱**：仅在设置 `--export-file-root` 时可用，所有路径经 `os.Root` 解析，拒绝绝对路径、`..` 与越界符号链接。
+- **出口 SSRF 防护**：Webhook / S3 / OTLP / Kafka Sink 默认强制 TLS/HTTPS（未开启 `--export-allow-insecure-http` 时同时拒绝明文 HTTP 与明文 Kafka）；拨号时校验解析出的实际 IP 并为每个 Kafka Broker 动态绑定 SNI，拒绝回环、链路本地（云元数据）、私网、CGNAT 与保留网段，可通过 `--export-allow-cidrs` 显式放行；Webhook / OTLP 请求头受 CRD CEL 与运行时一致黑名单约束。
+- **File Sink 与溢出 WAL 沙箱**：File Sink 仅在设置 `--export-file-root` 时可用，所有路径经 `os.Root` 解析，拒绝绝对路径、`..` 与越界符号链接，且错误消息脱敏宿主机路径；溢出 WAL 拒绝符号链接目录并以 `0700`/`0600` 最小权限落盘；所有 CSV 输出（CLI 与导出 Sink）统一防御公式注入（`SEC-01`）。
 - **账本防篡改**：CRD CEL 保证账本 `spec` 不可变、`status` 单调且封账后冻结；默认开启的 `ValidatingAdmissionPolicy` 仅允许控制器 ServiceAccount 与豁免主体写入或删除账本。
 - **容器加固**：非 root、只读根文件系统、禁止提权、丢弃全部 capabilities，且无法通过 values 关闭。
 - **NetworkPolicy**：启用后入口仅允许被选中 Namespace 抓取指标；出口仅允许 DNS、API Server 与 `networkPolicy.egress.extraRules` 中声明的导出目的地。
@@ -236,7 +238,7 @@ install -m 0755 bin/kubectl-metering /usr/local/bin/kubectl-metering
 - `-n` / `--namespace`、`-A` / `--all-namespaces`
 - `--meter`：按策略筛选
 - `--workload`：按根负载筛选（`<name>` 或 `<kind>/<name>`）
-- `--kind`：资源类型（`Pod`、`pvc`、`vs`、`svc`、`node`、`quota` 等别名）
+- `--kind`：资源类型（`Pod`、`pvc`、`vs`、`svc`、`gw`、`node`、`quota` 等别名）
 - `--cluster`：按来源集群筛选
 - `--from` / `--to`：窗口重叠范围（RFC3339、`now` 或相对时长 `1h`、`24h`、`7d`、`2w`）
 - `--source`：`usage`（默认，`ResourceUsage`）或 `summary`（`ResourceUsageSummary`）
@@ -272,6 +274,8 @@ kubectl metering audit -A --from 24h
 | `metering_usage_extended_seconds_total` | Counter | 扩展资源单位·秒（`resource` 标签区分） |
 | `metering_windows_sealed_total` | Counter | 已封账窗口数 |
 | `metering_tracked_resources` | Gauge | 当前被计量的活跃资源数 |
+| `metering_deleted_buffer_evictions_total` | Counter | 删除事件墓碑环形缓冲区满时的淘汰次数（`resource_kind`） |
+| `metering_metric_cardinality_overflow_total` | Counter | Prometheus 标签基数达上限折叠至 `_overflow` 的次数（`type`） |
 | `metering_records_expired_total` | Counter | TTL 到期删除的账本数 |
 | `metering_export_total` | Counter | 导出结果计数（`sink`、`result`） |
 | `metering_export_duration_seconds` | Histogram | 单次 Sink 请求耗时 |

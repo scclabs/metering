@@ -1,0 +1,120 @@
+/*
+Copyright 2026 Taizeng Wu.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package parquet
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	parquetgo "github.com/parquet-go/parquet-go"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
+	"github.com/scclabs/metering/pkg/exporter"
+)
+
+func TestParquetEncodeStreamAndFileSink(t *testing.T) {
+	ws := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	rec := exporter.ExportRecord{
+		RecordType:    exporter.RecordTypeUsage,
+		UID:           "uid-1",
+		Name:          "rec-1",
+		Namespace:     "team-ai",
+		ClusterName:   "prod-east",
+		MeterRef:      "cluster-default",
+		ResourceRef:   exporter.ObjectReference{Kind: "Pod", Name: "train-0", UID: "pod-uid"},
+		WorkloadRef:   exporter.ObjectReference{Kind: "PyTorchJob", Name: "llm-run", UID: "wl-1"},
+		WindowStart:   ws,
+		WindowEnd:     ws.Add(time.Hour),
+		ActiveSeconds: 3600,
+		Usage: exporter.UsageQuantities{
+			CPUMilliCoreSeconds: 7200000,
+			MemoryByteSeconds:   1024 * 3600,
+			ExtendedSeconds:     map[string]int64{"nvidia.com/gpu": 3600},
+		},
+		Dimensions: map[string]string{"instanceType": "p4d.24xlarge"},
+		ExportedAt: ws.Add(time.Hour + 5*time.Second),
+	}
+
+	for _, codec := range []string{"zstd", "snappy", "gzip", "none"} {
+		raw, err := exporter.EncodeParquet([]exporter.ExportRecord{rec}, codec)
+		if err != nil {
+			t.Fatalf("EncodeParquet(%s): %v", codec, err)
+		}
+		if len(raw) == 0 {
+			t.Fatalf("EncodeParquet(%s): empty output", codec)
+		}
+		f, err := parquetgo.OpenFile(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("OpenFile(%s): %v", codec, err)
+		}
+		rows, err := parquetgo.Read[Row](bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("Read(%s): %v", codec, err)
+		}
+		if f.NumRows() != 3 || len(rows) != 3 {
+			t.Fatalf("codec %s: got %d rows, want 3", codec, len(rows))
+		}
+		if rows[0].ClusterName != "prod-east" || rows[0].Namespace != "team-ai" {
+			t.Fatalf("unexpected row metadata: %+v", rows[0])
+		}
+	}
+
+	// Verify empty StreamWriter produces a valid 0-row Parquet file with intact schema footer.
+	var emptyBuf bytes.Buffer
+	sw := NewStreamWriter(&emptyBuf, "zstd")
+	if err := sw.Close(); err != nil {
+		t.Fatalf("empty StreamWriter Close: %v", err)
+	}
+	if _, err := parquetgo.OpenFile(bytes.NewReader(emptyBuf.Bytes()), int64(emptyBuf.Len())); err != nil {
+		t.Fatalf("empty Parquet file invalid: %v", err)
+	}
+
+	// Verify FileSink delivers batched Parquet files via registered plugin.
+	tmp := t.TempDir()
+	sinks, err := exporter.BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
+		Sinks: []meteringv1alpha1.NamedExportSinkSpec{{
+			Name: "local-lake",
+			File: &meteringv1alpha1.FileSinkSpec{
+				Directory: "exports", Format: meteringv1alpha1.ExportFormatParquet,
+				Compression: meteringv1alpha1.ExportCompressionZstd,
+			},
+		}},
+	}, nil, exporter.Policy{FileRoot: tmp})
+	if err != nil || len(sinks) != 1 {
+		t.Fatalf("BuildSinksFromExportSpec: %v", err)
+	}
+	rec2 := rec
+	rec2.UID, rec2.Name = "uid-2", "rec-2"
+	if err := sinks[0].Export(context.Background(), []exporter.ExportRecord{rec, rec2}); err != nil {
+		t.Fatalf("FileSink.Export(parquet): %v", err)
+	}
+	var parquetFiles []string
+	_ = filepath.WalkDir(tmp, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".parquet") {
+			parquetFiles = append(parquetFiles, p)
+		}
+		return nil
+	})
+	if len(parquetFiles) != 1 {
+		t.Fatalf("expected 1 batched .parquet file for 2 same-window records, got %v", parquetFiles)
+	}
+}
