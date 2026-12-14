@@ -22,9 +22,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	// Kubeconfig auth plugins (OIDC, GCP, Azure, exec) for desktop kubectl plugin use only.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-
 	"github.com/scclabs/metering/pkg/cli"
 )
 

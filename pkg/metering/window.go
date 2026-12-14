@@ -105,6 +105,8 @@ func shortKindPrefix(kind meteringv1alpha1.MeteredResourceKind) string {
 		return "node"
 	case meteringv1alpha1.MeteredKindResourceQuota:
 		return "quota"
+	case meteringv1alpha1.MeteredKindGateway:
+		return "gw"
 	default:
 		return string(kind)
 	}

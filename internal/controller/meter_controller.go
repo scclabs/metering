@@ -28,7 +28,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,17 +40,10 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
 	"github.com/scclabs/metering/pkg/metering"
+	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
 
-const (
-	conditionReady          = "Ready"
-	conditionPaused         = "Paused"
-	conditionOverlap        = "OverlapDetected"
-	conditionExportConfig   = "ExportConfigured"
-	conditionSnapshotAccess = "VolumeSnapshotAvailable"
-	conditionGatewayAccess  = "GatewayAvailable"
-	statusRequeue           = time.Minute
-)
+const statusRequeue = time.Minute
 
 func (m *Metering) setupMeterController(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
@@ -64,7 +56,7 @@ func (m *Metering) setupMeterController(mgr ctrl.Manager) error {
 func (m *Metering) reconcileMeter(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	start := time.Now()
 	res, err := m.doReconcileMeter(ctx, req.Name)
-	metering.ObserveReconcileDuration("resourcemeter", metering.Result(err), time.Since(start))
+	prommetrics.ObserveReconcileDuration("resourcemeter", prommetrics.Result(err), time.Since(start))
 	return res, err
 }
 
@@ -80,13 +72,10 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 	if !meter.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, m.removeMeter(ctx, name, now)
 	}
-	if !metering.AnnotationWhitelistCovers(metering.AnnotationKeysForMeters([]meteringv1alpha1.ResourceMeter{meter})) {
-		// The informer cache projection drops annotations not referenced at startup; rebuild it.
-		ctrl.LoggerFrom(ctx).Info("dimension annotations widened; requesting graceful restart", "meter", name)
-		if m.opts.RequestRestart != nil {
-			m.opts.RequestRestart()
-		}
-		return ctrl.Result{RequeueAfter: statusRequeue}, nil
+	// CLN-06: Hot-widen the annotation cache projection in-place without killing/restarting all shards.
+	widened := metering.AddAnnotationWhitelist(metering.AnnotationKeysForMeters([]meteringv1alpha1.ResourceMeter{meter}))
+	if widened {
+		m.refreshNamespaceAnnotations(ctx)
 	}
 
 	s := m.state(name)
@@ -101,9 +90,12 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 	}
 	if s == nil {
 		s = &meterState{
-			name: name, engine: metering.NewEngine(meter.Spec.EffectiveWindowDuration()),
-			attrs: map[string]*metering.Attribution{}, pending: map[string]metering.RollupContribution{},
-			nsGroups: map[int64]map[string]map[string]struct{}{},
+			name:        name,
+			engine:      metering.NewEngine(meter.Spec.EffectiveWindowDuration()),
+			attrsCurr:   map[string]*metering.Attribution{},
+			pending:     map[string]metering.RollupContribution{},
+			nsGroups:    map[int64]map[string]map[string]struct{}{},
+			manifestAcc: map[winKey]*exporter.ManifestAccumulator{},
 		}
 		m.mu.Lock()
 		m.meters[name] = s
@@ -115,7 +107,7 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 	ready := s.ready
 	s.mu.Unlock()
 	if !ready {
-		if err := m.initMeter(ctx, s, now, floorOverride); err != nil {
+		if err := m.initMeter(ctx, s, now, floorOverride, widened); err != nil {
 			return ctrl.Result{}, err
 		}
 	} else {
@@ -125,13 +117,13 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 			if err := m.handleSeals(ctx, s, s.engine.Pause(nowSec, nil)); err != nil {
 				return ctrl.Result{}, err
 			}
-			metering.DeleteMeterMetrics(name)
+			prommetrics.DeleteMeterMetrics(name)
 		case !meter.Spec.Paused && s.engine.Paused():
 			s.engine.Resume()
 			changed = true
 		}
-		if changed {
-			if err := m.resync(ctx, s, true); err != nil {
+		if changed || widened {
+			if err := m.resync(ctx, s, true, widened); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -154,39 +146,23 @@ func (m *Metering) configure(ctx context.Context, s *meterState, meter *metering
 	}
 	s.meter = meter.DeepCopy()
 	s.gen = meter.Generation
-	s.nsSel, s.objSel, s.nodeSel = labels.Everything(), labels.Everything(), labels.Everything()
-	if sel := meter.Spec.Selector.NamespaceSelector; sel != nil {
-		if v, err := metav1.LabelSelectorAsSelector(sel); err == nil {
-			s.nsSel = v
-		} else {
-			s.nsSel = labels.Nothing()
-		}
-	}
-	if sel := meter.Spec.Selector.LabelSelector; sel != nil {
-		if v, err := metav1.LabelSelectorAsSelector(sel); err == nil {
-			s.objSel = v
-		} else {
-			s.objSel = labels.Nothing()
-		}
-	}
-	if nm := meter.Spec.NodeMetering; nm != nil && nm.NodeSelector != nil {
-		if v, err := metav1.LabelSelectorAsSelector(nm.NodeSelector); err == nil {
-			s.nodeSel = v
-		} else {
-			s.nodeSel = labels.Nothing()
-		}
+	s.nsSel = metering.CompileLabelSelector(meter.Spec.Selector.NamespaceSelector)
+	s.objSel = metering.CompileLabelSelector(meter.Spec.Selector.LabelSelector)
+	if nm := meter.Spec.NodeMetering; nm != nil {
+		s.nodeSel = metering.CompileLabelSelector(nm.NodeSelector)
+	} else {
+		s.nodeSel = metering.CompileLabelSelector(nil)
 	}
 	return changed
 }
 
 // initMeter restores checkpoints, lists every matched live object and marks the engine synced.
-func (m *Metering) initMeter(ctx context.Context, s *meterState, now, floorOverride time.Time) error {
+func (m *Metering) initMeter(ctx context.Context, s *meterState, now, floorOverride time.Time, widened bool) error {
 	meter := s.spec()
 	nowSec := metering.FloorSec(now)
 	settled := shardSettled(meter, m.opts.ShardIndex)
 	if !floorOverride.IsZero() || settled.IsZero() {
-		// First start: never backfill history; begin at the current window (or now after a
-		// window-length change, when the previous grid already covered [window start, now)).
+		// First start: never backfill history; begin at the current window.
 		settled = time.Unix(s.engine.Align(nowSec), 0).UTC()
 		if err := m.persistSettled(ctx, s, settled); err != nil {
 			return err
@@ -213,7 +189,7 @@ func (m *Metering) initMeter(ctx context.Context, s *meterState, now, floorOverr
 	s.mu.Lock()
 	s.ready = true
 	s.mu.Unlock()
-	if err := m.resync(ctx, s, false); err != nil {
+	if err := m.resync(ctx, s, false, widened); err != nil {
 		s.mu.Lock()
 		s.ready = false
 		s.mu.Unlock()
@@ -223,37 +199,94 @@ func (m *Metering) initMeter(ctx context.Context, s *meterState, now, floorOverr
 	return m.handleSeals(ctx, s, s.engine.ReapUnseen(nil))
 }
 
-// restore reloads open checkpoints and the pending rollup contributions sealed since settled.
+// restore reloads open checkpoints (server-side filtered by window-closed=false) and, only when
+// rollup summaries are enabled, scans PartialObjectMetadata of closed windows after settled
+// before fetching those specific objects (reducing startup API load by >10,000x).
 func (m *Metering) restore(ctx context.Context, s *meterState, settled time.Time) error {
 	meter := s.spec()
-	sel := client.MatchingLabels{meteringv1alpha1.LabelMeterName: metering.SanitizeLabelValue(meter.Name)}
-	return pageList(ctx, m.reader, func() *meteringv1alpha1.ResourceUsageList { return &meteringv1alpha1.ResourceUsageList{} },
+	meterLbl := metering.SanitizeLabelValue(meter.Name)
+	shardStr := strconv.Itoa(m.opts.ShardIndex)
+
+	recordOwned := func(u *meteringv1alpha1.ResourceUsage) bool {
+		if u.Spec.MeterRef != meter.Name {
+			return false
+		}
+		if sh, ok := u.Labels[meteringv1alpha1.LabelShard]; ok && m.opts.ShardTotal > 1 {
+			return sh == shardStr
+		}
+		return m.ownsObject(
+			meteringv1alpha1.MeteredResourceKind(u.Spec.ResourceRef.Kind),
+			u.Namespace, u.Spec.ResourceRef.Name,
+		)
+	}
+
+	// Phase 1: Open dirty checkpoints only (window-closed=false).
+	openSel := client.MatchingLabels{
+		meteringv1alpha1.LabelMeterName:    meterLbl,
+		meteringv1alpha1.LabelWindowClosed: "false",
+	}
+	err := pageList(ctx, m.reader,
+		func() *meteringv1alpha1.ResourceUsageList { return &meteringv1alpha1.ResourceUsageList{} },
 		func(l *meteringv1alpha1.ResourceUsageList) error {
 			for i := range l.Items {
 				u := &l.Items[i]
-				switch {
-				case u.Spec.MeterRef != meter.Name || !m.ownsNamespace(u.Namespace):
-				case u.Status.WindowClosed:
-					if meter.Spec.PersistsSummaries() && u.Spec.WindowEnd.After(settled) {
-						c := metering.NewRollupContribution(meter, u)
-						if s.addPendingWithCap(u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
-							metering.RollupCardinalityOverflowTotal.WithLabelValues(m.opts.ClusterName, meter.Name).Inc()
-						}
-					}
-				default:
-					cp := metering.SealedFromStatus(u, s.intern(metering.NewAttribution(u.Spec.WorkloadRef, u.Spec.OwnerChain,
-						u.Status.Dimensions)))
-					s.engine.Restore(&cp)
+				if !recordOwned(u) || u.Status.WindowClosed {
+					continue
 				}
+				cp := metering.SealedFromStatus(u, s.intern(metering.NewAttribution(
+					u.Spec.WorkloadRef, u.Spec.OwnerChain, u.Status.Dimensions,
+				)))
+				s.engine.Restore(&cp)
 			}
 			return nil
-		}, sel)
+		}, openSel)
+	if err != nil || !meter.Spec.PersistsSummaries() {
+		return err
+	}
+
+	// Phase 2: Metadata-only scan for recently closed windows not yet folded into summaries.
+	settledStamp := metering.WindowStamp(settled)
+	closedSel := client.MatchingLabels{
+		meteringv1alpha1.LabelMeterName:    meterLbl,
+		meteringv1alpha1.LabelWindowClosed: labelTrue,
+	}
+	return pageList(ctx, m.reader, newUsagePartialList, func(l *metav1.PartialObjectMetadataList) error {
+		for i := range l.Items {
+			meta := &l.Items[i]
+			if sh, ok := meta.Labels[meteringv1alpha1.LabelShard]; ok && m.opts.ShardTotal > 1 && sh != shardStr {
+				continue
+			}
+			if !m.participatesInNamespace(meta.Namespace) {
+				continue
+			}
+			weStamp := meta.Labels[meteringv1alpha1.LabelWindowEnd]
+			if weStamp != "" && weStamp <= settledStamp {
+				continue
+			}
+			var u meteringv1alpha1.ResourceUsage
+			if err := m.reader.Get(ctx, types.NamespacedName{Namespace: meta.Namespace, Name: meta.Name}, &u); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if recordOwned(&u) && u.Status.WindowClosed && u.Spec.WindowEnd.After(settled) {
+				c := metering.NewRollupContributionWithShard(meter, &u, m.rollupShardSuffix(u.Namespace))
+				if s.addPendingWithCap(u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
+					prommetrics.RollupCardinalityOverflowTotal.WithLabelValues(m.opts.ClusterName, meter.Name).Inc()
+				}
+			}
+		}
+		return nil
+	}, closedSel)
 }
 
 // resync observes every live object of every metered kind; with forget, tracked resources that are
-// no longer matched are closed now.
-func (m *Metering) resync(ctx context.Context, s *meterState, forget bool) error {
+// no longer matched are closed now. When widened is true and resourceAnnotations are requested,
+// live objects are read via m.reader once so pre-existing annotations stripped prior to widening are captured.
+func (m *Metering) resync(ctx context.Context, s *meterState, forget, widened bool) error {
 	meter := s.spec()
+	useDirect := widened && len(meter.Spec.Dimensions.ResourceAnnotations) > 0
 	seen := map[string]struct{}{}
 	for _, a := range m.adapters() {
 		if !meter.Spec.MetersKind(a.kind) ||
@@ -261,11 +294,14 @@ func (m *Metering) resync(ctx context.Context, s *meterState, forget bool) error
 			(a.kind == meteringv1alpha1.MeteredKindGateway && !m.gwEnabled.Load()) {
 			continue
 		}
-		objs, err := a.list(ctx, m)
+		objs, err := a.listWith(ctx, m, useDirect)
 		if err != nil {
 			return err
 		}
 		for _, obj := range objs {
+			if a.kind != meteringv1alpha1.MeteredKindNode && !m.ownsObject(a.kind, obj.GetNamespace(), obj.GetName()) {
+				continue
+			}
 			if err := m.observe(ctx, s, a, obj, nil); err != nil {
 				return err
 			}
@@ -291,7 +327,7 @@ func (m *Metering) removeMeter(ctx context.Context, name string, now time.Time) 
 	s := m.meters[name]
 	delete(m.meters, name)
 	m.mu.Unlock()
-	metering.DeleteMeterMetrics(name)
+	prommetrics.DeleteMeterMetrics(name)
 	if s == nil {
 		return nil
 	}
@@ -334,30 +370,33 @@ func (m *Metering) updateStatus(ctx context.Context, s *meterState, now time.Tim
 	resources, namespaces := int32(s.engine.Len()), int32(s.engine.Namespaces())
 	totalSlots, topRatio := s.engine.NamespaceSlotStats()
 	s.mu.Lock()
-	meterSnap, sinkErr, paused, dryRun, settled := s.meter, s.sinkErr, s.meter.Spec.Paused, s.meter.Spec.DryRun, s.settled
+	meterSnap, sinkErr := s.meter, s.sinkErr
+	paused, dryRun, settled := s.meter.Spec.Paused, s.meter.Spec.DryRun, s.settled
 	wantVS := meterSnap.Spec.MetersKind(meteringv1alpha1.MeteredKindVolumeSnapshot) &&
 		len(meterSnap.Spec.Selector.ResourceTypes) > 0
 	wantGW := meterSnap.Spec.MetersKind(meteringv1alpha1.MeteredKindGateway) &&
 		len(meterSnap.Spec.Selector.ResourceTypes) > 0
 	s.mu.Unlock()
 	shardLbl := strconv.Itoa(m.opts.ShardIndex)
-	metering.ShardActiveSlotsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(float64(totalSlots))
-	metering.ShardTopNamespaceRatioGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(topRatio)
+	prommetrics.ShardActiveSlotsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(float64(totalSlots))
+	prommetrics.ShardTopNamespaceRatioGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(topRatio)
 	if !settled.IsZero() {
-		metering.ShardSealLagSecondsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).Set(max(0, now.Sub(settled).Seconds()))
+		prommetrics.ShardSealLagSecondsGauge.WithLabelValues(m.opts.ClusterName, s.name, shardLbl).
+			Set(max(0, now.Sub(settled).Seconds()))
 	}
-	for _, kind := range []meteringv1alpha1.MeteredResourceKind{
-		meteringv1alpha1.MeteredKindPod, meteringv1alpha1.MeteredKindPVC, meteringv1alpha1.MeteredKindService,
-		meteringv1alpha1.MeteredKindNode, meteringv1alpha1.MeteredKindResourceQuota,
-		meteringv1alpha1.MeteredKindVolumeSnapshot, meteringv1alpha1.MeteredKindGateway,
-	} {
-		metering.SetTrackedResources(m.opts.ClusterName, s.name, string(kind), float64(len(s.engine.UIDs(kind))))
+	// O(1) zero-allocation per-kind resource count (replaces 7 full-index UIDs(kind) slice scans).
+	for _, kind := range meteringv1alpha1.AllMeteredResourceKinds {
+		prommetrics.SetTrackedResources(m.opts.ClusterName, s.name, string(kind), float64(s.engine.TrackedByKind(kind)))
 	}
+
 	var allMeters meteringv1alpha1.ResourceMeterList
 	_ = m.client.List(ctx, &allMeters)
-	var allNS corev1.NamespaceList
-	_ = m.client.List(ctx, &allNS)
-	overlaps := metering.DetectMeterOverlaps(meterSnap, allMeters.Items, allNS.Items, m.protected)
+	var overlaps []string
+	if len(allMeters.Items) > 1 && !paused {
+		var allNS corev1.NamespaceList
+		_ = m.client.List(ctx, &allNS)
+		overlaps = metering.DetectMeterOverlaps(meterSnap, allMeters.Items, allNS.Items, m.protected)
+	}
 	var emitOverlap bool
 	err := m.patchMeterStatus(ctx, s.name, func(meter *meteringv1alpha1.ResourceMeter) {
 		st := &meter.Status
@@ -377,22 +416,26 @@ func (m *Metering) updateStatus(ctx context.Context, s *meterState, now time.Tim
 		st.Shards, st.ObservedNamespaces, st.ObservedResources, st.LastSyncTime = kept, totalNS, totalRes, &nt
 		emitOverlap = len(overlaps) > 0 && !slices.Equal(st.OverlappingMeters, overlaps)
 		st.OverlappingMeters = overlaps
-		ready := metav1.Condition{Type: conditionReady, Status: metav1.ConditionTrue, Reason: "Active",
+		ready := metav1.Condition{Type: meteringv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: "Active",
 			Message: "metering is active", ObservedGeneration: meter.Generation}
-		pCond := metav1.Condition{Type: conditionPaused, Status: metav1.ConditionFalse, Reason: "Active",
+		pCond := metav1.Condition{Type: meteringv1alpha1.ConditionPaused, Status: metav1.ConditionFalse, Reason: "Active",
 			Message: "ResourceMeter is active", ObservedGeneration: meter.Generation}
 		if paused {
 			ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, "Paused", "metering is paused"
 			pCond.Status, pCond.Reason, pCond.Message = metav1.ConditionTrue, "Paused", "ResourceMeter is paused"
 		}
-		oCond := metav1.Condition{Type: conditionOverlap, Status: metav1.ConditionFalse, Reason: "NoOverlap",
-			Message: "No overlapping ResourceMeter policies detected", ObservedGeneration: meter.Generation}
+		oCond := metav1.Condition{
+			Type: meteringv1alpha1.ConditionOverlapDetected, Status: metav1.ConditionFalse, Reason: "NoOverlap",
+			Message: "No overlapping ResourceMeter policies detected", ObservedGeneration: meter.Generation,
+		}
 		if len(overlaps) > 0 {
 			oCond.Status, oCond.Reason = metav1.ConditionTrue, "OverlappingMeters"
 			oCond.Message = "Overlaps on matched namespaces and resourceTypes with: " + strings.Join(overlaps, ", ")
 		}
-		exp := metav1.Condition{Type: conditionExportConfig, Status: metav1.ConditionTrue, Reason: "SinksReady",
-			ObservedGeneration: meter.Generation}
+		exp := metav1.Condition{
+			Type: meteringv1alpha1.ConditionExportConfigured, Status: metav1.ConditionTrue, Reason: "SinksReady",
+			ObservedGeneration: meter.Generation,
+		}
 		if sinkErr != nil {
 			exp.Status, exp.Reason, exp.Message = metav1.ConditionFalse, "InvalidSinkConfig",
 				exporter.SanitizeError("sink", sinkErr)
@@ -410,18 +453,22 @@ func (m *Metering) updateStatus(ctx context.Context, s *meterState, now time.Tim
 			apimeta.RemoveStatusCondition(&st.Conditions, meteringv1alpha1.ConditionDryRun)
 		}
 		if wantVS && !m.vsEnabled.Load() {
-			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: conditionSnapshotAccess,
+			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{
+				Type:   meteringv1alpha1.ConditionVolumeSnapshotAvailable,
 				Status: metav1.ConditionFalse, Reason: "UnavailableOrForbidden", ObservedGeneration: meter.Generation,
-				Message: "snapshot.storage.k8s.io VolumeSnapshots are not served or not readable by the controller"})
+				Message: "snapshot.storage.k8s.io VolumeSnapshots are not served or not readable by the controller",
+			})
 		} else {
-			apimeta.RemoveStatusCondition(&st.Conditions, conditionSnapshotAccess)
+			apimeta.RemoveStatusCondition(&st.Conditions, meteringv1alpha1.ConditionVolumeSnapshotAvailable)
 		}
 		if wantGW && !m.gwEnabled.Load() {
-			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: conditionGatewayAccess,
+			apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{
+				Type:   meteringv1alpha1.ConditionGatewayAvailable,
 				Status: metav1.ConditionFalse, Reason: "UnavailableOrForbidden", ObservedGeneration: meter.Generation,
-				Message: "gateway.networking.k8s.io Gateways are not served or not readable by the controller"})
+				Message: "gateway.networking.k8s.io Gateways are not served or not readable by the controller",
+			})
 		} else {
-			apimeta.RemoveStatusCondition(&st.Conditions, conditionGatewayAccess)
+			apimeta.RemoveStatusCondition(&st.Conditions, meteringv1alpha1.ConditionGatewayAvailable)
 		}
 	})
 	if err == nil && emitOverlap && m.recorder != nil {

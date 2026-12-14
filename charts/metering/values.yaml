@@ -153,6 +153,8 @@ sharding:
   ## 1 renders a Deployment; > 1 renders a StatefulSet with replicas = shards, a headless Service,
   ## --shard-total=<shards> and --shard-index=-1 (ordinal parsed from POD_NAME).
   shards: 1
+  ## Comma-separated oversized tenant Namespaces (or "*") sub-sharded at object level across all shards (--subshard-namespaces).
+  subshardNamespaces: ""
 
 ## RBAC configuration. The manager always uses a ClusterRole (cluster-wide read + tenant-local ledger writes)
 ## plus a namespaced Role granting `secrets get` in the release namespace only.

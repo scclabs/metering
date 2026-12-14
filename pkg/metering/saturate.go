@@ -22,12 +22,27 @@ import (
 	"sync/atomic"
 )
 
-// saturatedEvents counts arithmetic operations clamped at math.MaxInt64.
-// It is exported through metering_usage_saturated_total.
+// saturatedEvents counts arithmetic operations clamped at math.MaxInt64 (or math.MaxInt32).
+// Prometheus collectors read it via SaturatedEvents() without coupling pkg/metering to client_golang.
 var saturatedEvents atomic.Uint64
 
-// SaturatedEvents returns the number of saturated arithmetic operations observed so far.
+// SaturatedEvents returns the cumulative number of saturated arithmetic operations observed so far.
 func SaturatedEvents() uint64 { return saturatedEvents.Load() }
+
+// SatAddInt64 adds two non-negative int64 values, clamping at math.MaxInt64 instead of wrapping.
+func SatAddInt64(a, b int64) int64 { return satAdd(a, b) }
+
+// SatAddInt32 adds two non-negative int32 values, clamping at math.MaxInt32 instead of wrapping.
+func SatAddInt32(a, b int32) int32 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt32-b {
+		saturatedEvents.Add(1)
+		return math.MaxInt32
+	}
+	return a + b
+}
 
 // satAdd adds two non-negative values, clamping at math.MaxInt64 instead of wrapping.
 func satAdd(a, b int64) int64 {
@@ -36,7 +51,6 @@ func satAdd(a, b int64) int64 {
 	}
 	if a > math.MaxInt64-b {
 		saturatedEvents.Add(1)
-		UsageSaturatedTotal.Inc()
 		return math.MaxInt64
 	}
 	return a + b
@@ -50,7 +64,6 @@ func satMul(a, b int64) int64 {
 	hi, lo := bits.Mul64(uint64(a), uint64(b))
 	if hi != 0 || lo > math.MaxInt64 {
 		saturatedEvents.Add(1)
-		UsageSaturatedTotal.Inc()
 		return math.MaxInt64
 	}
 	return int64(lo)

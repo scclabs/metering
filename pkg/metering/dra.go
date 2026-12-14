@@ -31,6 +31,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
 // ObjectGetter fetches a Kubernetes object by key into obj (e.g. *unstructured.Unstructured or
@@ -42,6 +44,9 @@ const (
 	resourceClaimKind            = "ResourceClaim"
 	resourceClaimV1              = "v1"
 	resourceClaimV1Beta1         = "v1beta1"
+	fieldAPIVersion              = "apiVersion"
+	fieldKind                    = "kind"
+	fieldMetadata                = "metadata"
 	fieldSpec                    = "spec"
 	fieldStatus                  = "status"
 	fieldDevices                 = "devices"
@@ -228,11 +233,24 @@ func CompactVolumeSnapshotForCache(obj any) (any, error) {
 	if !ok || vs == nil {
 		return obj, nil
 	}
+	if !keepFullCachedObject(vs.GetNamespace(), meteringv1alpha1.MeteredKindVolumeSnapshot, vs.GetName()) {
+		vs.Object = map[string]any{
+			fieldAPIVersion: vs.GetAPIVersion(),
+			fieldKind:       vs.GetKind(),
+			fieldMetadata: map[string]any{
+				"name":            vs.GetName(),
+				"namespace":       vs.GetNamespace(),
+				"uid":             string(vs.GetUID()),
+				"resourceVersion": vs.GetResourceVersion(),
+			},
+		}
+		return vs, nil
+	}
 	info := ParseVolumeSnapshot(vs)
 	out := map[string]any{
-		"apiVersion": vs.GetAPIVersion(),
-		"kind":       vs.GetKind(),
-		"metadata":   vs.Object["metadata"],
+		fieldAPIVersion: vs.GetAPIVersion(),
+		fieldKind:       vs.GetKind(),
+		fieldMetadata:   vs.Object[fieldMetadata],
 	}
 	spec := map[string]any{}
 	if info.ClassName != "" {
@@ -298,11 +316,24 @@ func CompactGatewayForCache(obj any) (any, error) {
 	if !ok || gw == nil {
 		return obj, nil
 	}
+	if !keepFullCachedObject(gw.GetNamespace(), meteringv1alpha1.MeteredKindGateway, gw.GetName()) {
+		gw.Object = map[string]any{
+			fieldAPIVersion: gw.GetAPIVersion(),
+			fieldKind:       gw.GetKind(),
+			fieldMetadata: map[string]any{
+				"name":            gw.GetName(),
+				"namespace":       gw.GetNamespace(),
+				"uid":             string(gw.GetUID()),
+				"resourceVersion": gw.GetResourceVersion(),
+			},
+		}
+		return gw, nil
+	}
 	info := ParseGateway(gw)
 	out := map[string]any{
-		"apiVersion": gw.GetAPIVersion(),
-		"kind":       gw.GetKind(),
-		"metadata":   gw.Object["metadata"],
+		fieldAPIVersion: gw.GetAPIVersion(),
+		fieldKind:       gw.GetKind(),
+		fieldMetadata:   gw.Object[fieldMetadata],
 	}
 	spec := map[string]any{}
 	if info.ClassName != "" {

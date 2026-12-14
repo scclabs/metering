@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -144,11 +143,7 @@ func encodeOTLPLogsJSON(records []ExportRecord) ([]byte, error) {
 		first := part[0]
 		logRecs := make([]otlpLogRecord, 0, len(part))
 		for _, r := range part {
-			raw, err := json.Marshal(r)
-			if err != nil {
-				return nil, fmt.Errorf("marshal otlp record body: %w", err)
-			}
-			bodyStr := string(raw)
+			bodyStr := string(r.AppendJSON(make([]byte, 0, 384)))
 			attrs := []otlpKeyValue{
 				otlpStr("metering.record.type", r.RecordType),
 				otlpStr("metering.record.uid", r.UID),

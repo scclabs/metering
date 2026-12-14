@@ -17,8 +17,6 @@ limitations under the License.
 package cli
 
 import (
-	"encoding/csv"
-	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -139,37 +137,13 @@ func addUsage(dst *exporter.UsageQuantities, src exporter.UsageQuantities) {
 	}
 }
 
-// EscapeCSVCell defends against spreadsheet formula injection (CSV injection) by prefixing a
-// single quote to cells starting with '=', '+', '-', '@', TAB or CR.
+// EscapeCSVCell defends against spreadsheet formula injection by delegating to exporter.EscapeCSVCell.
 func EscapeCSVCell(s string) string {
-	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
-		return "'" + s
-	}
-	return s
+	return exporter.EscapeCSVCell(s)
 }
 
-// safeCSVWriter writes RFC 4180 CSV with every cell passed through EscapeCSVCell.
-type safeCSVWriter struct {
-	w   *csv.Writer
-	buf []string
-}
+type safeCSVWriter = exporter.SafeCSVWriter
 
 func newSafeCSVWriter(w io.Writer) *safeCSVWriter {
-	return &safeCSVWriter{w: csv.NewWriter(w)}
-}
-
-func (s *safeCSVWriter) Write(cells []string) error {
-	s.buf = s.buf[:0]
-	for _, c := range cells {
-		s.buf = append(s.buf, EscapeCSVCell(c))
-	}
-	if err := s.w.Write(s.buf); err != nil {
-		return fmt.Errorf("write csv: %w", err)
-	}
-	return nil
-}
-
-func (s *safeCSVWriter) Flush() error {
-	s.w.Flush()
-	return s.w.Error()
+	return exporter.NewSafeCSVWriter(w)
 }

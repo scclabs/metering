@@ -17,24 +17,27 @@ spec:
       - node.kubernetes.io/instance-type
       - nvidia.com/gpu.product
   export:
-    webhook:
-      url: https://metering-collector.example.org/v1/events
-      format: cloudevents
-      headers:
-        X-Source-Env: production
-      secretRef:
-        name: metering-webhook-secret   # keys: bearerToken and/or hmacSecret
-      timeout: 10s
-    s3:
-      endpoint: https://s3.us-east-1.amazonaws.com
-      region: us-east-1
-      bucket: cluster-metering-archive
-      prefix: metering/v1alpha1
-      format: json
-      compression: gzip
-      secretRef:
-        name: metering-s3-credentials   # keys: accessKeyId, secretAccessKey, [sessionToken]
-      timeout: 30s
+    sinks:
+      - name: collector-webhook
+        webhook:
+          url: https://metering-collector.example.org/v1/events
+          format: cloudevents
+          headers:
+            X-Source-Env: production
+          secretRef:
+            name: metering-webhook-secret   # keys: bearerToken and/or hmacSecret
+          timeout: 10s
+      - name: archive-s3
+        s3:
+          endpoint: https://s3.us-east-1.amazonaws.com
+          region: us-east-1
+          bucket: cluster-metering-archive
+          prefix: metering/v1alpha1
+          format: json
+          compression: gzip
+          secretRef:
+            name: metering-s3-credentials   # keys: accessKeyId, secretAccessKey, [sessionToken]
+          timeout: 30s
     requireExportBeforeDelete: true
     exportMaxHoldPeriod: 24h
     includeSummaries: true

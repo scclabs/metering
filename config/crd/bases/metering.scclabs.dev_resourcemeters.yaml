@@ -155,7 +155,9 @@ spec:
                     - message: exportMaxHoldPeriod must be non-negative
                       rule: duration(self) >= duration('0s')
                   file:
-                    description: File configures a local filesystem export sink.
+                    description: |-
+                      File configures a local filesystem export sink.
+                      Deprecated: prefer spec.export.sinks[].
                     properties:
                       compression:
                         default: none
@@ -192,8 +194,9 @@ spec:
                       in addition to ResourceUsage records when true.
                     type: boolean
                   kafka:
-                    description: Kafka configures a Kafka/Redpanda streaming export
-                      sink.
+                    description: |-
+                      Kafka configures a Kafka/Redpanda streaming export sink.
+                      Deprecated: prefer spec.export.sinks[].
                     properties:
                       brokers:
                         description: Brokers lists bootstrap broker host:port addresses.
@@ -270,8 +273,9 @@ spec:
                     - topic
                     type: object
                   otlp:
-                    description: OTLP configures an OpenTelemetry OTLP/HTTP logs export
-                      sink.
+                    description: |-
+                      OTLP configures an OpenTelemetry OTLP/HTTP logs export sink.
+                      Deprecated: prefer spec.export.sinks[].
                     properties:
                       compression:
                         default: gzip
@@ -303,11 +307,14 @@ spec:
                         maxProperties: 32
                         type: object
                         x-kubernetes-validations:
-                        - message: headers must not set credential, routing, or cloud
-                            metadata headers
+                        - message: headers must not set credential, framing, routing,
+                            or cloud metadata headers
                           rule: self.all(k, !(k.lowerAscii() in ['authorization',
                             'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                            'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                            'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url',
+                            'x-rewrite-url', 'content-length', 'transfer-encoding',
+                            'connection', 'upgrade', 'te', 'content-type', 'content-encoding',
+                            'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
                             && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
                             && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
                       insecureSkipVerify:
@@ -338,8 +345,9 @@ spec:
                       (defaults to true when any sink is configured).
                     type: boolean
                   s3:
-                    description: S3 configures an S3-compatible object storage export
-                      sink.
+                    description: |-
+                      S3 configures an S3-compatible object storage export sink.
+                      Deprecated: prefer spec.export.sinks[].
                     properties:
                       bucket:
                         description: Bucket is the destination S3 bucket name.
@@ -565,11 +573,15 @@ spec:
                               maxProperties: 32
                               type: object
                               x-kubernetes-validations:
-                              - message: headers must not set credential, routing,
-                                  or cloud metadata headers
+                              - message: headers must not set credential, framing,
+                                  routing, or cloud metadata headers
                                 rule: self.all(k, !(k.lowerAscii() in ['authorization',
                                   'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                                  'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                                  'x-metering-signature', 'forwarded', 'x-real-ip',
+                                  'x-original-url', 'x-rewrite-url', 'content-length',
+                                  'transfer-encoding', 'connection', 'upgrade', 'te',
+                                  'content-type', 'content-encoding', 'content-md5',
+                                  'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
                                   && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
                                   && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
                             insecureSkipVerify:
@@ -692,16 +704,21 @@ spec:
                                 type: string
                               description: |-
                                 Headers specifies additional static, non-sensitive HTTP headers sent with each request.
-                                Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
-                                Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
+                                Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
+                                Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
+                                Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
                               maxProperties: 32
                               type: object
                               x-kubernetes-validations:
-                              - message: headers must not set credential, routing,
-                                  or cloud metadata headers
+                              - message: headers must not set credential, framing,
+                                  routing, or cloud metadata headers
                                 rule: self.all(k, !(k.lowerAscii() in ['authorization',
                                   'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                                  'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                                  'x-metering-signature', 'forwarded', 'x-real-ip',
+                                  'x-original-url', 'x-rewrite-url', 'content-length',
+                                  'transfer-encoding', 'connection', 'upgrade', 'te',
+                                  'content-type', 'content-encoding', 'content-md5',
+                                  'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
                                   && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
                                   && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
                             insecureSkipVerify:
@@ -750,7 +767,9 @@ spec:
                     maxItems: 16
                     type: array
                   webhook:
-                    description: Webhook configures an HTTP webhook export sink.
+                    description: |-
+                      Webhook configures an HTTP webhook export sink.
+                      Deprecated: prefer spec.export.sinks[].
                     properties:
                       format:
                         default: json
@@ -771,16 +790,20 @@ spec:
                           type: string
                         description: |-
                           Headers specifies additional static, non-sensitive HTTP headers sent with each request.
-                          Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
-                          Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
+                          Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
+                          Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
+                          Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
                         maxProperties: 32
                         type: object
                         x-kubernetes-validations:
-                        - message: headers must not set credential, routing, or cloud
-                            metadata headers
+                        - message: headers must not set credential, framing, routing,
+                            or cloud metadata headers
                           rule: self.all(k, !(k.lowerAscii() in ['authorization',
                             'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                            'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host'])
+                            'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url',
+                            'x-rewrite-url', 'content-length', 'transfer-encoding',
+                            'connection', 'upgrade', 'te', 'content-type', 'content-encoding',
+                            'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
                             && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
                             && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
                       insecureSkipVerify:
@@ -821,6 +844,12 @@ spec:
                 - message: export.sinks names must be unique
                   rule: '!has(self.sinks) || self.sinks.all(a, self.sinks.filter(b,
                     b.name == a.name).size() == 1)'
+                - message: export.sinks names must not collide with legacy top-level
+                    sink fields
+                  rule: '!has(self.sinks) || self.sinks.all(s, !(s.name == ''webhook''
+                    && has(self.webhook)) && !(s.name == ''s3'' && has(self.s3)) &&
+                    !(s.name == ''file'' && has(self.file)) && !(s.name == ''otlp''
+                    && has(self.otlp)) && !(s.name == ''kafka'' && has(self.kafka)))'
               ledgerMode:
                 default: PerResourceOnSeal
                 description: |-

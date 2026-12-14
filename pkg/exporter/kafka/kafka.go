@@ -158,13 +158,14 @@ func Build(
 		}
 	}
 
-	// SEC-01: Refuse cleartext SASL credentials unless insecure transport is explicitly allowed.
+	// SEC-01 & SEC-03: Refuse cleartext Kafka connections by default unless insecure transport
+	// is explicitly enabled on the controller (--export-allow-insecure-http).
 	mech := cfg.SASLMechanism
-	if mech != "" && mech != meteringv1alpha1.KafkaSASLNone && !cfg.TLS && !policy.AllowInsecureHTTP {
+	if !cfg.TLS && !policy.AllowInsecureHTTP {
 		return nil, &exporter.ExportError{
 			Sink:   name,
 			Class:  exporter.ClassConfig,
-			Detail: "kafka SASL requires tls=true (or --export-allow-insecure-http)",
+			Detail: "cleartext kafka requires tls=true (or --export-allow-insecure-http)",
 		}
 	}
 
@@ -200,14 +201,24 @@ func Build(
 
 	dialFn := dialer.DialContext
 	if cfg.TLS {
-		td := &tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // explicitly configured by operator
-			},
+		// SEC-03: Bind ServerName dynamically to the dialed broker host on every connection
+		// (including dynamic brokers returned by Kafka MetadataResponse), while dialer.Control
+		// enforces the SSRF egress policy right before connect(2).
+		dialFn = func(dctx context.Context, network, host string) (net.Conn, error) {
+			serverName, _, splitErr := net.SplitHostPort(host)
+			if splitErr != nil {
+				serverName = host
+			}
+			td := &tls.Dialer{
+				NetDialer: dialer,
+				Config: &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					ServerName:         serverName,
+					InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // explicitly configured by operator
+				},
+			}
+			return td.DialContext(dctx, network, host)
 		}
-		dialFn = td.DialContext
 	}
 
 	opts := []kgo.Opt{

@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -39,11 +40,10 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/metering"
+	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
 
 const kindNamespace meteringv1alpha1.MeteredResourceKind = "Namespace"
-
-const standaloneWorkload = "_standalone"
 
 // resKey identifies one watched object in the resource work queue.
 type resKey struct {
@@ -83,7 +83,7 @@ func (m *Metering) setupResourceController(mgr ctrl.Manager) error {
 		WithOptions(controller.TypedOptions[resKey]{MaxConcurrentReconciles: m.opts.Workers})
 	c := mgr.GetCache()
 	b = b.WatchesRawSource(source.TypedKind[client.Object, resKey](c, client.Object(&corev1.Namespace{}),
-		namespaceHandler()))
+		m.namespaceHandler()))
 	for _, a := range m.adapters() {
 		if a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot {
 			if !m.volumeSnapshotsServed(context.Background()) {
@@ -128,22 +128,30 @@ func (m *Metering) gatewaysServed(ctx context.Context) bool {
 	return m.reader.List(ctx, l, client.Limit(1)) == nil
 }
 
-func namespaceHandler() handler.TypedEventHandler[client.Object, resKey] {
+func (m *Metering) namespaceHandler() handler.TypedEventHandler[client.Object, resKey] {
 	key := func(o client.Object) resKey { return resKey{Kind: kindNamespace, Name: o.GetName()} }
+	relevant := func(o client.Object) bool { return m.participatesInNamespace(o.GetName()) }
 	return handler.TypedFuncs[client.Object, resKey]{
 		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[client.Object], q resQueue) {
-			if terminating(e.Object) {
+			if relevant(e.Object) && terminating(e.Object) {
 				q.Add(key(e.Object))
 			}
 		},
 		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[client.Object], q resQueue) {
+			if !relevant(e.ObjectNew) {
+				return
+			}
 			if !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
-				!maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) ||
+				metering.HasWhitelistedAnnotationChange(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) ||
 				terminating(e.ObjectOld) != terminating(e.ObjectNew) {
 				q.Add(key(e.ObjectNew))
 			}
 		},
-		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[client.Object], q resQueue) { q.Add(key(e.Object)) },
+		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[client.Object], q resQueue) {
+			if relevant(e.Object) {
+				q.Add(key(e.Object))
+			}
+		},
 	}
 }
 
@@ -154,18 +162,33 @@ func terminating(o client.Object) bool {
 	return o.GetDeletionTimestamp() != nil
 }
 
-func (m *Metering) objectHandler(kind meteringv1alpha1.MeteredResourceKind) handler.TypedEventHandler[client.Object, resKey] {
+func (m *Metering) objectHandler(
+	kind meteringv1alpha1.MeteredResourceKind,
+) handler.TypedEventHandler[client.Object, resKey] {
 	key := func(o client.Object) resKey {
 		return resKey{Kind: kind, Namespace: o.GetNamespace(), Name: o.GetName()}
 	}
+	owned := func(o client.Object) bool {
+		if kind == meteringv1alpha1.MeteredKindNode {
+			return true
+		}
+		return m.ownsObject(kind, o.GetNamespace(), o.GetName())
+	}
 	return handler.TypedFuncs[client.Object, resKey]{
-		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[client.Object], q resQueue) { q.Add(key(e.Object)) },
+		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[client.Object], q resQueue) {
+			if owned(e.Object) {
+				q.Add(key(e.Object))
+			}
+		},
 		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[client.Object], q resQueue) {
-			if e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() {
+			if owned(e.ObjectNew) && e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() {
 				q.Add(key(e.ObjectNew))
 			}
 		},
 		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[client.Object], q resQueue) {
+			if !owned(e.Object) {
+				return
+			}
 			// The informer delivers the final object state; it is the only record of the deletion.
 			m.deleted.Record(key(e.Object), e.Object, m.now())
 			q.Add(key(e.Object))
@@ -176,7 +199,7 @@ func (m *Metering) objectHandler(kind meteringv1alpha1.MeteredResourceKind) hand
 func (m *Metering) reconcileResource(ctx context.Context, k resKey) (ctrl.Result, error) {
 	start := time.Now()
 	err := m.doReconcileResource(ctx, k)
-	metering.ObserveReconcileDuration("resource", metering.Result(err), time.Since(start))
+	prommetrics.ObserveReconcileDuration("resource", prommetrics.Result(err), time.Since(start))
 	return ctrl.Result{}, err
 }
 
@@ -189,7 +212,7 @@ func (m *Metering) doReconcileResource(ctx context.Context, k resKey) error {
 	if a == nil {
 		return nil
 	}
-	if k.Namespace != "" && slices.Contains(m.protected, k.Namespace) {
+	if k.Namespace != "" && !m.ownsObject(k.Kind, k.Namespace, k.Name) {
 		m.deleted.Pop(k)
 		return nil
 	}
@@ -226,9 +249,12 @@ func (m *Metering) doReconcileResource(ctx context.Context, k resKey) error {
 	return nil
 }
 
-// reconcileNamespace seals a terminating tenant Namespace (BUG-02) or re-evaluates every object in
-// it after a label/annotation change.
+// reconcileNamespace seals a terminating tenant Namespace or re-evaluates matched objects in it
+// after a relevant label or whitelisted annotation change.
 func (m *Metering) reconcileNamespace(ctx context.Context, name string, states []*meterState) error {
+	if !m.participatesInNamespace(name) {
+		return nil
+	}
 	var ns corev1.Namespace
 	err := m.client.Get(ctx, types.NamespacedName{Name: name}, &ns)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -236,6 +262,7 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 	}
 	nowSec := metering.FloorSec(m.now())
 	if apierrors.IsNotFound(err) || terminating(&ns) {
+		m.deleteNamespaceAnnotations(name)
 		for _, s := range states {
 			seals := s.engine.SealNamespace(name, nowSec, nil)
 			if err := m.handleSeals(ctx, s, seals); err != nil {
@@ -248,8 +275,11 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 		}
 		return nil
 	}
+	m.setNamespaceAnnotations(name, ns.Annotations)
 	for _, a := range m.adapters() {
-		if a.kind == meteringv1alpha1.MeteredKindNode || (a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) {
+		if a.kind == meteringv1alpha1.MeteredKindNode ||
+			(a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) ||
+			(a.kind == meteringv1alpha1.MeteredKindGateway && !m.gwEnabled.Load()) { // BUG-12
 			continue
 		}
 		l := a.newList()
@@ -257,6 +287,9 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 			return err
 		}
 		for _, obj := range a.items(l) {
+			if !m.ownsObject(a.kind, name, obj.GetName()) {
+				continue
+			}
 			for _, s := range states {
 				if err := m.observe(ctx, s, a, obj, nil); err != nil {
 					return err
@@ -264,15 +297,22 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 			}
 		}
 	}
-	if slices.ContainsFunc(states, func(s *meterState) bool { return s.spec().Spec.MetersKind(meteringv1alpha1.MeteredKindNode) }) {
+	if m.ownsNamespace(name) &&
+		slices.ContainsFunc(states, func(s *meterState) bool {
+			return s.spec().Spec.MetersKind(meteringv1alpha1.MeteredKindNode)
+		}) {
 		a := m.adapterFor(meteringv1alpha1.MeteredKindNode)
 		var nodes corev1.NodeList
 		if err := m.client.List(ctx, &nodes); err != nil {
 			return err
 		}
 		for i := range nodes.Items {
+			node := &nodes.Items[i]
 			for _, s := range states {
-				if err := m.observe(ctx, s, a, &nodes.Items[i], nil); err != nil {
+				if a.tenantNS(s.config(), node) != name {
+					continue
+				}
+				if err := m.observe(ctx, s, a, node, nil); err != nil {
 					return err
 				}
 			}
@@ -299,7 +339,11 @@ func (m *Metering) observe(
 		return m.handleSeals(ctx, s, s.engine.Forget(uid, nowSec, nil))
 	}
 	nsName := a.tenantNS(c, obj)
-	if !m.ownsNamespace(nsName) {
+	if a.kind == meteringv1alpha1.MeteredKindNode {
+		if !m.ownsNamespace(nsName) {
+			return forget()
+		}
+	} else if !m.ownsObject(a.kind, nsName, obj.GetName()) {
 		return forget()
 	}
 	var ns corev1.Namespace
@@ -309,7 +353,9 @@ func (m *Metering) observe(
 		}
 		return err
 	}
-	if (terminating(&ns) && deletedAt == nil) || !namespaceMatches(c, &ns) || !objectMatches(c, a.kind, obj) {
+	nsOK, _ := metering.MatchNamespace(c.meter.Spec.Selector, c.nsSel, &ns, m.protected)
+	objOK, _ := metering.MatchObject(&c.meter.Spec, c.objSel, c.nodeSel, a.kind, obj, m.protected)
+	if (terminating(&ns) && deletedAt == nil) || !nsOK || !objOK {
 		return forget()
 	}
 	o, err := a.build(ctx, m, c, &ns, obj, deletedAt)
@@ -321,24 +367,6 @@ func (m *Metering) observe(
 	}
 	o.Attr = s.intern(o.Attr)
 	return m.handleSeals(ctx, s, s.engine.Observe(o, nowSec, nil))
-}
-
-func namespaceMatches(c *meterConfig, ns *corev1.Namespace) bool {
-	sel := c.meter.Spec.Selector
-	if len(sel.Namespaces) > 0 && !slices.Contains(sel.Namespaces, ns.Name) {
-		return false
-	}
-	if slices.Contains(sel.ExcludeNamespaces, ns.Name) {
-		return false
-	}
-	return c.nsSel.Matches(labels.Set(ns.Labels))
-}
-
-func objectMatches(c *meterConfig, kind meteringv1alpha1.MeteredResourceKind, obj client.Object) bool {
-	if kind == meteringv1alpha1.MeteredKindNode {
-		return c.nodeSel.Matches(labels.Set(obj.GetLabels()))
-	}
-	return c.objSel.Matches(labels.Set(obj.GetLabels()))
 }
 
 // attribution resolves the root workload and extracts dimensions for one object.
@@ -353,15 +381,41 @@ func (m *Metering) attribution(
 		if res.ForbiddenOwner != nil {
 			ctrl.LoggerFrom(ctx).V(1).Info("owner lookup forbidden; stopped workload traversal",
 				"namespace", ns.Name, "owner", res.ForbiddenOwner.Kind+"/"+res.ForbiddenOwner.Name)
+			m.emitForbiddenOwnerEvent(c.meter, res.ForbiddenOwner.APIVersion, res.ForbiddenOwner.Kind)
 		}
 	}
 	dims := metering.ExtractDimensions(c.meter.Spec.Dimensions, metering.DimensionSources{
-		NamespaceLabels: ns.Labels, NamespaceAnnotations: ns.Annotations,
+		NamespaceLabels: ns.Labels, NamespaceAnnotations: m.effectiveNamespaceAnnotations(ns),
 		WorkloadLabels: res.Labels, WorkloadAnnotations: res.Annotations,
 		NodeLabels: nodeLabels, ResourceLabels: obj.GetLabels(), ResourceAnnotations: obj.GetAnnotations(),
 		BuiltinFields: builtin, Extra: extra,
 	})
 	return metering.NewAttribution(res.WorkloadRef, res.OwnerChain, dims)
+}
+
+// emitForbiddenOwnerEvent emits a rate-limited OwnerResolutionForbidden Warning Event on meter (BUG-10).
+func (m *Metering) emitForbiddenOwnerEvent(meter *meteringv1alpha1.ResourceMeter, apiVersion, kind string) {
+	if m.recorder == nil || meter == nil || kind == "" {
+		return
+	}
+	now := m.now()
+	key := meter.Name + "|" + apiVersion + "|" + kind
+	m.forbiddenMu.Lock()
+	if last, ok := m.forbiddenSent[key]; ok && now.Sub(last) < forbiddenEventCooldown {
+		m.forbiddenMu.Unlock()
+		return
+	}
+	if len(m.forbiddenSent) >= 1024 {
+		for k, t := range m.forbiddenSent {
+			if now.Sub(t) >= forbiddenEventCooldown {
+				delete(m.forbiddenSent, k)
+			}
+		}
+	}
+	m.forbiddenSent[key] = now
+	m.forbiddenMu.Unlock()
+	m.recorder.Eventf(meter, nil, corev1.EventTypeWarning, "OwnerResolutionForbidden", "ResolveWorkload",
+		"Missing read RBAC for owner %s (%s); stopped workload traversal at accessible child", kind, apiVersion)
 }
 
 func newObservation(kind meteringv1alpha1.MeteredResourceKind, apiVersion string, obj client.Object, tenantNS string,
@@ -483,13 +537,78 @@ var adapterTable = []*adapter{
 	},
 }
 
-// list returns every cached object of the adapter's kind.
-func (a *adapter) list(ctx context.Context, m *Metering) ([]client.Object, error) {
+// listWith returns every object of the adapter's kind from the Informer cache (or directly from
+// the API reader when direct is true after a hot annotation-whitelist widening).
+func (a *adapter) listWith(ctx context.Context, m *Metering, direct bool) ([]client.Object, error) {
 	l := a.newList()
-	if err := m.client.List(ctx, l); err != nil {
+	r := client.Reader(m.client)
+	if direct && m.reader != nil {
+		r = m.reader
+	}
+	if err := r.List(ctx, l); err != nil {
 		return nil, err
 	}
 	return a.items(l), nil
+}
+
+// refreshNamespaceAnnotations fetches PartialObjectMetadata of live Namespaces via the direct API
+// reader whenever the annotation whitelist widens at runtime (CLN-06), so pre-existing Namespace
+// annotations stripped by the Informer cache before widening are available immediately without pod restart.
+func (m *Metering) refreshNamespaceAnnotations(ctx context.Context) {
+	if m.reader == nil {
+		return
+	}
+	var list metav1.PartialObjectMetadataList
+	list.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("NamespaceList"))
+	if err := m.reader.List(ctx, &list); err != nil {
+		return
+	}
+	m.nsAnnMu.Lock()
+	defer m.nsAnnMu.Unlock()
+	for i := range list.Items {
+		ns := &list.Items[i]
+		if !m.participatesInNamespace(ns.Name) {
+			continue
+		}
+		if proj := metering.ProjectAnnotations(ns.Annotations); len(proj) > 0 {
+			m.nsLiveAnn[ns.Name] = proj
+		} else {
+			delete(m.nsLiveAnn, ns.Name)
+		}
+	}
+}
+
+func (m *Metering) setNamespaceAnnotations(name string, ann map[string]string) {
+	proj := metering.ProjectAnnotations(ann)
+	m.nsAnnMu.Lock()
+	if len(proj) > 0 {
+		m.nsLiveAnn[name] = proj
+	} else {
+		delete(m.nsLiveAnn, name)
+	}
+	m.nsAnnMu.Unlock()
+}
+
+func (m *Metering) deleteNamespaceAnnotations(name string) {
+	m.nsAnnMu.Lock()
+	delete(m.nsLiveAnn, name)
+	m.nsAnnMu.Unlock()
+}
+
+func (m *Metering) effectiveNamespaceAnnotations(ns *corev1.Namespace) map[string]string {
+	m.nsAnnMu.RLock()
+	extra := m.nsLiveAnn[ns.Name]
+	m.nsAnnMu.RUnlock()
+	if len(extra) == 0 {
+		return ns.Annotations
+	}
+	if len(ns.Annotations) == 0 {
+		return extra
+	}
+	out := make(map[string]string, len(extra)+len(ns.Annotations))
+	maps.Copy(out, extra)
+	maps.Copy(out, ns.Annotations)
+	return out
 }
 
 func buildPod(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.Namespace, obj client.Object,
@@ -565,7 +684,6 @@ func buildService(ctx context.Context, m *Metering, c *meterConfig, ns *corev1.N
 	}
 	start, end, active := metering.ServiceLifecycle(svc, deletedAt, readyAt)
 	if !active {
-		// LoadBalancer downgraded or ingress withdrawn (BUG-07): stop accrual, keep the slot.
 		start = svc.CreationTimestamp.UTC()
 	}
 	o := newObservation(meteringv1alpha1.MeteredKindService, "v1", svc, ns.Name, start, end, active,

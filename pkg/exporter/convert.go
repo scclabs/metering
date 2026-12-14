@@ -81,6 +81,7 @@ func FromResourceUsage(u *meteringv1alpha1.ResourceUsage, clusterFallback string
 		ActiveSeconds: u.Status.ActiveSeconds,
 		Requests:      stringifyResourceList(u.Status.Requests),
 		Usage:         toExportUsage(u.Status.Usage),
+		ObservedPeak:  toExportPeak(u.Status.ObservedPeak),
 		Dimensions:    maps.Clone(u.Status.Dimensions),
 		ExportedAt:    resolveExportedAt(u.Status.ExportedAt),
 	}
@@ -150,12 +151,17 @@ func BuildSinksFromExportSpec(
 	}
 	normalized := spec.NormalizedSinks()
 	sinks := make([]Sink, 0, len(normalized))
+	seenNames := make(map[string]struct{}, len(normalized))
 	for i := range normalized {
 		ns := &normalized[i]
 		name := strings.TrimSpace(ns.Name)
 		if name == "" {
 			return nil, configError("sinks", "named sink requires a non-empty name")
 		}
+		if _, dup := seenNames[name]; dup {
+			return nil, configError(name, fmt.Sprintf("duplicate export sink name %q", name))
+		}
+		seenNames[name] = struct{}{}
 		var inner Sink
 		var err error
 		switch {
@@ -478,17 +484,27 @@ func resolveSecretCredentials(
 	return creds, nil
 }
 
-// Reserved headers that webhook.headers must never set (case-insensitive), plus hop-by-hop
-// framing headers that would corrupt the request.
+// Reserved headers that webhook.headers and otlp.headers must never set (case-insensitive), plus
+// hop-by-hop framing, reverse-proxy spoofing and cloud-metadata headers.
 var (
 	deniedHeaders = map[string]struct{}{
 		"authorization": {}, "proxy-authorization": {}, "cookie": {}, "set-cookie": {}, "host": {},
-		"x-metering-signature": {}, "x-forwarded-for": {}, "x-forwarded-host": {},
+		"x-metering-signature": {}, "forwarded": {}, "x-real-ip": {}, "x-original-url": {}, "x-rewrite-url": {},
 		"content-length": {}, "transfer-encoding": {}, "connection": {}, "upgrade": {}, "te": {},
 		"content-type": {}, "content-encoding": {}, "content-md5": {}, "accept-encoding": {},
 	}
-	deniedHeaderPrefixes = []string{"metadata", "x-amz-", "x-aws-", "x-google-"}
+	deniedHeaderPrefixes = []string{"x-forwarded-", "metadata", "x-amz-", "x-aws-", "x-google-"}
 )
+
+// DeniedHeaderNames returns the sorted list of exact lowercase HTTP header names rejected at runtime.
+func DeniedHeaderNames() []string {
+	return slices.Sorted(maps.Keys(deniedHeaders))
+}
+
+// DeniedHeaderPrefixes returns a copy of lowercase HTTP header prefixes rejected at runtime.
+func DeniedHeaderPrefixes() []string {
+	return slices.Clone(deniedHeaderPrefixes)
+}
 
 func isDeniedHeader(name string) bool {
 	lower := strings.ToLower(name)
@@ -604,5 +620,16 @@ func toExportUsage(u meteringv1alpha1.UsageQuantities) UsageQuantities {
 		StorageByteSeconds:          u.StorageByteSeconds,
 		SnapshotStorageByteSeconds:  u.SnapshotStorageByteSeconds,
 		ExtendedSeconds:             maps.Clone(u.ExtendedSeconds),
+	}
+}
+
+func toExportPeak(p *meteringv1alpha1.ObservedPeakUsage) *ObservedPeakUsage {
+	if p == nil || p.SampleCount <= 0 {
+		return nil
+	}
+	return &ObservedPeakUsage{
+		CPUMillicores: p.CPUMillicores,
+		MemoryBytes:   p.MemoryBytes,
+		SampleCount:   p.SampleCount,
 	}
 }

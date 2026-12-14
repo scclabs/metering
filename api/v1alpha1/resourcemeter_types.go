@@ -40,7 +40,7 @@ const (
 
 	DefaultWindowDuration        = time.Hour
 	MinWindowDuration            = time.Minute
-	MaxWindowDuration            = 24 * time.Hour
+	MaxWindowDuration            = time.Hour * 24
 	MaxRollupWindowDuration      = 720 * time.Hour
 	DefaultRetentionPeriod       = 168 * time.Hour
 	DefaultTenantNamespaceLabel  = "metering.scclabs.dev/tenant-namespace"
@@ -48,6 +48,17 @@ const (
 	DefaultRollupWindowDuration  = 24 * time.Hour
 	DefaultRollupRetentionPeriod = 720 * time.Hour
 )
+
+// AllMeteredResourceKinds is the canonical list of every MeteredResourceKind supported by the API.
+var AllMeteredResourceKinds = []MeteredResourceKind{
+	MeteredKindPod,
+	MeteredKindPVC,
+	MeteredKindVolumeSnapshot,
+	MeteredKindService,
+	MeteredKindNode,
+	MeteredKindResourceQuota,
+	MeteredKindGateway,
+}
 
 // ProtectedSystemNamespaces are never metered, even when listed explicitly in Selector.Namespaces.
 // The controller additionally protects its own Namespace (POD_NAMESPACE) at runtime.
@@ -231,11 +242,12 @@ type WebhookSinkSpec struct {
 	Format ExportFormat `json:"format,omitempty"`
 
 	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
-	// Credential, routing and cloud-metadata headers (Authorization, Proxy-Authorization, Cookie,
-	// Host, Metadata*, X-Amz-*, X-Aws-*, X-Google-*, X-Metering-Signature) are rejected.
+	// Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
+	// Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
+	// Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
-	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host']) && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, routing, or cloud metadata headers"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-') && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
 	Headers map[string]string `json:"headers,omitempty"`
 
 	// SecretRef optionally references a Secret (in the controller Namespace) providing
@@ -327,7 +339,7 @@ type OTLPSinkSpec struct {
 	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
-	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-forwarded-for', 'x-forwarded-host']) && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, routing, or cloud metadata headers"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-') && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
 	Headers map[string]string `json:"headers,omitempty"`
 
 	// SecretRef optionally references a Secret (in the controller Namespace) providing bearerToken.
@@ -446,24 +458,30 @@ type NamedExportSinkSpec struct {
 
 // ExportSpec configures sinks, window manifests, and retention hold behavior for sealed usage records.
 // +kubebuilder:validation:XValidation:rule="!has(self.sinks) || self.sinks.all(a, self.sinks.filter(b, b.name == a.name).size() == 1)",message="export.sinks names must be unique"
+// +kubebuilder:validation:XValidation:rule="!has(self.sinks) || self.sinks.all(s, !(s.name == 'webhook' && has(self.webhook)) && !(s.name == 's3' && has(self.s3)) && !(s.name == 'file' && has(self.file)) && !(s.name == 'otlp' && has(self.otlp)) && !(s.name == 'kafka' && has(self.kafka)))",message="export.sinks names must not collide with legacy top-level sink fields"
 type ExportSpec struct {
 	// Webhook configures an HTTP webhook export sink.
+	// Deprecated: prefer spec.export.sinks[].
 	// +optional
 	Webhook *WebhookSinkSpec `json:"webhook,omitempty"`
 
 	// S3 configures an S3-compatible object storage export sink.
+	// Deprecated: prefer spec.export.sinks[].
 	// +optional
 	S3 *S3SinkSpec `json:"s3,omitempty"`
 
 	// File configures a local filesystem export sink.
+	// Deprecated: prefer spec.export.sinks[].
 	// +optional
 	File *FileSinkSpec `json:"file,omitempty"`
 
 	// OTLP configures an OpenTelemetry OTLP/HTTP logs export sink.
+	// Deprecated: prefer spec.export.sinks[].
 	// +optional
 	OTLP *OTLPSinkSpec `json:"otlp,omitempty"`
 
 	// Kafka configures a Kafka/Redpanda streaming export sink.
+	// Deprecated: prefer spec.export.sinks[].
 	// +optional
 	Kafka *KafkaSinkSpec `json:"kafka,omitempty"`
 

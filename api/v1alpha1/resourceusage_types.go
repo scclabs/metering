@@ -41,12 +41,24 @@ const (
 	LabelExported = "metering.scclabs.dev/exported"
 	// LabelClusterName identifies the cluster from which the usage record originated.
 	LabelClusterName = "metering.scclabs.dev/cluster"
+	// LabelShard identifies the 0-based controller shard that owns and sealed this ledger record.
+	LabelShard = "metering.scclabs.dev/shard"
 )
 
-// Standard condition types and reasons for ledger records.
+// Standard condition types and reasons for ResourceMeter and ledger records.
 const (
-	// ConditionReady reports that the ledger record is sealed and consistent.
+	// ConditionReady reports that the policy or ledger record is active/sealed and consistent.
 	ConditionReady = "Ready"
+	// ConditionPaused reports whether a ResourceMeter is suspended via spec.paused.
+	ConditionPaused = "Paused"
+	// ConditionOverlapDetected reports selector overlap across active ResourceMeters.
+	ConditionOverlapDetected = "OverlapDetected"
+	// ConditionExportConfigured reports whether configured export sinks validated cleanly.
+	ConditionExportConfigured = "ExportConfigured"
+	// ConditionVolumeSnapshotAvailable reports missing VolumeSnapshot CRDs or RBAC when selected.
+	ConditionVolumeSnapshotAvailable = "VolumeSnapshotAvailable"
+	// ConditionGatewayAvailable reports missing Gateway API CRDs or RBAC when selected.
+	ConditionGatewayAvailable = "GatewayAvailable"
 	// ConditionExported reports export progress to configured sinks.
 	ConditionExported = "Exported"
 
@@ -140,7 +152,7 @@ type ActiveTimeRange struct {
 
 // UsageQuantities stores lossless cumulative resource-time integrals in base integer units.
 // Values saturate at the int64 maximum instead of wrapping around, and never decrease.
-// +kubebuilder:validation:XValidation:rule="(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds : 0)",message="usage quantities are monotonic and cannot decrease"
+// +kubebuilder:validation:XValidation:rule="(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds : 0) && (!has(oldSelf.extendedSeconds) || oldSelf.extendedSeconds.all(k, has(self.extendedSeconds) && k in self.extendedSeconds && self.extendedSeconds[k] >= oldSelf.extendedSeconds[k]))",message="usage quantities are monotonic and cannot decrease"
 type UsageQuantities struct {
 	// CPUMilliCoreSeconds accumulates requested CPU in millicore-seconds (1 core * 1s = 1000).
 	// +optional

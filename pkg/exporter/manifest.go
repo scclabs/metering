@@ -21,8 +21,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,26 +58,56 @@ type ManifestSink interface {
 	ExportManifest(ctx context.Context, manifest WindowManifest) error
 }
 
-// BuildWindowManifest constructs a deterministic reconciliation manifest from a window's sealed records.
-func BuildWindowManifest(
-	cluster, meter string,
-	shardIndex, shardTotal int,
-	windowStart, windowEnd, now time.Time,
-	records []ExportRecord,
-) WindowManifest {
-	totals := make(map[string]int64, 8)
-	uids := make([]string, 0, len(records))
-	for _, r := range records {
-		addPositive(totals, "cpu", r.Usage.CPUMilliCoreSeconds)
-		addPositive(totals, "memory", r.Usage.MemoryByteSeconds)
-		addPositive(totals, "ephemeral-storage", r.Usage.EphemeralStorageByteSeconds)
-		addPositive(totals, "storage", r.Usage.StorageByteSeconds)
-		addPositive(totals, "snapshot-storage", r.Usage.SnapshotStorageByteSeconds)
-		for k, v := range r.Usage.ExtendedSeconds {
-			addPositive(totals, k, v)
-		}
-		uids = append(uids, r.UID+"/"+r.Namespace+"/"+r.Name)
+// ManifestAccumulator incrementally accumulates every sealed ResourceUsage record of one UTC window
+// across both mid-window lifecycle terminations and boundary seals (fixing BUG-01).
+type ManifestAccumulator struct {
+	mu          sync.Mutex
+	windowStart time.Time
+	windowEnd   time.Time
+	totals      map[string]int64
+	uids        []string
+	seen        map[string]struct{}
+}
+
+// NewManifestAccumulator initializes an accumulator for [windowStart, windowEnd).
+func NewManifestAccumulator(windowStart, windowEnd time.Time) *ManifestAccumulator {
+	return &ManifestAccumulator{
+		windowStart: windowStart.UTC(),
+		windowEnd:   windowEnd.UTC(),
+		totals:      make(map[string]int64, 8),
+		seen:        make(map[string]struct{}),
 	}
+}
+
+// Add records one sealed ExportRecord into the window accumulator (idempotent by record identity).
+func (a *ManifestAccumulator) Add(r ExportRecord) {
+	id := r.UID + "/" + r.Namespace + "/" + r.Name
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, dup := a.seen[id]; dup {
+		return
+	}
+	a.seen[id] = struct{}{}
+	addPositive(a.totals, "cpu", r.Usage.CPUMilliCoreSeconds)
+	addPositive(a.totals, "memory", r.Usage.MemoryByteSeconds)
+	addPositive(a.totals, "ephemeral-storage", r.Usage.EphemeralStorageByteSeconds)
+	addPositive(a.totals, "storage", r.Usage.StorageByteSeconds)
+	addPositive(a.totals, "snapshot-storage", r.Usage.SnapshotStorageByteSeconds)
+	for k, v := range r.Usage.ExtendedSeconds {
+		addPositive(a.totals, k, v)
+	}
+	a.uids = append(a.uids, id)
+}
+
+// Build finalizes a deterministic WindowManifest snapshot from the accumulated records.
+func (a *ManifestAccumulator) Build(cluster, meter string, shardIndex, shardTotal int, now time.Time) WindowManifest {
+	a.mu.Lock()
+	uids := slices.Clone(a.uids)
+	totals := make(map[string]int64, len(a.totals))
+	maps.Copy(totals, a.totals)
+	ws, we := a.windowStart, a.windowEnd
+	a.mu.Unlock()
+
 	slices.Sort(uids)
 	h := sha256.New()
 	for _, u := range uids {
@@ -92,13 +124,27 @@ func BuildWindowManifest(
 		MeterRef:        meter,
 		ShardIndex:      shardIndex,
 		ShardTotal:      max(shardTotal, 1),
-		WindowStart:     windowStart.UTC(),
-		WindowEnd:       windowEnd.UTC(),
-		RecordCount:     len(records),
+		WindowStart:     ws,
+		WindowEnd:       we,
+		RecordCount:     len(uids),
 		Totals:          totals,
 		BatchHashes:     hashes,
 		GeneratedAt:     now.UTC(),
 	}
+}
+
+// BuildWindowManifest constructs a deterministic reconciliation manifest from a window's sealed records.
+func BuildWindowManifest(
+	cluster, meter string,
+	shardIndex, shardTotal int,
+	windowStart, windowEnd, now time.Time,
+	records []ExportRecord,
+) WindowManifest {
+	acc := NewManifestAccumulator(windowStart, windowEnd)
+	for i := range records {
+		acc.Add(records[i])
+	}
+	return acc.Build(cluster, meter, shardIndex, shardTotal, now)
 }
 
 func addPositive(dst map[string]int64, k string, v int64) {
@@ -112,6 +158,8 @@ func addPositive(dst map[string]int64, k string, v int64) {
 	dst[k] += v
 }
 
+// manifestRelativeSegments returns collision-free relative storage segments for a WindowManifest,
+// embedding the full UTC window timestamp so sub-hour windows (e.g. 5m/15m) never overwrite each other (BUG-02).
 func manifestRelativeSegments(m WindowManifest) []string {
 	cluster := strings.TrimSpace(m.ClusterName)
 	if cluster == "" {
@@ -124,6 +172,6 @@ func manifestRelativeSegments(m WindowManifest) []string {
 		"meter=" + sanitizeKeyComponent(m.MeterRef),
 		"date=" + ws.Format("2006-01-02"),
 		"hour=" + ws.Format("15"),
-		fmt.Sprintf("shard-%d-of-%d.json", m.ShardIndex, max(m.ShardTotal, 1)),
+		fmt.Sprintf("window-%s-shard-%d-of-%d.json", ws.Format(windowStampFormat), m.ShardIndex, max(m.ShardTotal, 1)),
 	}
 }

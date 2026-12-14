@@ -27,14 +27,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/parquet-go/parquet-go"
+	parquetgo "github.com/parquet-go/parquet-go"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
-	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/parquet"
 )
 
 func TestCLIExportParquetAndOpsCommands(t *testing.T) {
@@ -150,7 +150,7 @@ func TestCLIExportParquetAndOpsCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export parquet: %v", err)
 	}
-	rows, err := parquet.Read[exporter.ParquetRow](bytes.NewReader(out.Bytes()), int64(out.Len()))
+	rows, err := parquetgo.Read[parquet.Row](bytes.NewReader(out.Bytes()), int64(out.Len()))
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("read exported parquet: err=%v rows=%d", err, len(rows))
 	}
@@ -194,5 +194,104 @@ func TestCLIExportParquetAndOpsCommands(t *testing.T) {
 	}
 	if audRep.WindowGaps != 1 || audRep.Overlaps != 1 || audRep.Saturated != 1 {
 		t.Fatalf("unexpected audit report: %+v", audRep)
+	}
+}
+
+func TestExplainGatewaySnapshotAndNodeMatching(t *testing.T) {
+	const ns = "team-a"
+	now := time.Date(2026, 5, 1, 12, 30, 0, 0, time.UTC)
+
+	meters := meteringv1alpha1.ResourceMeterList{
+		Items: []meteringv1alpha1.ResourceMeter{{
+			ObjectMeta: metav1.ObjectMeta{Name: "infra-meter"},
+			Spec: meteringv1alpha1.ResourceMeterSpec{
+				Selector: meteringv1alpha1.ResourceSelector{
+					Namespaces: []string{ns},
+					ResourceTypes: []meteringv1alpha1.MeteredResourceKind{
+						meteringv1alpha1.MeteredKindGateway,
+						meteringv1alpha1.MeteredKindVolumeSnapshot,
+						meteringv1alpha1.MeteredKindNode,
+					},
+				},
+				NodeMetering: &meteringv1alpha1.NodeMeteringPolicy{
+					NodeSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"dedicated": "true"},
+					},
+				},
+			},
+		}},
+	}
+
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+	unmatchedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-node"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+		},
+	}
+	gwJSON := `{"apiVersion":"gateway.networking.k8s.io/v1","kind":"Gateway",` +
+		`"metadata":{"name":"gw-1","namespace":"team-a","uid":"gw-uid",` +
+		`"creationTimestamp":"2026-05-01T10:00:00Z"},` +
+		`"spec":{"gatewayClassName":"envoy"},` +
+		`"status":{"addresses":[{"value":"203.0.113.10"}],` +
+		`"conditions":[{"type":"Programmed","status":"True","lastTransitionTime":"2026-05-01T10:01:00Z"}]}}`
+	vsJSON := `{"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot",` +
+		`"metadata":{"name":"snap-1","namespace":"team-a","uid":"vs-uid",` +
+		`"creationTimestamp":"2026-05-01T10:00:00Z"},` +
+		`"spec":{"volumeSnapshotClassName":"csi-snap"},` +
+		`"status":{"readyToUse":true,"restoreSize":"20Gi","creationTime":"2026-05-01T10:02:00Z"}}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/metering.scclabs.dev/v1alpha1/resourcemeters":
+			_ = json.NewEncoder(w).Encode(meters)
+		case "/api/v1/namespaces/team-a":
+			_ = json.NewEncoder(w).Encode(nsObj)
+		case "/api/v1/nodes/shared-node":
+			_ = json.NewEncoder(w).Encode(unmatchedNode)
+		case "/apis/gateway.networking.k8s.io/v1/namespaces/team-a/gateways/gw-1":
+			_, _ = w.Write([]byte(gwJSON))
+		case "/apis/snapshot.storage.k8s.io/v1/namespaces/team-a/volumesnapshots/snap-1":
+			_, _ = w.Write([]byte(vsJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	runExplain := func(target string) explainReport {
+		var out, errOut bytes.Buffer
+		err := Run(context.Background(), Options{
+			LoadConfig: func(string, string) (*rest.Config, string, error) {
+				return &rest.Config{Host: srv.URL}, ns, nil
+			},
+			Out: &out, ErrOut: &errOut, Now: func() time.Time { return now },
+		}, []string{"explain", target, "-n", ns, "-o", "json"})
+		if err != nil {
+			t.Fatalf("explain %s: %v", target, err)
+		}
+		var rep explainReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal explain %s: %v", target, err)
+		}
+		return rep
+	}
+
+	gwRep := runExplain("gw/gw-1")
+	if !gwRep.Meters[0].Matched || !gwRep.Meters[0].Active ||
+		gwRep.Meters[0].Dimensions["gatewayClassName"] != "envoy" {
+		t.Fatalf("unexpected gateway explain: %+v", gwRep)
+	}
+
+	vsRep := runExplain("vs/snap-1")
+	if !vsRep.Meters[0].Matched || !vsRep.Meters[0].Active ||
+		vsRep.Meters[0].Dimensions["volumeSnapshotClassName"] != "csi-snap" {
+		t.Fatalf("unexpected volumesnapshot explain: %+v", vsRep)
+	}
+
+	nodeRep := runExplain("node/shared-node")
+	if nodeRep.Meters[0].Matched {
+		t.Fatalf("expected unmatched node without tenant label to report Matched=false: %+v", nodeRep)
 	}
 }

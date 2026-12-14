@@ -1,5 +1,5 @@
-# Meters every supported resource kind. VolumeSnapshot metering requires the
-# snapshot.storage.k8s.io CRDs and the Helm value rbac.features.snapshots=true.
+# Meters every supported resource kind. VolumeSnapshot metering requires snapshot.storage.k8s.io CRDs
+# and rbac.features.snapshots=true; Gateway metering requires gateway.networking.k8s.io CRDs and rbac.features.gatewayApi=true.
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
@@ -14,6 +14,7 @@ spec:
       - PersistentVolumeClaim
       - VolumeSnapshot
       - Service
+      - Gateway
       - Node
       - ResourceQuota
   windowDuration: 1h
@@ -52,6 +53,13 @@ spec:
       - runtimeClassName
       - qosClass
       - nodeName
+      - schedulerName
+      - serviceAccountName
+      - topologyZone
+      - topologyRegion
+      - instanceType
+      - arch
+      - draDeviceClasses
     keyAliases:
       node.kubernetes.io/instance-type: instance_type
       nvidia.com/gpu.product: gpu_model

@@ -36,8 +36,8 @@ import (
 const (
 	spillMagic       = "MWAL"
 	spillFileExt     = ".wal"
-	spillDirPerm     = 0o750
-	spillFilePerm    = 0o640
+	spillDirPerm     = 0o700
+	spillFilePerm    = 0o600
 	spillHeaderLen   = 8 // 4-byte magic + 4-byte CRC32
 	maxSpillSegments = 1024
 )
@@ -68,6 +68,15 @@ func NewSpilloverWAL(dir string, maxBytes int64, onDrop func(count int)) (*Spill
 	dir = strings.TrimSpace(dir)
 	if dir == "" || maxBytes <= 0 {
 		return nil, nil
+	}
+	// SEC-02: Refuse pre-existing symlink paths before creating or opening the WAL directory.
+	if st, err := os.Lstat(dir); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("spillover WAL directory must not be a symlink")
+		}
+		if !st.IsDir() {
+			return nil, errors.New("spillover WAL path is not a directory")
+		}
 	}
 	if err := os.MkdirAll(dir, spillDirPerm); err != nil {
 		return nil, fmt.Errorf("create spillover dir: %w", err)
@@ -142,7 +151,7 @@ func (w *SpilloverWAL) Append(entries []SpillEntry) error {
 
 	seq := w.seq.Add(1)
 	name := fmt.Sprintf("%020d-%08d%s", time.Now().UTC().UnixNano(), seq, spillFileExt)
-	if err := writeFileAtomically(root, name, raw); err != nil {
+	if err := writeFileAtomicallyPerm(root, name, raw, spillFilePerm); err != nil {
 		return fmt.Errorf("write spill segment: %w", err)
 	}
 	w.bytes += int64(len(raw))

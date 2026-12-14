@@ -404,7 +404,9 @@ spec:
                     : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds
                     : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds
                     : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds
-                    : 0)'
+                    : 0) && (!has(oldSelf.extendedSeconds) || oldSelf.extendedSeconds.all(k,
+                    has(self.extendedSeconds) && k in self.extendedSeconds && self.extendedSeconds[k]
+                    >= oldSelf.extendedSeconds[k]))'
               windowClosed:
                 description: WindowClosed locks this record once the UTC window has
                   elapsed or the resource terminated.

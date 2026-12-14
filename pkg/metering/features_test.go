@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,7 +39,6 @@ import (
 )
 
 const (
-	testClusterProd   = "prod-cluster"
 	testMeterMain     = "main-meter"
 	testNodeGPU       = "gpu-node-01"
 	testStorageClass  = "nvme-fast"
@@ -50,13 +48,10 @@ const (
 	testQuotaName     = "tenant-quota"
 	testForbiddenKind = "RestrictedJob"
 	testQuotaReqCPU   = "requests.cpu"
-	testSinkWebhook   = "webhook"
-	testResultSuccess = "success"
 	testSidecar       = "sidecar"
 	testSharedKey     = "shared"
 	testLabelTier     = "tier"
 	testTierTraining  = "training"
-	testWorkerZero    = "worker-0"
 	testQty16Gi       = "16Gi"
 	testDimOrg        = "org"
 	testDimNSNote     = "ns-note"
@@ -656,90 +651,5 @@ func TestWorkloadResolverWithMetadataAndForbidden(t *testing.T) {
 	}
 	if forbRes.WorkloadRef.Kind != testForbiddenKind {
 		t.Fatalf("expected WorkloadRef=%s on forbidden stop, got %+v", testForbiddenKind, forbRes.WorkloadRef)
-	}
-}
-
-func resetAllMetricsForTest() {
-	TenantResourceUsageTotal.Reset()
-	OpenWindowsGauge.Reset()
-	WindowsSealedTotal.Reset()
-	RecordsExpiredTotal.Reset()
-	TrackedResourcesGauge.Reset()
-	DeletedBufferEvictionsTotal.Reset()
-	MetricCardinalityOverflowTotal.Reset()
-	ReconcileDurationSeconds.Reset()
-	ExportTotal.Reset()
-	ExportDurationSeconds.Reset()
-	RollupSummariesTotal.Reset()
-	metricGuardMu.Lock()
-	clear(trackedWorkloads)
-	clear(trackedExtNames)
-	metricGuardMu.Unlock()
-}
-
-func TestPrometheusSelfMonitoringMetrics(t *testing.T) {
-	resetAllMetricsForTest()
-	defer resetAllMetricsForTest()
-
-	RecordUsageDeltaWithCluster(testClusterProd, testMeterMain, testNamespace, testKindPod, testWorkerZero,
-		meteringv1alpha1.UsageQuantities{
-			CPUMilliCoreSeconds:        2000,
-			SnapshotStorageByteSeconds: 4096,
-		},
-	)
-	if v := testutil.ToFloat64(TenantResourceUsageTotal.WithLabelValues(
-		testClusterProd, testMeterMain, testNamespace, testKindPod, testWorkerZero,
-		"snapshot-storage", unitByteSeconds,
-	)); v != 4096 {
-		t.Fatalf("snapshot-storage metric = %v, want 4096", v)
-	}
-
-	SetOpenWindows(testClusterProd, testMeterMain, 7)
-	if v := testutil.ToFloat64(OpenWindowsGauge.WithLabelValues(testClusterProd, testMeterMain)); v != 7 {
-		t.Fatalf("OpenWindowsGauge = %v, want 7", v)
-	}
-
-	RecordWindowSealed(testClusterProd, testMeterMain, testKindPod)
-	if v := testutil.ToFloat64(WindowsSealedTotal.WithLabelValues(testClusterProd, testMeterMain, testKindPod)); v != 1 {
-		t.Fatalf("WindowsSealedTotal = %v, want 1", v)
-	}
-
-	RecordExpired(testClusterProd, testKindPod)
-	if v := testutil.ToFloat64(RecordsExpiredTotal.WithLabelValues(testClusterProd, testKindPod)); v != 1 {
-		t.Fatalf("RecordsExpiredTotal = %v, want 1", v)
-	}
-
-	SetTrackedResources(testClusterProd, testMeterMain, testKindPod, 12)
-	if v := testutil.ToFloat64(
-		TrackedResourcesGauge.WithLabelValues(testClusterProd, testMeterMain, testKindPod),
-	); v != 12 {
-		t.Fatalf("TrackedResourcesGauge = %v, want 12", v)
-	}
-
-	RecordDeletedBufferEviction(testKindPod)
-	if v := testutil.ToFloat64(DeletedBufferEvictionsTotal.WithLabelValues(testKindPod)); v != 1 {
-		t.Fatalf("DeletedBufferEvictionsTotal = %v, want 1", v)
-	}
-
-	ObserveReconcileDuration("resourcemeter", testResultSuccess, 250*time.Millisecond)
-	if c := testutil.CollectAndCount(ReconcileDurationSeconds); c != 1 {
-		t.Fatalf("ReconcileDurationSeconds series = %d, want 1", c)
-	}
-
-	RecordExport(testClusterProd, testMeterMain, testSinkWebhook, testResultSuccess)
-	if v := testutil.ToFloat64(
-		ExportTotal.WithLabelValues(testClusterProd, testMeterMain, testSinkWebhook, testResultSuccess),
-	); v != 1 {
-		t.Fatalf("ExportTotal = %v, want 1", v)
-	}
-
-	ObserveExportDuration(testSinkWebhook, 150*time.Millisecond)
-	if c := testutil.CollectAndCount(ExportDurationSeconds); c != 1 {
-		t.Fatalf("ExportDurationSeconds series = %d, want 1", c)
-	}
-
-	RecordRollupSummary(testClusterProd, testMeterMain)
-	if v := testutil.ToFloat64(RollupSummariesTotal.WithLabelValues(testClusterProd, testMeterMain)); v != 1 {
-		t.Fatalf("RollupSummariesTotal = %v, want 1", v)
 	}
 }
