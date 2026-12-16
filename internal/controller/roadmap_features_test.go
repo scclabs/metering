@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -63,18 +64,52 @@ func TestRollupCardinalityCapAndOverflow(t *testing.T) {
 	if s.pending["u3"].GroupByDimensions[dimInst] != metering.OverflowDimensionValue {
 		t.Fatalf("expected _overflow sentinel, got %+v", s.pending["u3"].GroupByDimensions)
 	}
+
+	// VULN-03: dimensionKeys-only partitioning must ALSO enforce MaxSummaryGroupsPerNS.
+	s2 := &meterState{
+		name:     meterRef,
+		pending:  map[string]metering.RollupContribution{},
+		nsGroups: map[int64]map[string]map[string]struct{}{},
+	}
+	d1 := metering.RollupContribution{Summary: "d-1", Namespace: nsTeamA, Bucket: bucket, Dims: map[string]string{"team": "a"}}
+	d2 := metering.RollupContribution{Summary: "d-2", Namespace: nsTeamA, Bucket: bucket, Dims: map[string]string{"team": "b"}}
+	if s2.addPendingWithCap("k1", d1, meterRef, 1) {
+		t.Fatalf("first dimensionKeys group should not overflow")
+	}
+	if !s2.addPendingWithCap("k2", d2, meterRef, 1) {
+		t.Fatalf("second dimensionKeys group should overflow cap=1 (VULN-03)")
+	}
+	if s2.pending["k2"].Dims[metering.OverflowDimensionValue] != metering.OverflowDimensionValue {
+		t.Fatalf("expected Dims collapsed to _overflow, got %+v", s2.pending["k2"].Dims)
+	}
 }
 
 func TestExtractPodMetricsTotals(t *testing.T) {
+	const (
+		nameKey = "name"
+		memKey  = "memory"
+	)
 	obj := map[string]any{
 		"containers": []any{
-			map[string]any{"name": "a", "usage": map[string]any{"cpu": "250m", "memory": "128Mi"}},
-			map[string]any{"name": "b", "usage": map[string]any{"cpu": "750m", "memory": "128Mi"}},
+			map[string]any{nameKey: "a", recordUsage: map[string]any{"cpu": "250m", memKey: "128Mi"}},
+			map[string]any{nameKey: "b", recordUsage: map[string]any{"cpu": "750m", memKey: "128Mi"}},
 		},
 	}
 	cpu, mem := extractPodMetricsTotals(obj)
 	if cpu != 1000 || mem != 256*1024*1024 {
 		t.Fatalf("extractPodMetricsTotals = (%d, %d), want (1000, %d)", cpu, mem, 256*1024*1024)
+	}
+
+	// VULN-01: Extreme container usage sums must saturate at MaxInt64 instead of wrapping negative.
+	huge := map[string]any{
+		"containers": []any{
+			map[string]any{nameKey: "a", recordUsage: map[string]any{memKey: "5000000000000000000"}},
+			map[string]any{nameKey: "b", recordUsage: map[string]any{memKey: "5000000000000000000"}},
+		},
+	}
+	_, satMem := extractPodMetricsTotals(huge)
+	if satMem != math.MaxInt64 {
+		t.Fatalf("expected saturated MaxInt64 memory, got %d (VULN-01)", satMem)
 	}
 }
 

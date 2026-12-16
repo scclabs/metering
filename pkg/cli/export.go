@@ -19,7 +19,6 @@ package cli
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -27,13 +26,15 @@ import (
 	"time"
 
 	"github.com/scclabs/metering/pkg/exporter"
-	"github.com/scclabs/metering/pkg/exporter/parquet"
 )
 
 const (
 	formatJSONL   = "jsonl"
 	formatCSV     = "csv"
+	formatCSVWide = "csv-wide"
 	formatParquet = "parquet"
+
+	exportBufSize = 64 << 10
 )
 
 const exportUsage = `Stream metering records in a machine-readable format (API list order, one page at a time).
@@ -47,25 +48,30 @@ Export flags:
                             cloudevents one CloudEvents v1.0 envelope per line
                             focus       one vendor-neutral FOCUS-style usage row per line
                             parquet     Apache Parquet columnar file (flattened usage rows)
-                            csv         one flat row per record with the same usage columns as
-                                        "query -o csv" (totalStorageGiBHours = pvc + snapshot)
+                            csv         canonical flattened lossless long CSV (18 snake_case columns,
+                                        identical to S3/File sink CSV, RFC3339 timestamps, integer quantity_seconds)
+                            csv-wide    one wide human-unit row per record matching "query -o csv" columns
+                                        (totalStorageGiBHours = pvc + snapshot)
       --compression CODEC   Parquet codec: zstd (default), snappy, gzip, none
-
-CSV columns:
-  recordType, cluster, namespace, name, meter, kind, resourceName, workloadKind, workloadName,
-  windowStart, windowEnd, activeSeconds, records, cpuCoreHours, memoryGiBHours,
-  ephemeralGiBHours, pvcStorageGiBHours, snapshotGiBHours, totalStorageGiBHours,
-  extendedUnitsHours, dimensions
 
 ` + selectionUsage
 
-func exportCSVHeader() []string {
+func exportWideCSVHeader() []string {
 	cols := []string{
 		"recordType", "cluster", "namespace", "name", "meter", "kind", "resourceName",
 		"workloadKind", "workloadName", "windowStart", "windowEnd", "activeSeconds", "records",
 	}
 	cols = append(cols, usageColumns...)
 	return append(cols, "dimensions")
+}
+
+func validateCompressionCodec(codec string) error {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "", "zstd", "snappy", "gzip", "none":
+		return nil
+	default:
+		return fmt.Errorf("unsupported --compression %q: must be zstd, snappy, gzip or none", codec)
+	}
 }
 
 func runExport(ctx context.Context, opts Options, g *globalFlags, args []string) error {
@@ -80,14 +86,17 @@ func runExport(ctx context.Context, opts Options, g *globalFlags, args []string)
 	if err := parseSubcommand(fs, args); err != nil {
 		return helpOrErr(err, opts.Out, exportUsage)
 	}
+	if err := validateCompressionCodec(compression); err != nil {
+		return err
+	}
 
-	bw := bufio.NewWriter(opts.Out)
+	bw := bufio.NewWriterSize(opts.Out, exportBufSize)
 	rw, err := newRecordWriter(bw, format, compression)
 	if err != nil {
 		return err
 	}
+	// Do not flush buffered partial output when streaming fails (ROB-07).
 	if err := forEachRecord(ctx, opts, g, sf, rw.write); err != nil {
-		_ = bw.Flush()
 		return err
 	}
 	if err := rw.close(); err != nil {
@@ -105,48 +114,39 @@ type recordWriter interface {
 func newRecordWriter(w io.Writer, format, compression string) (recordWriter, error) {
 	switch norm := strings.ToLower(strings.TrimSpace(format)); norm {
 	case formatJSONL:
-		return &jsonlWriter{w: w, format: exporter.FormatJSON}, nil
+		return &jsonlWriter{w: w, format: exporter.FormatJSON, buf: make([]byte, 0, 1024)}, nil
 	case exporter.FormatCloudEvents, exporter.FormatFOCUS:
-		return &jsonlWriter{w: w, format: norm}, nil
+		return &jsonlWriter{w: w, format: norm, buf: make([]byte, 0, 1024)}, nil
 	case exporter.FormatJSON:
-		return &jsonArrayWriter{w: w}, nil
+		return &jsonArrayWriter{w: w, buf: make([]byte, 0, 1024)}, nil
 	case formatParquet:
-		return &parquetRecordWriter{sw: parquet.NewStreamWriter(w, compression)}, nil
+		return newParquetRecordWriter(w, compression)
 	case formatCSV:
-		cw := newSafeCSVWriter(w)
-		if err := cw.Write(exportCSVHeader()); err != nil {
-			return nil, err
-		}
-		return &csvRecordWriter{cw: cw}, nil
+		return &csvFlattenedWriter{sw: exporter.NewCSVStreamWriter(w)}, nil
+	case formatCSVWide:
+		return &csvWideRecordWriter{cw: newSafeCSVWriter(w), row: make([]string, 0, 21)}, nil
 	default:
 		return nil, fmt.Errorf(
-			"unsupported --format %q: must be json, jsonl, cloudevents, focus, parquet or csv", format)
+			"unsupported --format %q: must be json, jsonl, cloudevents, focus, parquet, csv or csv-wide", format)
 	}
-}
-
-type parquetRecordWriter struct {
-	sw *parquet.StreamWriter
-}
-
-func (p *parquetRecordWriter) write(rec exporter.ExportRecord) error {
-	return p.sw.WriteRecord(rec)
-}
-
-func (p *parquetRecordWriter) close() error {
-	return p.sw.Close()
 }
 
 type jsonlWriter struct {
 	w      io.Writer
 	format string
+	buf    []byte
 }
 
 func (j *jsonlWriter) write(rec exporter.ExportRecord) error {
-	payload, err := exporter.FormatJSONL(j.format, []exporter.ExportRecord{rec})
+	var err error
+	j.buf, _, err = exporter.AppendJSONL(j.buf[:0], j.format, rec)
 	if err != nil {
 		return err
 	}
-	_, err = j.w.Write(payload)
+	if len(j.buf) == 0 {
+		return nil
+	}
+	_, err = j.w.Write(j.buf)
 	return err
 }
 
@@ -155,22 +155,19 @@ func (j *jsonlWriter) close() error { return nil }
 type jsonArrayWriter struct {
 	w     io.Writer
 	count int
+	buf   []byte
 }
 
 func (j *jsonArrayWriter) write(rec exporter.ExportRecord) error {
-	payload, _, err := exporter.FormatRecord(exporter.FormatJSON, rec)
-	if err != nil {
-		return err
-	}
-	sep := ",\n"
+	j.buf = j.buf[:0]
 	if j.count == 0 {
-		sep = "[\n"
+		j.buf = append(j.buf, "[\n"...)
+	} else {
+		j.buf = append(j.buf, ",\n"...)
 	}
 	j.count++
-	if _, err := io.WriteString(j.w, sep); err != nil {
-		return err
-	}
-	_, err = j.w.Write(payload)
+	j.buf = rec.AppendJSON(j.buf)
+	_, err := j.w.Write(j.buf)
 	return err
 }
 
@@ -183,20 +180,49 @@ func (j *jsonArrayWriter) close() error {
 	return err
 }
 
-type csvRecordWriter struct {
-	cw *safeCSVWriter
+type csvFlattenedWriter struct {
+	sw *exporter.CSVStreamWriter
 }
 
-func (c *csvRecordWriter) write(rec exporter.ExportRecord) error {
+func (c *csvFlattenedWriter) write(rec exporter.ExportRecord) error {
+	return c.sw.WriteRecord(rec)
+}
+
+func (c *csvFlattenedWriter) close() error {
+	if err := c.sw.WriteHeader(); err != nil {
+		return err
+	}
+	return c.sw.Flush()
+}
+
+type csvWideRecordWriter struct {
+	cw          *safeCSVWriter
+	headerWrote bool
+	dimsBuf     []byte
+	row         []string
+}
+
+func (c *csvWideRecordWriter) writeHeader() error {
+	if c.headerWrote {
+		return nil
+	}
+	if err := c.cw.Write(exportWideCSVHeader()); err != nil {
+		return err
+	}
+	c.headerWrote = true
+	return nil
+}
+
+func (c *csvWideRecordWriter) write(rec exporter.ExportRecord) error {
+	if err := c.writeHeader(); err != nil {
+		return err
+	}
 	dims := "{}"
 	if len(rec.Dimensions) > 0 {
-		raw, err := json.Marshal(rec.Dimensions)
-		if err != nil {
-			return fmt.Errorf("marshal dimensions: %w", err)
-		}
-		dims = string(raw)
+		c.dimsBuf = exporter.AppendStringMapJSON(c.dimsBuf[:0], rec.Dimensions)
+		dims = string(c.dimsBuf)
 	}
-	row := []string{
+	c.row = append(c.row[:0],
 		rec.RecordType,
 		rec.ClusterName,
 		rec.Namespace,
@@ -210,9 +236,15 @@ func (c *csvRecordWriter) write(rec exporter.ExportRecord) error {
 		rec.WindowEnd.UTC().Format(time.RFC3339),
 		strconv.FormatInt(rec.ActiveSeconds, 10),
 		strconv.FormatInt(recordCount(rec), 10),
-	}
-	row = append(row, ToUsageHours(rec.Usage).cells(-1, ";")...)
-	return c.cw.Write(append(row, dims))
+	)
+	c.row = append(c.row, ToUsageHours(rec.Usage).cells(-1, ";")...)
+	c.row = append(c.row, dims)
+	return c.cw.Write(c.row)
 }
 
-func (c *csvRecordWriter) close() error { return c.cw.Flush() }
+func (c *csvWideRecordWriter) close() error {
+	if err := c.writeHeader(); err != nil {
+		return err
+	}
+	return c.cw.Flush()
+}

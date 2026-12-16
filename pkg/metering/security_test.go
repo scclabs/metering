@@ -64,7 +64,7 @@ func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
 
 	// Attacker Pod claims ownership by victim-deploy with a spoofed UID.
 	get := getterFromReader(fakeClient)
-	spoofedRef, spoofedChain := resolver.Resolve(ctx, get, testNamespace,
+	spoofed := resolver.ResolveWithMetadata(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "evil-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1,
@@ -74,15 +74,15 @@ func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
 			Controller: &isCtrl,
 		}},
 	)
-	if spoofedRef.Kind == testKindInferenceService || len(spoofedChain) > 1 {
+	if spoofed.WorkloadRef.Kind != testKindPod || len(spoofed.OwnerChain) != 0 {
 		t.Fatalf(
-			"UID-spoofed ownerReference must not climb into InferenceService: ref=%+v chain=%+v",
-			spoofedRef, spoofedChain,
+			"UID-spoofed ownerReference must fall back to selfRef without trusting spoofed owner: %+v",
+			spoofed,
 		)
 	}
 
 	// Verify real Deployment with genuine UID still resolves cleanly (cache not poisoned).
-	realRef, realChain := resolver.Resolve(ctx, get, testNamespace,
+	realRes := resolver.ResolveWithMetadata(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "good-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1,
@@ -92,8 +92,8 @@ func TestSecurityOwnerRefUIDSpoofingAndCachePoisoning(t *testing.T) {
 			Controller: &isCtrl,
 		}},
 	)
-	if realRef.Kind != testKindInferenceService || len(realChain) != 2 {
-		t.Fatalf("real Deployment resolution corrupted: ref=%+v chain=%+v", realRef, realChain)
+	if realRes.WorkloadRef.Kind != testKindInferenceService || len(realRes.OwnerChain) != 2 {
+		t.Fatalf("real Deployment resolution corrupted: ref=%+v chain=%+v", realRes.WorkloadRef, realRes.OwnerChain)
 	}
 }
 
@@ -106,7 +106,7 @@ func TestSecurityOwnerRefPathTraversalRejected(t *testing.T) {
 	isCtrl := true
 	self := meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1", UID: "p1"}
 	for _, badName := range []string{"../kube-system/coredns", ".", "..", `foo\bar`} {
-		wRef, chain := resolver.Resolve(context.Background(), getterFromReader(fakeClient), testNamespace, self,
+		res := resolver.ResolveWithMetadata(context.Background(), getterFromReader(fakeClient), testNamespace, self,
 			[]metav1.OwnerReference{{
 				APIVersion: testAppsV1,
 				Kind:       testKindDeployment,
@@ -115,8 +115,9 @@ func TestSecurityOwnerRefPathTraversalRejected(t *testing.T) {
 				Controller: &isCtrl,
 			}},
 		)
-		if wRef != self || chain != nil {
-			t.Fatalf("expected invalid owner name %q to fall back to selfRef, got ref=%+v chain=%+v", badName, wRef, chain)
+		if res.WorkloadRef != self || res.OwnerChain != nil {
+			t.Fatalf("expected invalid owner name %q to fall back to selfRef, got ref=%+v chain=%+v",
+				badName, res.WorkloadRef, res.OwnerChain)
 		}
 	}
 }
@@ -213,8 +214,9 @@ func assertPodCacheTransform(t *testing.T, oversized string) {
 		tp.Status.Conditions[1].Type != corev1.PodScheduled {
 		t.Fatalf("expected PodReady + PodScheduled retained and Initialized stripped, got %+v", tp.Status.Conditions)
 	}
-	if got := EffectivePodRequests(tp)[corev1.ResourceCPU]; got.MilliValue() != 4000 {
-		t.Fatalf("EffectivePodRequests after cache transform = %dm, want 4000m", got.MilliValue())
+	gotCPU := EffectivePodRequestsWithPolicy(tp, meteringv1alpha1.PodMeteringPolicy{}, nil)[corev1.ResourceCPU]
+	if gotCPU.MilliValue() != 4000 {
+		t.Fatalf("EffectivePodRequests after cache transform = %dm, want 4000m", gotCPU.MilliValue())
 	}
 }
 

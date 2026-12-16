@@ -131,7 +131,7 @@ func TestEffectivePodRequestsKEP753AndInPlaceResize(t *testing.T) {
 		},
 	}
 
-	got := EffectivePodRequests(pod)
+	got := EffectivePodRequestsWithPolicy(pod, meteringv1alpha1.PodMeteringPolicy{}, nil)
 	// regular(8000m) + sidecar(500m) = 8500m > initPeak(500m + 6000m = 6500m)
 	if cpu := got[corev1.ResourceCPU]; cpu.MilliValue() != 8500 {
 		t.Errorf("CPU = %dm, want 8500m", cpu.MilliValue())
@@ -156,7 +156,7 @@ func TestPodAndPVCLifecycleFiltering(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now()},
 		Status:     corev1.PodStatus{Phase: corev1.PodPending},
 	}
-	if _, _, active := PodLifecycle(unscheduledPod, nil); active {
+	if _, _, active := PodLifecycleWithPolicy(unscheduledPod, nil, meteringv1alpha1.PodStartPolicyScheduled); active {
 		t.Fatal("expected unscheduled Pending Pod to be inactive")
 	}
 
@@ -164,7 +164,7 @@ func TestPodAndPVCLifecycleFiltering(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now()},
 		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
 	}
-	if _, _, active := PVCLifecycle(unboundPVC, nil); active {
+	if _, _, active := PVCLifecycleWithBoundTime(unboundPVC, nil, nil); active {
 		t.Fatal("expected unbound Pending PVC to be inactive")
 	}
 }
@@ -231,36 +231,37 @@ func TestWorkloadResolverMultiHopAndCustomCRD(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. 3-hop chain: Pod -> ReplicaSet -> Deployment -> InferenceService (unregistered custom CRD)
-	wRef, chain := resolver.Resolve(ctx, get, testNamespace,
+	res1 := resolver.ResolveWithMetadata(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "pod-1"},
 		[]metav1.OwnerReference{{
 			APIVersion: testAppsV1, Kind: testKindReplicaSet, Name: rs.Name, UID: rs.UID, Controller: &isCtrl,
 		}},
 	)
-	if wRef.Kind != testKindInferenceService || wRef.Name != "qwen-72b" || len(chain) != 3 {
-		t.Fatalf("3-hop custom CRD resolution got workload=%+v, chain=%+v", wRef, chain)
+	if res1.WorkloadRef.Kind != testKindInferenceService ||
+		res1.WorkloadRef.Name != "qwen-72b" || len(res1.OwnerChain) != 3 {
+		t.Fatalf("3-hop custom CRD resolution got workload=%+v, chain=%+v", res1.WorkloadRef, res1.OwnerChain)
 	}
 
 	// 2. 2-hop native chain: Pod -> Job -> CronJob
-	cronWRef, _ := resolver.Resolve(ctx, get, testNamespace,
+	res2 := resolver.ResolveWithMetadata(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "etl-pod"},
 		[]metav1.OwnerReference{{
 			APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &isCtrl,
 		}},
 	)
-	if cronWRef.Kind != "CronJob" || cronWRef.Name != "nightly-etl" {
-		t.Fatalf("CronJob resolution got %+v", cronWRef)
+	if res2.WorkloadRef.Kind != "CronJob" || res2.WorkloadRef.Name != "nightly-etl" {
+		t.Fatalf("CronJob resolution got %+v", res2.WorkloadRef)
 	}
 
 	// 3. Direct 1-hop open-source CRD: Pod -> PyTorchJob (0 API objects needed)
-	ptWRef, _ := resolver.Resolve(ctx, get, testNamespace,
+	res3 := resolver.ResolveWithMetadata(ctx, get, testNamespace,
 		meteringv1alpha1.ObjectReference{APIVersion: "v1", Kind: testKindPod, Name: "sft-worker-0"},
 		[]metav1.OwnerReference{{
 			APIVersion: "kubeflow.org/v1", Kind: "PyTorchJob", Name: "llama3-sft", UID: "uid-pt", Controller: &isCtrl,
 		}},
 	)
-	if ptWRef.Kind != "PyTorchJob" || ptWRef.Name != "llama3-sft" {
-		t.Fatalf("PyTorchJob resolution got %+v", ptWRef)
+	if res3.WorkloadRef.Kind != "PyTorchJob" || res3.WorkloadRef.Name != "llama3-sft" {
+		t.Fatalf("PyTorchJob resolution got %+v", res3.WorkloadRef)
 	}
 }
 

@@ -36,9 +36,10 @@ import (
 const (
 	maxOwnerClimbDepth = 5
 	maxOwnerCacheSize  = 16384
-	// negativeOwnerTTL bounds how long Forbidden/NotFound owner lookups are cached, so RBAC
-	// grants or late-created owners are picked up without a restart.
+	// negativeOwnerTTL bounds how long Forbidden/NotFound/mismatch owner lookups are cached.
 	negativeOwnerTTL = 10 * time.Minute
+	// positiveOwnerTTL ensures workload label/annotation mutations are picked up without restarts.
+	positiveOwnerTTL = 15 * time.Minute
 )
 
 type ownerCacheKey struct {
@@ -61,6 +62,7 @@ type parentEntry struct {
 	labels         map[string]string
 	annotations    map[string]string
 	forbiddenOwner *metav1.OwnerReference
+	rejected       bool // true when UID mismatch or cross-namespace/cluster-scoped owner was blocked
 }
 
 type resolvedChainEntry struct {
@@ -70,6 +72,12 @@ type resolvedChainEntry struct {
 	labels         map[string]string
 	annotations    map[string]string
 	forbiddenOwner *metav1.OwnerReference
+}
+
+type parentFlight struct {
+	done  chan struct{}
+	entry parentEntry
+	ok    bool
 }
 
 // ResolvedWorkload carries the resolved root WorkloadRef, intermediate OwnerChain,
@@ -83,13 +91,17 @@ type ResolvedWorkload struct {
 }
 
 // WorkloadResolver resolves the top-level root workload of a Kubernetes object by
-// walking metadata.ownerReferences via PartialObjectMetadata with bounded generational caching.
+// walking metadata.ownerReferences via PartialObjectMetadata with bounded generational caching
+// and singleflight deduplication.
 type WorkloadResolver struct {
 	mu           sync.RWMutex
 	parentCurr   map[ownerCacheKey]parentEntry
 	parentPrev   map[ownerCacheKey]parentEntry
 	resolvedCurr map[ownerCacheKey]resolvedChainEntry
 	resolvedPrev map[ownerCacheKey]resolvedChainEntry
+
+	flightMu sync.Mutex
+	flights  map[ownerCacheKey]*parentFlight
 }
 
 // NewWorkloadResolver constructs an initialized WorkloadResolver.
@@ -97,21 +109,18 @@ func NewWorkloadResolver() *WorkloadResolver {
 	return &WorkloadResolver{
 		parentCurr:   make(map[ownerCacheKey]parentEntry),
 		resolvedCurr: make(map[ownerCacheKey]resolvedChainEntry),
+		flights:      make(map[ownerCacheKey]*parentFlight),
 	}
 }
 
-// Resolve walks ownerReferences up to maxOwnerClimbDepth and returns the top-level
-// WorkloadRef and the ordered OwnerChain (from immediate owner up to WorkloadRef).
-// When owners is empty, selfRef is returned as WorkloadRef with a nil OwnerChain.
-func (r *WorkloadResolver) Resolve(
-	ctx context.Context,
-	get ObjectGetter,
-	namespace string,
-	selfRef meteringv1alpha1.ObjectReference,
-	owners []metav1.OwnerReference,
-) (meteringv1alpha1.ObjectReference, []meteringv1alpha1.ObjectReference) {
-	res := r.ResolveWithMetadata(ctx, get, namespace, selfRef, owners)
-	return res.WorkloadRef, res.OwnerChain
+// Invalidate drops cached owner metadata (e.g. after hot-widening the annotation whitelist).
+func (r *WorkloadResolver) Invalidate() {
+	r.mu.Lock()
+	clear(r.parentCurr)
+	r.parentPrev = nil
+	clear(r.resolvedCurr)
+	r.resolvedPrev = nil
+	r.mu.Unlock()
 }
 
 // ResolveWithMetadata walks ownerReferences up to maxOwnerClimbDepth and returns the
@@ -150,7 +159,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 	cacheable := canCache
 	var rootLabels, rootAnnotations map[string]string
 	var forbiddenOwner *metav1.OwnerReference
-	var negativeExp time.Time
+	var minExp time.Time
 
 	for depth := 0; cur != nil && depth < maxOwnerClimbDepth; depth++ {
 		if isInvalidOwnerRef(cur) {
@@ -163,14 +172,13 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		seen[seenCount] = vk
 		seenCount++
 
-		chain = append(chain, meteringv1alpha1.ObjectReference{
-			APIVersion: cur.APIVersion,
-			Kind:       cur.Kind,
-			Name:       cur.Name,
-			UID:        string(cur.UID),
-		})
-
 		if get == nil || namespace == "" {
+			chain = append(chain, meteringv1alpha1.ObjectReference{
+				APIVersion: cur.APIVersion,
+				Kind:       cur.Kind,
+				Name:       cur.Name,
+				UID:        string(cur.UID),
+			})
 			rootLabels = nil
 			rootAnnotations = nil
 			break
@@ -179,13 +187,23 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		if !stepCacheable {
 			cacheable = false
 		}
+		if !entry.exp.IsZero() && (minExp.IsZero() || entry.exp.Before(minExp)) {
+			minExp = entry.exp
+		}
+		if entry.rejected {
+			// Spoofed UID or cross-namespace/cluster-scoped target: stop before trusting cur.
+			break
+		}
+		chain = append(chain, meteringv1alpha1.ObjectReference{
+			APIVersion: cur.APIVersion,
+			Kind:       cur.Kind,
+			Name:       cur.Name,
+			UID:        string(cur.UID),
+		})
 		rootLabels = entry.labels
 		rootAnnotations = entry.annotations
 		if entry.forbiddenOwner != nil {
 			forbiddenOwner = entry.forbiddenOwner
-		}
-		if !entry.exp.IsZero() && (negativeExp.IsZero() || entry.exp.Before(negativeExp)) {
-			negativeExp = entry.exp
 		}
 		cur = entry.parent
 	}
@@ -195,8 +213,11 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 	}
 	workloadRef := chain[len(chain)-1]
 	if cacheable {
+		if minExp.IsZero() {
+			minExp = time.Now().Add(positiveOwnerTTL)
+		}
 		r.storeResolved(rootKey, resolvedChainEntry{
-			exp:            negativeExp,
+			exp:            minExp,
 			workloadRef:    workloadRef,
 			chain:          slices.Clone(chain),
 			labels:         maps.Clone(rootLabels),
@@ -228,15 +249,59 @@ func (r *WorkloadResolver) lookupParentOwner(
 
 	gv, err := schema.ParseGroupVersion(owner.APIVersion)
 	if err != nil || owner.Kind == "" || owner.Name == "" {
-		return parentEntry{}, false
+		return parentEntry{rejected: true}, false
 	}
 
+	if owner.UID != "" {
+		return r.lookupParentSingleflight(ctx, cacheKey, gv, get, namespace, owner)
+	}
+	return r.fetchParentOwner(ctx, cacheKey, gv, get, namespace, owner)
+}
+
+func (r *WorkloadResolver) lookupParentSingleflight(
+	ctx context.Context,
+	cacheKey ownerCacheKey,
+	gv schema.GroupVersion,
+	get ObjectGetter,
+	namespace string,
+	owner *metav1.OwnerReference,
+) (parentEntry, bool) {
+	r.flightMu.Lock()
+	if fl, active := r.flights[cacheKey]; active {
+		r.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.entry, fl.ok
+		case <-ctx.Done():
+			return parentEntry{}, false
+		}
+	}
+	fl := &parentFlight{done: make(chan struct{})}
+	r.flights[cacheKey] = fl
+	r.flightMu.Unlock()
+
+	entry, ok := r.fetchParentOwner(ctx, cacheKey, gv, get, namespace, owner)
+	fl.entry, fl.ok = entry, ok
+	close(fl.done)
+
+	r.flightMu.Lock()
+	delete(r.flights, cacheKey)
+	r.flightMu.Unlock()
+	return entry, ok
+}
+
+func (r *WorkloadResolver) fetchParentOwner(
+	ctx context.Context,
+	cacheKey ownerCacheKey,
+	gv schema.GroupVersion,
+	get ObjectGetter,
+	namespace string,
+	owner *metav1.OwnerReference,
+) (parentEntry, bool) {
 	metaObj := &metav1.PartialObjectMetadata{}
 	metaObj.SetGroupVersionKind(gv.WithKind(owner.Kind))
-	err = get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, metaObj)
+	err := get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, metaObj)
 	if err != nil {
-		// When the parent is a custom CRD outside RBAC scope (Forbidden/NoMatch) or already deleted (NotFound),
-		// gracefully treat the current owner as the resolved top-level root and cache that terminal decision.
 		if apierrors.IsForbidden(err) {
 			entry := parentEntry{forbiddenOwner: cloneOwnerRef(owner), exp: time.Now().Add(negativeOwnerTTL)}
 			if owner.UID != "" {
@@ -254,16 +319,18 @@ func (r *WorkloadResolver) lookupParentOwner(
 		return parentEntry{}, false
 	}
 
-	// Cross-namespace and UID spoofing defenses: never follow an OwnerReference whose
-	// resolved object lives in a different namespace or has a mismatched UID.
-	if metaObj.Namespace != "" && metaObj.Namespace != namespace {
-		return parentEntry{}, false
-	}
-	if owner.UID != "" && metaObj.UID != "" && metaObj.UID != owner.UID {
-		return parentEntry{}, false
+	// AUTH-04 & VULN-03: strictly require same-namespace ownership (never follow cluster-scoped
+	// objects like Node/PV/Namespace) and negatively cache UID spoofing mismatches.
+	if metaObj.Namespace != namespace || (owner.UID != "" && metaObj.UID != "" && metaObj.UID != owner.UID) {
+		entry := parentEntry{rejected: true, exp: time.Now().Add(negativeOwnerTTL)}
+		if owner.UID != "" {
+			r.storeParent(cacheKey, entry)
+		}
+		return entry, true
 	}
 
 	entry := parentEntry{
+		exp:         time.Now().Add(positiveOwnerTTL),
 		parent:      cloneOwnerRef(pickControllerOwner(metaObj.OwnerReferences)),
 		labels:      sanitizeLabels(metaObj.Labels),
 		annotations: projectAnnotations(metaObj.Annotations),
@@ -275,16 +342,29 @@ func (r *WorkloadResolver) lookupParentOwner(
 }
 
 func (r *WorkloadResolver) lookupParent(key ownerCacheKey) (parentEntry, bool) {
+	now := time.Now()
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	v, ok := r.parentCurr[key]
-	if !ok && r.parentPrev != nil {
-		v, ok = r.parentPrev[key]
+	if v, ok := r.parentCurr[key]; ok {
+		r.mu.RUnlock()
+		if !v.exp.IsZero() && now.After(v.exp) {
+			return parentEntry{}, false
+		}
+		return v, true
 	}
-	if ok && !v.exp.IsZero() && time.Now().After(v.exp) {
+	var (
+		v    parentEntry
+		from bool
+	)
+	if r.parentPrev != nil {
+		v, from = r.parentPrev[key]
+	}
+	r.mu.RUnlock()
+	if !from || (!v.exp.IsZero() && now.After(v.exp)) {
 		return parentEntry{}, false
 	}
-	return v, ok
+	// Promote warm hit into current generation so active deployments survive rotation.
+	r.storeParent(key, v)
+	return v, true
 }
 
 func (r *WorkloadResolver) storeParent(key ownerCacheKey, entry parentEntry) {
@@ -295,22 +375,34 @@ func (r *WorkloadResolver) storeParent(key ownerCacheKey, entry parentEntry) {
 	defer r.mu.Unlock()
 	if len(r.parentCurr) >= maxOwnerCacheSize/2 {
 		r.parentPrev = r.parentCurr
-		r.parentCurr = make(map[ownerCacheKey]parentEntry, maxOwnerCacheSize/2)
+		r.parentCurr = make(map[ownerCacheKey]parentEntry, maxOwnerCacheSize/4)
 	}
 	r.parentCurr[key] = entry
 }
 
 func (r *WorkloadResolver) lookupResolved(key ownerCacheKey) (resolvedChainEntry, bool) {
+	now := time.Now()
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	v, ok := r.resolvedCurr[key]
-	if !ok && r.resolvedPrev != nil {
-		v, ok = r.resolvedPrev[key]
+	if v, ok := r.resolvedCurr[key]; ok {
+		r.mu.RUnlock()
+		if !v.exp.IsZero() && now.After(v.exp) {
+			return resolvedChainEntry{}, false
+		}
+		return v, true
 	}
-	if ok && !v.exp.IsZero() && time.Now().After(v.exp) {
+	var (
+		v    resolvedChainEntry
+		from bool
+	)
+	if r.resolvedPrev != nil {
+		v, from = r.resolvedPrev[key]
+	}
+	r.mu.RUnlock()
+	if !from || (!v.exp.IsZero() && now.After(v.exp)) {
 		return resolvedChainEntry{}, false
 	}
-	return v, ok
+	r.storeResolved(key, v)
+	return v, true
 }
 
 func (r *WorkloadResolver) storeResolved(key ownerCacheKey, entry resolvedChainEntry) {
@@ -321,7 +413,7 @@ func (r *WorkloadResolver) storeResolved(key ownerCacheKey, entry resolvedChainE
 	defer r.mu.Unlock()
 	if len(r.resolvedCurr) >= maxOwnerCacheSize/2 {
 		r.resolvedPrev = r.resolvedCurr
-		r.resolvedCurr = make(map[ownerCacheKey]resolvedChainEntry, maxOwnerCacheSize/2)
+		r.resolvedCurr = make(map[ownerCacheKey]resolvedChainEntry, maxOwnerCacheSize/4)
 	}
 	r.resolvedCurr[key] = entry
 }

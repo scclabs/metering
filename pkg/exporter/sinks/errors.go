@@ -14,15 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package exporter
+package sinks
 
 import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"strconv"
+	"time"
 )
 
 // Error classes used by ExportError and SanitizeError.
@@ -59,12 +61,14 @@ var classMessages = map[string]string{
 // operator logs only: it never embeds response bodies, credentials, or URL query strings/userinfo.
 // Use SanitizeError for anything written to tenant-visible status or Events.
 type ExportError struct {
-	// Sink is the sink type (SinkWebhook, SinkS3, SinkFile).
+	// Sink is the sink name (e.g. SinkWebhook, SinkS3, or named sink).
 	Sink string
 	// Class is one of the Class* constants.
 	Class string
 	// StatusCode is the upstream HTTP status for ClassStatus.
 	StatusCode int
+	// RetryAfter holds an optional server-suggested backoff parsed from HTTP 429/503 Retry-After.
+	RetryAfter time.Duration
 	// Detail is a redacted operator diagnostic.
 	Detail string
 	// Err is the underlying cause (URL wrappers stripped), if any.
@@ -92,6 +96,14 @@ func (e *ExportError) summary() string {
 	return classMessages[ClassUnknown]
 }
 
+// RetryAfterFrom extracts a positive Retry-After hint from err if it wraps an *ExportError.
+func RetryAfterFrom(err error) time.Duration {
+	if ee, ok := errors.AsType[*ExportError](err); ok && ee.RetryAfter > 0 {
+		return ee.RetryAfter
+	}
+	return 0
+}
+
 func configError(sink, detail string) error {
 	return &ExportError{Sink: sink, Class: ClassConfig, Detail: detail}
 }
@@ -113,7 +125,7 @@ func SanitizeError(sink string, err error) string {
 		}
 		return safe.Error()
 	}
-	return (&ExportError{Sink: sink, Class: classifyError(err)}).Error()
+	return (&ExportError{Sink: sink, Class: ClassifyError(err)}).Error()
 }
 
 func isKnownSink(name string) bool {
@@ -134,8 +146,8 @@ func isKnownSink(name string) bool {
 	return true
 }
 
-// classifyError maps transport/IO errors onto a fixed class.
-func classifyError(err error) string {
+// ClassifyError maps transport, TLS, DNS, EOF, context, and egress errors onto a fixed Class* constant.
+func ClassifyError(err error) string {
 	var (
 		dnsErr      *net.DNSError
 		netErr      net.Error
@@ -162,7 +174,7 @@ func classifyError(err error) string {
 		return ClassTLS
 	case errors.As(err, &netErr) && netErr.Timeout():
 		return ClassTimeout
-	case errors.As(err, &netErr):
+	case errors.As(err, &netErr), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return ClassNetwork
 	}
 	return ClassUnknown

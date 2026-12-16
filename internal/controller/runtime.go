@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 // Package controller wires the in-memory metering engine to Kubernetes: a ResourceMeter controller,
-// a single typed resource controller with per-kind adapters, the ledger writer, the export flusher,
-// the boundary timer and the TTL/export-retry garbage collector.
+// a single typed resource controller with per-kind adapters, the ledger writer, the concurrent
+// per-sink export flusher, the boundary timer, and the narrow-selector TTL/export-retry GC.
 package controller
 
 import (
@@ -37,6 +37,7 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 	"github.com/scclabs/metering/pkg/metering"
 	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
@@ -63,6 +64,9 @@ const (
 	maxBackfill                  = 24 * time.Hour
 	maxAttrGenEntries            = 100000
 	forbiddenEventCooldown       = 10 * time.Minute
+	maxForbiddenCacheEntries     = 1024
+	shutdownCheckpointTimeout    = 12 * time.Second
+	shutdownExportDrainTimeout   = 10 * time.Second
 )
 
 // Options configures the metering runtime.
@@ -73,7 +77,7 @@ type Options struct {
 	ShardTotal                 int
 	SubshardNamespaces         string
 	ControllerNamespace        string
-	ExportPolicy               exporter.Policy
+	ExportPolicy               sinks.Policy
 	ExportBatchSize            int
 	ExportFlushInterval        time.Duration
 	ExportQueueSize            int
@@ -84,29 +88,81 @@ type Options struct {
 	PeakSampleInterval         time.Duration
 	GCInterval                 time.Duration
 	CheckpointInterval         time.Duration
+	// VSEnabled and GWEnabled optionally pass startup discovery results from cmd/main.go
+	// to avoid duplicate startup API probes; when nil, SetupWithManager probes the API server.
+	VSEnabled *bool
+	GWEnabled *bool
 	// Clock returns the current time (injectable for tests).
 	Clock func() time.Time
-	// SecretResolver overrides the default controller-namespace Secret resolver.
-	SecretResolver exporter.SecretResolverFunc
+	// SecretResolver overrides the default controller-namespace credential Secret resolver.
+	SecretResolver sinks.SecretResolverFunc
+	// TLSResolver overrides the default controller-namespace custom CA/mTLS Secret resolver.
+	TLSResolver sinks.TLSResolverFunc
 	// DisableTimer disables the internal boundary/checkpoint timer (tests drive Tick directly).
 	DisableTimer bool
 }
 
 type winKey struct{ start, end int64 }
 
+// sinkSet reference-counts a slice of export sinks so configure/removeMeter never closes a sink
+// while an in-flight Export or ExportManifest call is still running (RACE-01).
+type sinkSet struct {
+	list []sinks.Sink
+	refs atomic.Int32
+}
+
+func newSinkSet(list []sinks.Sink) *sinkSet {
+	if len(list) == 0 {
+		return nil
+	}
+	ss := &sinkSet{list: list}
+	ss.refs.Store(1)
+	return ss
+}
+
+func (ss *sinkSet) retain() bool {
+	if ss == nil {
+		return false
+	}
+	for {
+		cur := ss.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if ss.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (ss *sinkSet) release() {
+	if ss == nil {
+		return
+	}
+	if ss.refs.Add(-1) == 0 {
+		sinks.CloseSinks(ss.list)
+	}
+}
+
+type sinkBackoffState struct {
+	failures int
+	nextAt   time.Time
+}
+
 // Metering is the shared runtime state of all metering controllers.
 type Metering struct {
-	opts      Options
-	client    client.Client
-	reader    client.Reader
-	recorder  events.EventRecorder
-	resolver  *metering.WorkloadResolver
-	draCache  *metering.LookupCache[[]metering.DRAClaimAllocation]
-	pvCache   *metering.LookupCache[time.Time]
-	secrets   exporter.SecretResolverFunc
-	startedAt time.Time
-	protected []string
-	subshard  map[string]struct{}
+	opts       Options
+	client     client.Client
+	reader     client.Reader
+	recorder   events.EventRecorder
+	resolver   *metering.WorkloadResolver
+	draCache   *metering.LookupCache[[]metering.DRAClaimAllocation]
+	pvCache    *metering.LookupCache[time.Time]
+	secrets    sinks.SecretResolverFunc
+	tlsSecrets sinks.TLSResolverFunc
+	startedAt  time.Time
+	protected  []string
+	subshard   map[string]struct{}
 
 	mu     sync.RWMutex
 	meters map[string]*meterState
@@ -117,20 +173,32 @@ type Metering struct {
 	nsAnnMu   sync.RWMutex
 	nsLiveAnn map[string]map[string]string
 
-	deleted   *metering.Tombstones[resKey, client.Object]
-	firstSeen *metering.FirstSeen
-	exportQ   chan exportItem
-	spill     *exporter.SpilloverWAL
-	spillMu   sync.Mutex
-	spillBuf  []exporter.SpillEntry
-	vsEnabled atomic.Bool
-	gwEnabled atomic.Bool
+	backoffMu   sync.Mutex
+	sinkBackoff map[string]*sinkBackoffState
+
+	deleted       *metering.Tombstones[resKey, client.Object]
+	firstSeen     *metering.FirstSeen
+	exportQ       chan exportItem
+	spill         *sinks.SpilloverWAL
+	spillMu       sync.Mutex
+	spillBuf      []sinks.SpillEntry
+	vsEnabled     atomic.Bool
+	gwEnabled     atomic.Bool
+	legacyGCSwept atomic.Bool
 }
 
 // meterState is the in-memory runtime of one ResourceMeter.
 type meterState struct {
 	name   string
+	uid    types.UID
 	engine *metering.Engine
+
+	// sealMu serializes pendingSeals draining so failed seal writes are never lost (ROB-01).
+	sealMu       sync.Mutex
+	pendingSeals []metering.Sealed
+
+	// rollupMu serializes foldRollup between tickMeter and removeMeter (RACE-02).
+	rollupMu sync.Mutex
 
 	mu          sync.Mutex
 	meter       *meteringv1alpha1.ResourceMeter
@@ -138,7 +206,7 @@ type meterState struct {
 	nsSel       labels.Selector
 	objSel      labels.Selector
 	nodeSel     labels.Selector
-	sinks       []exporter.Sink
+	sinkSet     *sinkSet
 	sinkErr     error
 	settled     time.Time
 	lastCP      time.Time
@@ -154,6 +222,23 @@ func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.meter
+}
+
+func (s *meterState) retainSinks() *sinkSet {
+	s.mu.Lock()
+	ss := s.sinkSet
+	if ss != nil && !ss.retain() {
+		ss = nil
+	}
+	s.mu.Unlock()
+	return ss
+}
+
+func (s *meterState) hasPendingSeals() bool {
+	s.sealMu.Lock()
+	n := len(s.pendingSeals)
+	s.sealMu.Unlock()
+	return n > 0
 }
 
 // intern deduplicates attributions using a generational two-level cache (SEC-07) so label churn
@@ -239,7 +324,7 @@ func New(mgr manager.Manager, opts Options) *Metering {
 	if opts.ControllerNamespace == "" {
 		opts.ControllerNamespace = "metering-system"
 	}
-	spill, err := exporter.NewSpilloverWAL(opts.ExportSpillDir, opts.ExportSpillMaxBytes, func(n int) {
+	spill, err := sinks.NewSpilloverWAL(opts.ExportSpillDir, opts.ExportSpillMaxBytes, func(n int) {
 		prommetrics.ExportSpillDroppedTotal.Add(float64(n))
 	})
 	if err != nil {
@@ -257,6 +342,7 @@ func New(mgr manager.Manager, opts Options) *Metering {
 		meters:        make(map[string]*meterState),
 		forbiddenSent: make(map[string]time.Time),
 		nsLiveAnn:     make(map[string]map[string]string),
+		sinkBackoff:   make(map[string]*sinkBackoffState),
 		deleted: metering.NewTombstones[resKey, client.Object](100000,
 			func(k resKey) { prommetrics.RecordDeletedBufferEviction(string(k.Kind)) }),
 		firstSeen: metering.NewFirstSeen(),
@@ -270,7 +356,11 @@ func New(mgr manager.Manager, opts Options) *Metering {
 	}
 	m.secrets = opts.SecretResolver
 	if m.secrets == nil {
-		m.secrets = exporter.NewCachingSecretResolver(m.fetchSecret, 30*time.Second)
+		m.secrets = sinks.NewCachingSecretResolver(m.fetchSecret, 30*time.Second)
+	}
+	m.tlsSecrets = opts.TLSResolver
+	if m.tlsSecrets == nil {
+		m.tlsSecrets = sinks.NewCachingTLSResolver(m.fetchSecret, 30*time.Second)
 	}
 	prommetrics.DefaultUsageCollector.SetProvider(m.liveEngineViews)
 	return m
@@ -374,6 +464,15 @@ func (m *Metering) readyStates() []*meterState {
 	return out
 }
 
+func (m *Metering) anyMeterMonitorsKind(kind meteringv1alpha1.MeteredResourceKind) bool {
+	for _, s := range m.readyStates() {
+		if meter := s.spec(); meter != nil && meter.Spec.MetersKind(kind) {
+			return true
+		}
+	}
+	return false
+}
+
 // Tick runs one boundary/checkpoint pass for every meter (driven by the timer or by tests).
 func (m *Metering) Tick(ctx context.Context) {
 	now := m.now()
@@ -392,20 +491,28 @@ func (m *Metering) tickMeter(ctx context.Context, s *meterState, now time.Time) 
 	due := boundary.After(s.settled)
 	cpDue := now.Sub(s.lastCP) >= m.opts.CheckpointInterval
 	s.mu.Unlock()
-	if due {
-		start := time.Now()
-		seals := s.engine.Advance(nowSec, nil)
-		prommetrics.EngineSealDurationSeconds.WithLabelValues(metering.SanitizeLabelValue(s.name)).
-			Observe(time.Since(start).Seconds())
-		if err := m.handleSeals(ctx, s, seals); err != nil {
-			ctrl.LoggerFrom(ctx).Error(err, "sealing windows failed", "meter", s.name)
+
+	if due || s.hasPendingSeals() {
+		var seals []metering.Sealed
+		if due {
+			start := time.Now()
+			seals = s.engine.Advance(nowSec, nil)
+			prommetrics.EngineSealDurationSeconds.WithLabelValues(metering.SanitizeLabelValue(s.name)).
+				Observe(time.Since(start).Seconds())
+		}
+		// ROB-01: Non-destructive seal queue — failed writes stay in s.pendingSeals and block
+		// settledWindowEnd advancement until every window is durably persisted/dispatched.
+		if err := m.enqueueAndFlushSeals(ctx, s, seals); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "sealing windows failed; will retry on next tick", "meter", s.name)
 			return
 		}
-		if err := m.foldRollup(ctx, s, boundary); err != nil {
+	}
+	if due {
+		if err := m.foldRollup(ctx, s, boundary, false); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "rollup failed", "meter", s.name)
 			return
 		}
-		m.emitWindowManifests(s, boundary, now)
+		m.emitWindowManifests(s, boundary, now, false)
 		if err := m.persistSettled(ctx, s, boundary); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "persisting settled watermark failed", "meter", s.name)
 			return
@@ -446,8 +553,8 @@ func (r *leaderRunnable) Start(ctx context.Context) error {
 	} else {
 		<-ctx.Done()
 	}
-	// Shutdown: flush dirty checkpoints, drain pending exports, then close sink connections.
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	// Shutdown (ROB-07): 12s checkpoint + 10s export drain leaves >=20s headroom inside 45s grace period.
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownCheckpointTimeout)
 	defer cancel()
 	m.Shutdown(shutdownCtx)
 	stopFlush()
@@ -456,10 +563,13 @@ func (r *leaderRunnable) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown persists the open checkpoints of every dirty slot and flushes buffered spillover entries.
+// Shutdown persists pending seals and open checkpoints of every dirty slot, then flushes buffered spillover.
 func (m *Metering) Shutdown(ctx context.Context) {
 	now := m.now()
 	for _, s := range m.readyStates() {
+		if s.hasPendingSeals() {
+			_ = m.enqueueAndFlushSeals(ctx, s, nil)
+		}
 		s.mu.Lock()
 		s.lastCP = time.Time{}
 		s.mu.Unlock()
@@ -468,7 +578,7 @@ func (m *Metering) Shutdown(ctx context.Context) {
 	m.flushSpillBuffer()
 }
 
-// CloseAllSinks closes every active export sink (called after the export flusher finishes draining).
+// CloseAllSinks releases every active export sink set (called after the export flusher finishes draining).
 func (m *Metering) CloseAllSinks() {
 	m.mu.RLock()
 	states := make([]*meterState, 0, len(m.meters))
@@ -478,16 +588,9 @@ func (m *Metering) CloseAllSinks() {
 	m.mu.RUnlock()
 	for _, s := range states {
 		s.mu.Lock()
-		closeSinks(s.sinks)
-		s.sinks = nil
+		old := s.sinkSet
+		s.sinkSet = nil
 		s.mu.Unlock()
-	}
-}
-
-func closeSinks(sinks []exporter.Sink) {
-	for _, sink := range sinks {
-		if c, ok := sink.(interface{ Close() }); ok {
-			c.Close()
-		}
+		old.release()
 	}
 }

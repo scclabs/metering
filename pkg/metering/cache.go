@@ -128,23 +128,6 @@ func HasWhitelistedAnnotationChange(oldAnn, newAnn map[string]string) bool {
 	return false
 }
 
-// AnnotationWhitelistCovers reports whether every key is already part of the whitelist.
-func AnnotationWhitelistCovers(keys []string) bool {
-	cur := annotationWhitelist.Load()
-	for _, k := range keys {
-		if k = strings.TrimSpace(k); k == "" {
-			continue
-		}
-		if cur == nil {
-			return false
-		}
-		if _, ok := (*cur)[k]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
 // AnnotationKeysForMeters returns the sorted union of annotation keys referenced by meters.
 func AnnotationKeysForMeters(meters []meteringv1alpha1.ResourceMeter) []string {
 	set := map[string]struct{}{}
@@ -222,11 +205,11 @@ func CompactPodForCache(obj any) (any, error) {
 		RuntimeClassName:   pod.Spec.RuntimeClassName,
 		SchedulerName:      pod.Spec.SchedulerName,
 		ServiceAccountName: pod.Spec.ServiceAccountName,
-		Resources:          compactResourceRequirements(pod.Spec.Resources, false),
+		Resources:          compactResourceRequirements(pod.Spec.Resources),
 		Overhead:           pod.Spec.Overhead,
 		ResourceClaims:     pod.Spec.ResourceClaims,
-		Containers:         compactContainers(pod.Spec.Containers, false, false),
-		InitContainers:     compactContainers(pod.Spec.InitContainers, true, false),
+		Containers:         compactContainers(pod.Spec.Containers, false),
+		InitContainers:     compactContainers(pod.Spec.InitContainers, true),
 	}
 
 	pod.Status = corev1.PodStatus{
@@ -235,8 +218,8 @@ func CompactPodForCache(obj any) (any, error) {
 		StartTime:             pod.Status.StartTime,
 		Conditions:            compactPodConditions(pod.Status.Conditions),
 		ResourceClaimStatuses: pod.Status.ResourceClaimStatuses,
-		ContainerStatuses:     compactContainerStatuses(pod.Status.ContainerStatuses, false),
-		InitContainerStatuses: compactContainerStatuses(pod.Status.InitContainerStatuses, false),
+		ContainerStatuses:     compactContainerStatuses(pod.Status.ContainerStatuses),
+		InitContainerStatuses: compactContainerStatuses(pod.Status.InitContainerStatuses),
 	}
 	return pod, nil
 }
@@ -369,46 +352,32 @@ func stripObjectMeta(meta *metav1.ObjectMeta) {
 	meta.Finalizers = nil
 }
 
-func compactContainers(in []corev1.Container, keepRestart, clone bool) []corev1.Container {
+func compactContainers(in []corev1.Container, keepRestart bool) []corev1.Container {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]corev1.Container, len(in))
 	for i := range in {
 		c := &in[i]
-		reqs := c.Resources.Requests
-		limits := c.Resources.Limits
-		if clone {
-			reqs = cloneResourceList(reqs)
-			limits = cloneResourceList(limits)
-		}
 		var rp *corev1.ContainerRestartPolicy
-		if keepRestart && c.RestartPolicy != nil {
-			if clone {
-				v := *c.RestartPolicy
-				rp = &v
-			} else {
-				rp = c.RestartPolicy
-			}
+		if keepRestart {
+			rp = c.RestartPolicy
 		}
 		out[i] = corev1.Container{
 			Name:          c.Name,
 			RestartPolicy: rp,
 			Resources: corev1.ResourceRequirements{
-				Requests: reqs,
-				Limits:   limits,
+				Requests: c.Resources.Requests,
+				Limits:   c.Resources.Limits,
 			},
 		}
 	}
 	return out
 }
 
-func compactResourceRequirements(in *corev1.ResourceRequirements, clone bool) *corev1.ResourceRequirements {
+func compactResourceRequirements(in *corev1.ResourceRequirements) *corev1.ResourceRequirements {
 	if in == nil {
 		return nil
-	}
-	if clone {
-		return in.DeepCopy()
 	}
 	return &corev1.ResourceRequirements{
 		Requests: in.Requests,
@@ -449,7 +418,7 @@ func compactNodeConditions(in []corev1.NodeCondition) []corev1.NodeCondition {
 	return nil
 }
 
-func compactContainerStatuses(in []corev1.ContainerStatus, clone bool) []corev1.ContainerStatus {
+func compactContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus {
 	if len(in) == 0 {
 		return nil
 	}
@@ -474,13 +443,9 @@ func compactContainerStatuses(in []corev1.ContainerStatus, clone bool) []corev1.
 				FinishedAt: cs.State.Terminated.FinishedAt,
 			}
 		}
-		alloc := cs.AllocatedResources
-		if clone {
-			alloc = cloneResourceList(alloc)
-		}
 		out = append(out, corev1.ContainerStatus{
 			Name:               cs.Name,
-			AllocatedResources: alloc,
+			AllocatedResources: cs.AllocatedResources,
 			State:              state,
 		})
 	}

@@ -37,13 +37,13 @@ const (
 	SourceSummary = "summary"
 )
 
-// selectionUsage documents the flags shared by query and export.
+// selectionUsage documents the flags shared by query, export, and audit.
 const selectionUsage = `Selection flags:
   -n, --namespace NS      Tenant namespace (default: kubeconfig context namespace)
   -A, --all-namespaces    List across all namespaces
       --source SRC        Record CRD: usage (ResourceUsage) or summary (ResourceUsageSummary) (default usage)
       --meter NAME        ResourceMeter name (server-side label selector)
-      --kind KIND         Metered kind: Pod|pvc|vs|Service|Node|ResourceQuota (server-side label selector)
+      --kind KIND         Metered kind: Pod|pvc|vs|Service|gw|Node|ResourceQuota (server-side label selector)
       --cluster NAME      Source cluster name (server-side label selector)
       --closed-only       Only sealed windows (server-side label selector)
       --workload REF      Root workload <name> or <kind>/<name> (client-side)
@@ -55,7 +55,7 @@ const selectionUsage = `Selection flags:
 `
 
 // SelectionFlags captures the namespace, policy, time-window and source filters shared by
-// the query and export subcommands.
+// the query, export, and audit subcommands.
 type SelectionFlags struct {
 	Namespace     string
 	AllNamespaces bool
@@ -151,7 +151,7 @@ func (c FilterCriteria) labelSelector() string {
 	addIfValid(meteringv1alpha1.LabelMeterName, c.Meter)
 	addIfValid(meteringv1alpha1.LabelClusterName, c.Cluster)
 	if kind, ok := canonicalKind(c.Kind); ok {
-		set[meteringv1alpha1.LabelResourceKind] = kind
+		set[meteringv1alpha1.LabelResourceKind] = string(kind)
 	}
 	if c.ClosedOnly {
 		set[meteringv1alpha1.LabelWindowClosed] = "true"
@@ -162,21 +162,23 @@ func (c FilterCriteria) labelSelector() string {
 	return set.String()
 }
 
-// canonicalKind maps user-friendly kind spellings and aliases to the metered kind label value.
-func canonicalKind(raw string) (string, bool) {
+// canonicalKind maps user-friendly kind spellings and aliases across all 7 metered kinds.
+func canonicalKind(raw string) (meteringv1alpha1.MeteredResourceKind, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "pod", "pods", "po":
-		return string(meteringv1alpha1.MeteredKindPod), true
-	case "persistentvolumeclaim", "persistentvolumeclaims", "pvc":
-		return string(meteringv1alpha1.MeteredKindPVC), true
+		return meteringv1alpha1.MeteredKindPod, true
+	case "persistentvolumeclaim", "persistentvolumeclaims", "pvc", "pvcs":
+		return meteringv1alpha1.MeteredKindPVC, true
 	case "volumesnapshot", "volumesnapshots", "vs":
-		return string(meteringv1alpha1.MeteredKindVolumeSnapshot), true
+		return meteringv1alpha1.MeteredKindVolumeSnapshot, true
 	case "service", "services", "svc":
-		return string(meteringv1alpha1.MeteredKindService), true
+		return meteringv1alpha1.MeteredKindService, true
+	case "gateway", "gateways", "gw":
+		return meteringv1alpha1.MeteredKindGateway, true
 	case "node", "nodes", "no":
-		return string(meteringv1alpha1.MeteredKindNode), true
-	case "resourcequota", "resourcequotas", "quota":
-		return string(meteringv1alpha1.MeteredKindResourceQuota), true
+		return meteringv1alpha1.MeteredKindNode, true
+	case "resourcequota", "resourcequotas", "quota", "rq":
+		return meteringv1alpha1.MeteredKindResourceQuota, true
 	default:
 		return "", false
 	}
@@ -213,7 +215,7 @@ func matchesKind(recKind, filter string) bool {
 		return true
 	}
 	if kind, ok := canonicalKind(filter); ok {
-		return recKind == kind
+		return recKind == string(kind)
 	}
 	return strings.EqualFold(recKind, filter)
 }
@@ -236,6 +238,18 @@ func forEachRecord(
 	sf SelectionFlags,
 	fn func(exporter.ExportRecord) error,
 ) error {
+	return forEachListedRecord(ctx, opts, g, sf, func(item listedRecord) error {
+		return fn(item.Export)
+	})
+}
+
+func forEachListedRecord(
+	ctx context.Context,
+	opts Options,
+	g *globalFlags,
+	sf SelectionFlags,
+	fn func(listedRecord) error,
+) error {
 	req, criteria, err := sf.resolve(opts.Now())
 	if err != nil {
 		return err
@@ -255,6 +269,6 @@ func forEachRecord(
 		if !MatchesFilter(item.Export, item.WindowClosed, criteria) {
 			return nil
 		}
-		return fn(item.Export)
+		return fn(item)
 	})
 }

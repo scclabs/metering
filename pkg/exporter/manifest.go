@@ -22,7 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
-	"slices"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +33,10 @@ const (
 	ManifestVersion = "v1alpha1"
 	// CloudEventTypeManifest is the CloudEvents type emitted when sending a WindowManifest to a Webhook.
 	CloudEventTypeManifest = "dev.scclabs.metering.window.manifest.v1"
+
+	// maxManifestDedupEntries bounds per-window deduplication memory (~4 MiB worst-case) for
+	// 24h windows with extreme ephemeral Pod churn (VULN-03).
+	maxManifestDedupEntries = 200000
 )
 
 // WindowManifest is a per-shard UTC window reconciliation receipt emitted after a window seals.
@@ -59,14 +63,17 @@ type ManifestSink interface {
 }
 
 // ManifestAccumulator incrementally accumulates every sealed ResourceUsage record of one UTC window
-// across both mid-window lifecycle terminations and boundary seals (fixing BUG-01).
+// across both mid-window lifecycle terminations and boundary seals using an O(1)-space
+// order-independent streaming XOR hash over per-record SHA-256 digests (VULN-03).
 type ManifestAccumulator struct {
-	mu          sync.Mutex
-	windowStart time.Time
-	windowEnd   time.Time
-	totals      map[string]int64
-	uids        []string
-	seen        map[string]struct{}
+	mu             sync.Mutex
+	windowStart    time.Time
+	windowEnd      time.Time
+	totals         map[string]int64
+	recordCount    int
+	saturatedCount int
+	hashXOR        [sha256.Size]byte
+	seen           map[[16]byte]struct{}
 }
 
 // NewManifestAccumulator initializes an accumulator for [windowStart, windowEnd).
@@ -75,19 +82,31 @@ func NewManifestAccumulator(windowStart, windowEnd time.Time) *ManifestAccumulat
 		windowStart: windowStart.UTC(),
 		windowEnd:   windowEnd.UTC(),
 		totals:      make(map[string]int64, 8),
-		seen:        make(map[string]struct{}),
+		seen:        make(map[[16]byte]struct{}),
 	}
 }
 
-// Add records one sealed ExportRecord into the window accumulator (idempotent by record identity).
+// Add records one sealed ExportRecord into the window accumulator (idempotent by deterministic record identity).
 func (a *ManifestAccumulator) Add(r ExportRecord) {
-	id := r.UID + "/" + r.Namespace + "/" + r.Name
+	sum := sha256.Sum256([]byte(RecordIdentity(r)))
+	var dedupKey [16]byte
+	copy(dedupKey[:], sum[:16])
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, dup := a.seen[id]; dup {
+	if _, dup := a.seen[dedupKey]; dup {
 		return
 	}
-	a.seen[id] = struct{}{}
+	if len(a.seen) < maxManifestDedupEntries {
+		a.seen[dedupKey] = struct{}{}
+	}
+	a.recordCount++
+	for i := range a.hashXOR {
+		a.hashXOR[i] ^= sum[i]
+	}
+	if isRecordSaturated(r.Usage) {
+		a.saturatedCount++
+	}
 	addPositive(a.totals, "cpu", r.Usage.CPUMilliCoreSeconds)
 	addPositive(a.totals, "memory", r.Usage.MemoryByteSeconds)
 	addPositive(a.totals, "ephemeral-storage", r.Usage.EphemeralStorageByteSeconds)
@@ -96,27 +115,25 @@ func (a *ManifestAccumulator) Add(r ExportRecord) {
 	for k, v := range r.Usage.ExtendedSeconds {
 		addPositive(a.totals, k, v)
 	}
-	a.uids = append(a.uids, id)
 }
 
 // Build finalizes a deterministic WindowManifest snapshot from the accumulated records.
 func (a *ManifestAccumulator) Build(cluster, meter string, shardIndex, shardTotal int, now time.Time) WindowManifest {
 	a.mu.Lock()
-	uids := slices.Clone(a.uids)
+	count := a.recordCount
+	sat := a.saturatedCount
+	hashXOR := a.hashXOR
 	totals := make(map[string]int64, len(a.totals))
 	maps.Copy(totals, a.totals)
 	ws, we := a.windowStart, a.windowEnd
 	a.mu.Unlock()
 
-	slices.Sort(uids)
-	h := sha256.New()
-	for _, u := range uids {
-		_, _ = h.Write([]byte(u))
-		_, _ = h.Write([]byte{'\n'})
-	}
 	var hashes []string
-	if len(uids) > 0 {
-		hashes = []string{"sha256:" + hex.EncodeToString(h.Sum(nil))}
+	if count > 0 {
+		hashes = []string{"sha256:" + hex.EncodeToString(hashXOR[:])}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	return WindowManifest{
 		ManifestVersion: ManifestVersion,
@@ -126,52 +143,55 @@ func (a *ManifestAccumulator) Build(cluster, meter string, shardIndex, shardTota
 		ShardTotal:      max(shardTotal, 1),
 		WindowStart:     ws,
 		WindowEnd:       we,
-		RecordCount:     len(uids),
+		RecordCount:     count,
 		Totals:          totals,
+		SaturatedCount:  sat,
 		BatchHashes:     hashes,
 		GeneratedAt:     now.UTC(),
 	}
 }
 
-// BuildWindowManifest constructs a deterministic reconciliation manifest from a window's sealed records.
-func BuildWindowManifest(
-	cluster, meter string,
-	shardIndex, shardTotal int,
-	windowStart, windowEnd, now time.Time,
-	records []ExportRecord,
-) WindowManifest {
-	acc := NewManifestAccumulator(windowStart, windowEnd)
-	for i := range records {
-		acc.Add(records[i])
+func isRecordSaturated(u UsageQuantities) bool {
+	if u.CPUMilliCoreSeconds == math.MaxInt64 ||
+		u.MemoryByteSeconds == math.MaxInt64 ||
+		u.EphemeralStorageByteSeconds == math.MaxInt64 ||
+		u.StorageByteSeconds == math.MaxInt64 ||
+		u.SnapshotStorageByteSeconds == math.MaxInt64 {
+		return true
 	}
-	return acc.Build(cluster, meter, shardIndex, shardTotal, now)
+	for _, v := range u.ExtendedSeconds {
+		if v == math.MaxInt64 {
+			return true
+		}
+	}
+	return false
 }
 
 func addPositive(dst map[string]int64, k string, v int64) {
 	if v <= 0 {
 		return
 	}
-	if dst[k] > (1<<63-1)-v {
-		dst[k] = 1<<63 - 1
+	if dst[k] > math.MaxInt64-v {
+		dst[k] = math.MaxInt64
 		return
 	}
 	dst[k] += v
 }
 
-// manifestRelativeSegments returns collision-free relative storage segments for a WindowManifest,
+// ManifestRelativeSegments returns collision-free relative storage segments for a WindowManifest,
 // embedding the full UTC window timestamp so sub-hour windows (e.g. 5m/15m) never overwrite each other (BUG-02).
-func manifestRelativeSegments(m WindowManifest) []string {
+func ManifestRelativeSegments(m WindowManifest) []string {
 	cluster := strings.TrimSpace(m.ClusterName)
 	if cluster == "" {
-		cluster = defaultUnknownValue
+		cluster = DefaultUnknownValue
 	}
 	ws := m.WindowStart.UTC()
 	return []string{
 		"_manifests",
-		"cluster=" + sanitizeKeyComponent(cluster),
-		"meter=" + sanitizeKeyComponent(m.MeterRef),
+		"cluster=" + SanitizeKeyComponent(cluster),
+		"meter=" + SanitizeKeyComponent(m.MeterRef),
 		"date=" + ws.Format("2006-01-02"),
 		"hour=" + ws.Format("15"),
-		fmt.Sprintf("window-%s-shard-%d-of-%d.json", ws.Format(windowStampFormat), m.ShardIndex, max(m.ShardTotal, 1)),
+		fmt.Sprintf("window-%s-shard-%d-of-%d.json", ws.Format(WindowStampFormat), m.ShardIndex, max(m.ShardTotal, 1)),
 	}
 }

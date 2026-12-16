@@ -21,3 +21,12 @@ SECURITY NOTE: networkPolicy.enabled is true while networkPolicy.apiServer.cidrs
 Egress on ports {{ ($np.apiServer | default dict).ports | default (list 443 6443) }} is currently open to 0.0.0.0/0.
 Set networkPolicy.apiServer.cidrs to your Kubernetes API server endpoint CIDRs for strict egress lockdown.
 {{- end }}
+{{- $prom := .Values.prometheus | default dict }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $tls := $metrics.tls | default dict }}
+{{- if and $prom.enabled $metrics.enabled (ne $metrics.secure false) (not $tls.existingSecret) }}
+
+SECURITY NOTE: prometheus.enabled is true with HTTPS metrics while metrics.tls.existingSecret is empty.
+The ServiceMonitor currently uses insecureSkipVerify=true when sending Prometheus ServiceAccount tokens.
+Provision a serving certificate Secret and set metrics.tls.existingSecret (and caCertKey) for production clusters.
+{{- end }}

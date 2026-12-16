@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package exporter
+package sinks
 
 import (
 	"bytes"
@@ -23,9 +23,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -33,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/scclabs/metering/pkg/exporter"
 )
 
 const (
@@ -51,20 +53,17 @@ const (
 	headerContentEncoding  = "Content-Encoding"
 	headerHostLower        = "host"
 
-	gzipExtension = ".gz"
+	jsonlExtension   = ".jsonl"
+	parquetExtension = ".parquet"
+	csvExtension     = ".csv"
+	gzipExtension    = ".gz"
 )
 
-// S3Sink uploads JSONL objects to S3-compatible object storage (AWS S3, MinIO, Ceph RGW,
-// SeaweedFS, ...) using dependency-free AWS SigV4. Instances are built by BuildSinksFromExportSpec.
-//
-// Each Export call writes one object per partition (cluster, record kind, window start), split
-// into chunks of at most maxBatchRecords records, under
-//
-//	<prefix>/cluster=<cluster>/date=YYYY-MM-DD/hour=HH/<kind>-<windowStamp>-<batchhash>.jsonl[.gz]
-//
-// where batchhash is derived from the sorted record UIDs, so retrying the same batch overwrites
-// the same object (idempotent). Chunks producing no lines (zero-usage FOCUS) are skipped.
+// S3Sink uploads partitioned JSONL, CSV, or Parquet objects to S3-compatible object storage
+// (AWS S3, MinIO, Ceph RGW, SeaweedFS, ...) using dependency-free AWS SigV4 with either
+// dynamically resolved Secret credentials or projected JWT WebIdentity STS credentials.
 type S3Sink struct {
+	name        string
 	endpoint    *url.URL
 	region      string
 	bucket      string
@@ -73,24 +72,58 @@ type S3Sink struct {
 	format      string
 	compression string
 	gzip        bool
-	creds       Credentials
+	secretReq   *SecretRequest
+	resolve     SecretResolverFunc
+	sts         *stsWebIdentityProvider
 	client      *http.Client
 	now         func() time.Time
 }
 
 // Name returns the sink identifier.
-func (s *S3Sink) Name() string { return SinkS3 }
+func (s *S3Sink) Name() string {
+	if s.name != "" {
+		return s.name
+	}
+	return SinkS3
+}
+
+func (s *S3Sink) currentCreds(ctx context.Context) (Credentials, error) {
+	if s.sts != nil {
+		return s.sts.Resolve(ctx)
+	}
+	creds, err := resolveSecretCredentials(ctx, s.Name(), *s.secretReq, s.resolve)
+	if err != nil {
+		return Credentials{}, err
+	}
+	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+		return Credentials{}, &ExportError{
+			Sink:   s.Name(),
+			Class:  ClassCredentials,
+			Detail: fmt.Sprintf("secret %q must provide accessKeyId and secretAccessKey", s.secretReq.Name),
+		}
+	}
+	return creds, nil
+}
 
 // Export partitions records and PUTs one object per partition chunk.
-func (s *S3Sink) Export(ctx context.Context, records []ExportRecord) error {
-	for _, part := range partitionRecords(records, func(rec ExportRecord) string {
-		return sanitizeKeyComponent(effectiveClusterName(rec)) + "\x00" + recordKind(rec) + "\x00" + windowStamp(rec)
+func (s *S3Sink) Export(ctx context.Context, records []exporter.ExportRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	creds, err := s.currentCreds(ctx)
+	if err != nil {
+		return err
+	}
+	for _, part := range partitionRecords(records, func(rec exporter.ExportRecord) string {
+		return exporter.SanitizeKeyComponent(exporter.EffectiveClusterName(rec)) + "\x00" +
+			exporter.RecordKind(rec) + "\x00" + exporter.WindowStamp(rec)
 	}) {
-		slices.SortFunc(part, func(a, b ExportRecord) int {
-			return strings.Compare(a.UID+"/"+a.Namespace+"/"+a.Name, b.UID+"/"+b.Namespace+"/"+b.Name)
-		})
+		slices.SortFunc(part, exporter.CompareRecords)
 		for chunk := range slices.Chunk(part, maxBatchRecords) {
-			if err := s.putChunk(ctx, chunk); err != nil {
+			if err := ctx.Err(); err != nil {
+				return &ExportError{Sink: s.Name(), Class: ClassifyError(err), Err: err}
+			}
+			if err := s.putChunk(ctx, chunk, creds); err != nil {
 				return err
 			}
 		}
@@ -98,97 +131,109 @@ func (s *S3Sink) Export(ctx context.Context, records []ExportRecord) error {
 	return nil
 }
 
-func (s *S3Sink) putChunk(ctx context.Context, chunk []ExportRecord) error {
+func (s *S3Sink) putChunk(ctx context.Context, chunk []exporter.ExportRecord, creds Credentials) error {
 	var (
 		payload     []byte
-		contentType = ContentTypeNDJSON
+		contentType = exporter.ContentTypeNDJSON
 		err         error
 	)
+	useGzip := s.gzip && s.format != exporter.FormatParquet
+	buf := exporter.GetChunkBuffer()
+	defer exporter.PutChunkBuffer(buf)
+
 	switch s.format {
-	case FormatParquet:
-		payload, err = EncodeParquet(chunk, s.compression)
-		contentType = ContentTypeParquet
-	case FormatCSV:
-		payload, err = EncodeCSV(chunk)
-		contentType = ContentTypeCSV
+	case exporter.FormatParquet:
+		payload, err = exporter.EncodeParquet(chunk, s.compression)
+		contentType = exporter.ContentTypeParquet
+	case exporter.FormatCSV:
+		contentType = exporter.ContentTypeCSV
+		err = writeCSVToBuffer(buf, chunk, useGzip)
+		payload = buf.Bytes()
 	default:
-		payload, err = FormatJSONL(s.format, chunk)
+		err = writeJSONLToBuffer(buf, s.format, chunk, useGzip)
+		payload = buf.Bytes()
 	}
 	if err != nil {
-		return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
+		return &ExportError{Sink: s.Name(), Class: ClassEncode, Detail: err.Error()}
 	}
 	if len(payload) == 0 {
 		return nil
 	}
 	key := s.objectKey(chunk)
-	useGzip := s.gzip && s.format != FormatParquet
-	if useGzip {
-		if payload, err = gzipBytes(payload); err != nil {
-			return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
-		}
-	}
 
+	body := newRevocableBody(payload)
+	defer body.revoke()
 	target := s.targetURL(key)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), body)
 	if err != nil {
-		return &ExportError{Sink: SinkS3, Class: ClassConfig, Detail: "build request: " + redactURL(target)}
+		return &ExportError{Sink: s.Name(), Class: ClassConfig, Detail: "build request: " + RedactURL(target)}
 	}
 	req.URL = target
 	req.Host = target.Host
+	req.ContentLength = int64(len(payload))
 	req.Header.Set(headerContentType, contentType)
 	if useGzip {
 		req.Header.Set(headerContentEncoding, "gzip")
 	}
-	signS3Request(req, payload, s.region, s.creds, s.now())
-	return doRequest(s.client, req, SinkS3)
+	signS3Request(req, payload, s.region, creds, s.now())
+	return DoRequest(s.client, req, s.Name())
 }
 
 // ExportManifest uploads a per-shard UTC window reconciliation manifest JSON to S3 under _manifests/.
-func (s *S3Sink) ExportManifest(ctx context.Context, manifest WindowManifest) error {
-	payload, err := json.Marshal(manifest)
+func (s *S3Sink) ExportManifest(ctx context.Context, manifest exporter.WindowManifest) error {
+	creds, err := s.currentCreds(ctx)
 	if err != nil {
-		return &ExportError{Sink: SinkS3, Class: ClassEncode, Detail: err.Error()}
+		return err
 	}
-	parts := append(slices.Clone(s.prefix), manifestRelativeSegments(manifest)...)
+	genAt := manifest.GeneratedAt.UTC()
+	if genAt.IsZero() {
+		genAt = s.now().UTC()
+	}
+	buf := exporter.GetChunkBuffer()
+	defer exporter.PutChunkBuffer(buf)
+	_, _ = buf.Write(appendWindowManifestJSON(buf.AvailableBuffer(), manifest, genAt))
+	payload := buf.Bytes()
+
+	parts := append(slices.Clone(s.prefix), exporter.ManifestRelativeSegments(manifest)...)
 	key := strings.Join(parts, "/")
 	target := s.targetURL(key)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(payload))
+	body := newRevocableBody(payload)
+	defer body.revoke()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), body)
 	if err != nil {
-		return &ExportError{Sink: SinkS3, Class: ClassConfig, Detail: "build manifest request: " + redactURL(target)}
+		return &ExportError{Sink: s.Name(), Class: ClassConfig, Detail: "build manifest request: " + RedactURL(target)}
 	}
 	req.URL = target
 	req.Host = target.Host
-	req.Header.Set(headerContentType, ContentTypeJSON)
-	signS3Request(req, payload, s.region, s.creds, s.now())
-	return doRequest(s.client, req, SinkS3)
+	req.ContentLength = int64(len(payload))
+	req.Header.Set(headerContentType, exporter.ContentTypeJSON)
+	signS3Request(req, payload, s.region, creds, s.now())
+	return DoRequest(s.client, req, s.Name())
 }
 
-// objectKey builds the deterministic partition object key for chunk (all records share a partition).
-func (s *S3Sink) objectKey(chunk []ExportRecord) string {
+// objectKey builds the deterministic partition object key for chunk using RecordIdentity so
+// initial exports and GC retries always hash identically (ROB-05).
+func (s *S3Sink) objectKey(chunk []exporter.ExportRecord) string {
 	first := chunk[0]
-	ts := effectiveRecordTimestamp(first)
+	ts := exporter.EffectiveRecordTimestamp(first)
 	h := sha256.New()
-	for _, rec := range chunk {
-		id := rec.UID
-		if id == "" {
-			id = rec.Namespace + "/" + rec.Name
-		}
-		_, _ = h.Write([]byte(id))
+	for i := range chunk {
+		_, _ = h.Write([]byte(exporter.RecordIdentity(chunk[i])))
 		_, _ = h.Write([]byte{'\n'})
 	}
 	ext := jsonlExtension
 	switch s.format {
-	case FormatParquet:
+	case exporter.FormatParquet:
 		ext = parquetExtension
-	case FormatCSV:
+	case exporter.FormatCSV:
 		ext = csvExtension
 	}
-	name := recordKind(first) + "-" + windowStamp(first) + "-" + hex.EncodeToString(h.Sum(nil)[:8]) + ext
-	if s.gzip && s.format != FormatParquet {
+	name := exporter.RecordKind(first) + "-" + exporter.WindowStamp(first) + "-" + hex.EncodeToString(h.Sum(nil)[:8]) + ext
+	if s.gzip && s.format != exporter.FormatParquet {
 		name += gzipExtension
 	}
 	parts := append(slices.Clone(s.prefix),
-		"cluster="+sanitizeKeyComponent(effectiveClusterName(first)),
+		"cluster="+exporter.SanitizeKeyComponent(exporter.EffectiveClusterName(first)),
 		"date="+ts.Format(time.DateOnly),
 		"hour="+ts.Format("15"),
 		name,
@@ -214,24 +259,99 @@ func (s *S3Sink) targetURL(key string) *url.URL {
 
 var gzipWriterPool = sync.Pool{
 	New: func() any {
-		zw, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 		return zw
 	},
 }
 
-func gzipBytes(payload []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	buf.Grow(len(payload) / 4)
+func borrowGzipWriter(w io.Writer) *gzip.Writer {
 	zw := gzipWriterPool.Get().(*gzip.Writer)
-	zw.Reset(&buf)
-	defer gzipWriterPool.Put(zw)
-	if _, err := zw.Write(payload); err != nil {
-		return nil, err
+	zw.Reset(w)
+	return zw
+}
+
+func releaseGzipWriter(zw *gzip.Writer) {
+	// Reset to io.Discard before pooling so the previous destination buffer is not retained.
+	zw.Reset(io.Discard)
+	gzipWriterPool.Put(zw)
+}
+
+func writeJSONLToBuffer(buf *bytes.Buffer, format string, chunk []exporter.ExportRecord, useGzip bool) error {
+	var (
+		w       io.Writer = buf
+		zw      *gzip.Writer
+		scratch []byte
+		lines   int
+	)
+	for i := range chunk {
+		scratch = scratch[:0]
+		var n int
+		var err error
+		scratch, n, err = exporter.AppendJSONL(scratch, format, chunk[i])
+		if err != nil {
+			if zw != nil {
+				releaseGzipWriter(zw)
+			}
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		if lines == 0 && useGzip {
+			zw = borrowGzipWriter(buf)
+			w = zw
+		}
+		if _, err := w.Write(scratch); err != nil {
+			if zw != nil {
+				releaseGzipWriter(zw)
+			}
+			return err
+		}
+		lines += n
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
+	if zw != nil {
+		err := zw.Close()
+		releaseGzipWriter(zw)
+		return err
 	}
-	return buf.Bytes(), nil
+	return nil
+}
+
+func writeCSVToBuffer(buf *bytes.Buffer, chunk []exporter.ExportRecord, useGzip bool) error {
+	// Check whether any record has non-zero rows before opening gzip framing so zero-usage batches stay empty.
+	var hasAny bool
+	var probe [8]exporter.UsageMetricEntry
+	for i := range chunk {
+		if len(exporter.AppendUsageEntries(probe[:0], chunk[i])) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	var (
+		w  io.Writer = buf
+		zw *gzip.Writer
+	)
+	if useGzip {
+		zw = borrowGzipWriter(buf)
+		defer releaseGzipWriter(zw)
+		w = zw
+	}
+	sw := exporter.NewCSVStreamWriter(w)
+	for i := range chunk {
+		if err := sw.WriteRecord(chunk[i]); err != nil {
+			return err
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		return err
+	}
+	if zw != nil {
+		return zw.Close()
+	}
+	return nil
 }
 
 // resolveS3Endpoint returns the endpoint URL, signing region and whether path-style addressing is
@@ -254,7 +374,7 @@ func resolveS3Endpoint(rawEndpoint, rawRegion string, p Policy) (*url.URL, strin
 	if region == "" {
 		region = defaultS3Region
 	}
-	u, err := parseSinkURL(ep, p)
+	u, err := ParseSinkURL(ep, p)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("invalid s3 endpoint: %w", err)
 	}
@@ -266,9 +386,12 @@ func resolveS3Endpoint(rawEndpoint, rawRegion string, p Policy) (*url.URL, strin
 }
 
 // isS3Name validates bucket/region names against a conservative S3-compatible character set,
-// which also prevents host injection in virtual-hosted-style URLs.
+// rejecting bare/leading/trailing dots and ".." to prevent host injection (VULN-05).
 func isS3Name(name string, allowDots bool) bool {
 	if name == "" || len(name) > 255 || strings.Contains(name, "..") {
+		return false
+	}
+	if name[0] == '.' || name[len(name)-1] == '.' || name[0] == '-' || name[len(name)-1] == '-' {
 		return false
 	}
 	for i := range len(name) {
@@ -292,14 +415,16 @@ func sanitizeS3Prefix(prefix string) ([]string, error) {
 		if part == "." || strings.Contains(part, "..") || strings.ContainsAny(part, "\\\x00") {
 			return nil, fmt.Errorf("unsafe s3 prefix segment %q", part)
 		}
-		out = append(out, sanitizeKeyComponent(part))
+		out = append(out, exporter.SanitizeKeyComponent(part))
 	}
 	return out, nil
 }
 
 // partitionRecords groups records by key preserving first-appearance order.
-func partitionRecords(recs []ExportRecord, keyFn func(ExportRecord) string) [][]ExportRecord {
-	var groups [][]ExportRecord
+func partitionRecords(
+	recs []exporter.ExportRecord, keyFn func(exporter.ExportRecord) string,
+) [][]exporter.ExportRecord {
+	var groups [][]exporter.ExportRecord
 	index := make(map[string]int)
 	for _, rec := range recs {
 		k := keyFn(rec)
@@ -308,7 +433,7 @@ func partitionRecords(recs []ExportRecord, keyFn func(ExportRecord) string) [][]
 			continue
 		}
 		index[k] = len(groups)
-		groups = append(groups, []ExportRecord{rec})
+		groups = append(groups, []exporter.ExportRecord{rec})
 	}
 	return groups
 }
@@ -359,12 +484,10 @@ func signS3Request(
 
 func buildCanonicalRequest(req *http.Request, host, payloadHash string) (canonicalReq, signedHeaders string) {
 	canonicalURI := awsCanonicalURI(req.URL)
-	canonicalQuery := awsCanonicalQuery(req.URL.RawQuery)
 	canonicalHeaders, signedHeaders := buildCanonicalHeaders(host, req.Header)
 
 	canonicalReq = req.Method + "\n" +
-		canonicalURI + "\n" +
-		canonicalQuery + "\n" +
+		canonicalURI + "\n\n" +
 		canonicalHeaders + "\n" +
 		signedHeaders + "\n" +
 		payloadHash
@@ -376,29 +499,6 @@ func awsCanonicalURI(parsedURL *url.URL) string {
 		return "/"
 	}
 	return awsURIEncode(parsedURL.Path, false)
-}
-
-func awsCanonicalQuery(rawQuery string) string {
-	if rawQuery == "" {
-		return ""
-	}
-	values, err := url.ParseQuery(rawQuery)
-	if err != nil || len(values) == 0 {
-		return ""
-	}
-	pairs := make([]string, 0, len(values))
-	for k, vals := range values {
-		encK := awsURIEncode(k, true)
-		if len(vals) == 0 {
-			pairs = append(pairs, encK+"=")
-			continue
-		}
-		for _, v := range vals {
-			pairs = append(pairs, encK+"="+awsURIEncode(v, true))
-		}
-	}
-	slices.Sort(pairs)
-	return strings.Join(pairs, "&")
 }
 
 func buildCanonicalHeaders(host string, headers http.Header) (canonicalHeaders, signedHeaders string) {

@@ -16,7 +16,7 @@ limitations under the License.
 
 package metering
 
-import "crypto/sha256"
+import "encoding/binary"
 
 // UIDKey is a 16-byte pointer-free value key representing a Kubernetes object UID.
 // Using UIDKey as a map key eliminates heap string headers and makes map buckets 100% noscan for GC.
@@ -36,9 +36,15 @@ var hexNibbleLUT = func() [256]uint8 {
 	return t
 }()
 
+const (
+	fnv64Offset1 uint64 = 14695981039346656037
+	fnv64Offset2 uint64 = 1099511628211 ^ 0x9e3779b97f4a7c15
+	fnv64Prime   uint64 = 1099511628211
+)
+
 // ParseUIDKey parses a canonical 36-char lowercase RFC 4122 UUID ("8-4-4-4-12") with zero allocations,
 // returning canonical=true when raw can be losslessly reconstructed via FormatUUID. Arbitrary non-UUID
-// strings (such as synthetic unit-test UIDs) fall back to an inline/SHA-256 key with canonical=false.
+// strings (such as synthetic unit-test UIDs) use a zero-allocation 128-bit dual FNV-1a hash with canonical=false.
 func ParseUIDKey(raw string) (UIDKey, bool) {
 	var out UIDKey
 	if len(raw) == 36 && raw[8] == '-' && raw[13] == '-' && raw[18] == '-' && raw[23] == '-' {
@@ -65,12 +71,20 @@ func ParseUIDKey(raw string) (UIDKey, bool) {
 		dec(13, 30)
 		dec(14, 32)
 		dec(15, 34)
-		if bad != 0xff && bad < 16 {
+		if bad < 16 {
 			return out, true
 		}
 	}
-	sum := sha256.Sum256([]byte(raw))
-	copy(out[:], sum[:16])
+	h1, h2 := fnv64Offset1, fnv64Offset2
+	for i := range len(raw) {
+		b := uint64(raw[i])
+		h1 ^= b
+		h1 *= fnv64Prime
+		h2 ^= b ^ uint64(i)
+		h2 *= fnv64Prime
+	}
+	binary.LittleEndian.PutUint64(out[0:8], h1)
+	binary.LittleEndian.PutUint64(out[8:16], h2)
 	return out, false
 }
 

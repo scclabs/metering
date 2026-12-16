@@ -18,7 +18,6 @@ package metering
 
 import (
 	"fmt"
-	"hash/fnv"
 	"slices"
 	"strings"
 
@@ -62,7 +61,20 @@ func IsSubshardedNamespace(ns string, shardTotal int, subshard map[string]struct
 	return ok
 }
 
-// ShardFor computes the deterministic owning shard index in [0, max(shardTotal,1)) for an object.
+func fnv1aWriteString(h uint64, s string) uint64 {
+	for i := range len(s) {
+		h ^= uint64(s[i])
+		h *= fnv64Prime
+	}
+	return h
+}
+
+func fnv1aWriteByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * fnv64Prime
+}
+
+// ShardFor computes the deterministic owning shard index in [0, max(shardTotal,1)) with zero allocations.
 // Standard tenant Namespaces hash solely by ns so all resources of a tenant stay on one shard;
 // oversized Namespaces listed in subshard hash by "ns/kind/name" to scale across all shards.
 func ShardFor(
@@ -75,15 +87,14 @@ func ShardFor(
 	if shardTotal <= 1 {
 		return 0
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(ns))
+	h := fnv1aWriteString(fnv64Offset1, ns)
 	if name != "" && kind != "" && IsSubshardedNamespace(ns, shardTotal, subshard) {
-		_, _ = h.Write([]byte{'/'})
-		_, _ = h.Write([]byte(kind))
-		_, _ = h.Write([]byte{'/'})
-		_, _ = h.Write([]byte(name))
+		h = fnv1aWriteByte(h, '/')
+		h = fnv1aWriteString(h, string(kind))
+		h = fnv1aWriteByte(h, '/')
+		h = fnv1aWriteString(h, name)
 	}
-	return int(h.Sum64() % uint64(shardTotal))
+	return int(h % uint64(shardTotal))
 }
 
 // CompileLabelSelector compiles sel, returning labels.Everything() when nil and labels.Nothing() on error.

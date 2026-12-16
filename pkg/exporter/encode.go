@@ -28,21 +28,21 @@ import (
 // heap allocations by >10,000x.
 func (r ExportRecord) AppendJSON(dst []byte) []byte {
 	dst = append(dst, `{"recordType":`...)
-	dst = appendJSONString(dst, r.RecordType)
+	dst = AppendJSONString(dst, r.RecordType)
 	if r.UID != "" {
 		dst = append(dst, `,"uid":`...)
-		dst = appendJSONString(dst, r.UID)
+		dst = AppendJSONString(dst, r.UID)
 	}
 	dst = append(dst, `,"name":`...)
-	dst = appendJSONString(dst, r.Name)
+	dst = AppendJSONString(dst, r.Name)
 	dst = append(dst, `,"namespace":`...)
-	dst = appendJSONString(dst, r.Namespace)
+	dst = AppendJSONString(dst, r.Namespace)
 	if r.ClusterName != "" {
 		dst = append(dst, `,"clusterName":`...)
-		dst = appendJSONString(dst, r.ClusterName)
+		dst = AppendJSONString(dst, r.ClusterName)
 	}
 	dst = append(dst, `,"meterRef":`...)
-	dst = appendJSONString(dst, r.MeterRef)
+	dst = AppendJSONString(dst, r.MeterRef)
 	if r.ResourceRef != (ObjectReference{}) {
 		dst = append(dst, `,"resourceRef":`...)
 		dst = r.ResourceRef.appendJSON(dst)
@@ -62,22 +62,22 @@ func (r ExportRecord) AppendJSON(dst []byte) []byte {
 		dst = append(dst, ']')
 	}
 	dst = append(dst, `,"windowStart":`...)
-	dst = appendJSONTime(dst, r.WindowStart)
+	dst = AppendJSONTime(dst, r.WindowStart)
 	dst = append(dst, `,"windowEnd":`...)
-	dst = appendJSONTime(dst, r.WindowEnd)
+	dst = AppendJSONTime(dst, r.WindowEnd)
 	if r.ActiveStart != nil {
 		dst = append(dst, `,"activeStart":`...)
-		dst = appendJSONTime(dst, *r.ActiveStart)
+		dst = AppendJSONTime(dst, *r.ActiveStart)
 	}
 	if r.ActiveEnd != nil {
 		dst = append(dst, `,"activeEnd":`...)
-		dst = appendJSONTime(dst, *r.ActiveEnd)
+		dst = AppendJSONTime(dst, *r.ActiveEnd)
 	}
 	dst = append(dst, `,"activeSeconds":`...)
 	dst = strconv.AppendInt(dst, r.ActiveSeconds, 10)
 	if len(r.Requests) > 0 {
 		dst = append(dst, `,"requests":`...)
-		dst = appendStringMapJSON(dst, r.Requests)
+		dst = AppendStringMapJSON(dst, r.Requests)
 	}
 	if r.RecordCount != 0 {
 		dst = append(dst, `,"recordCount":`...)
@@ -91,10 +91,10 @@ func (r ExportRecord) AppendJSON(dst []byte) []byte {
 	}
 	if len(r.Dimensions) > 0 {
 		dst = append(dst, `,"dimensions":`...)
-		dst = appendStringMapJSON(dst, r.Dimensions)
+		dst = AppendStringMapJSON(dst, r.Dimensions)
 	}
 	dst = append(dst, `,"exportedAt":`...)
-	dst = appendJSONTime(dst, r.ExportedAt)
+	dst = AppendJSONTime(dst, r.ExportedAt)
 	dst = append(dst, '}')
 	return dst
 }
@@ -112,7 +112,7 @@ func (o ObjectReference) appendJSON(dst []byte) []byte {
 		dst = append(dst, '"')
 		dst = append(dst, k...)
 		dst = append(dst, `":`...)
-		dst = appendJSONString(dst, v)
+		dst = AppendJSONString(dst, v)
 		needComma = true
 	}
 	field("apiVersion", o.APIVersion)
@@ -149,7 +149,7 @@ func (u UsageQuantities) appendJSON(dst []byte) []byte {
 			dst = append(dst, ',')
 		}
 		dst = append(dst, `"extendedSeconds":`...)
-		dst = appendInt64MapJSON(dst, u.ExtendedSeconds)
+		dst = AppendInt64MapJSON(dst, u.ExtendedSeconds)
 	}
 	dst = append(dst, '}')
 	return dst
@@ -181,21 +181,21 @@ func (p ObservedPeakUsage) appendJSON(dst []byte) []byte {
 // AppendJSON appends the CloudEvents v1.0 JSON representation of c to dst without reflection.
 func (c CloudEvent) AppendJSON(dst []byte) []byte {
 	dst = append(dst, `{"specversion":`...)
-	dst = appendJSONString(dst, c.SpecVersion)
+	dst = AppendJSONString(dst, c.SpecVersion)
 	dst = append(dst, `,"type":`...)
-	dst = appendJSONString(dst, c.Type)
+	dst = AppendJSONString(dst, c.Type)
 	dst = append(dst, `,"source":`...)
-	dst = appendJSONString(dst, c.Source)
+	dst = AppendJSONString(dst, c.Source)
 	if c.Subject != "" {
 		dst = append(dst, `,"subject":`...)
-		dst = appendJSONString(dst, c.Subject)
+		dst = AppendJSONString(dst, c.Subject)
 	}
 	dst = append(dst, `,"id":`...)
-	dst = appendJSONString(dst, c.ID)
+	dst = AppendJSONString(dst, c.ID)
 	dst = append(dst, `,"time":`...)
-	dst = appendJSONTime(dst, c.Time)
+	dst = AppendJSONTime(dst, c.Time)
 	dst = append(dst, `,"datacontenttype":`...)
-	dst = appendJSONString(dst, c.DataContentType)
+	dst = AppendJSONString(dst, c.DataContentType)
 	dst = append(dst, `,"data":`...)
 	dst = c.Data.AppendJSON(dst)
 	dst = append(dst, '}')
@@ -205,33 +205,33 @@ func (c CloudEvent) AppendJSON(dst []byte) []byte {
 // AppendJSON appends the FOCUS row JSON representation of f to dst without reflection.
 func (f FOCUSRow) AppendJSON(dst []byte) []byte {
 	dst = append(dst, `{"ChargePeriodStart":`...)
-	dst = appendJSONTime(dst, f.ChargePeriodStart)
+	dst = AppendJSONTime(dst, f.ChargePeriodStart)
 	dst = append(dst, `,"ChargePeriodEnd":`...)
-	dst = appendJSONTime(dst, f.ChargePeriodEnd)
+	dst = AppendJSONTime(dst, f.ChargePeriodEnd)
 	dst = append(dst, `,"ResourceId":`...)
-	dst = appendJSONString(dst, f.ResourceId)
+	dst = AppendJSONString(dst, f.ResourceId)
 	dst = append(dst, `,"ResourceName":`...)
-	dst = appendJSONString(dst, f.ResourceName)
+	dst = AppendJSONString(dst, f.ResourceName)
 	dst = append(dst, `,"ResourceType":`...)
-	dst = appendJSONString(dst, f.ResourceType)
+	dst = AppendJSONString(dst, f.ResourceType)
 	dst = append(dst, `,"SubAccountId":`...)
-	dst = appendJSONString(dst, f.SubAccountId)
+	dst = AppendJSONString(dst, f.SubAccountId)
 	dst = append(dst, `,"SubAccountName":`...)
-	dst = appendJSONString(dst, f.SubAccountName)
+	dst = AppendJSONString(dst, f.SubAccountName)
 	dst = append(dst, `,"ConsumedQuantity":`...)
 	dst = strconv.AppendFloat(dst, f.ConsumedQuantity, 'g', -1, 64)
 	dst = append(dst, `,"ConsumedUnit":`...)
-	dst = appendJSONString(dst, f.ConsumedUnit)
+	dst = AppendJSONString(dst, f.ConsumedUnit)
 	if len(f.Tags) > 0 {
 		dst = append(dst, `,"Tags":`...)
-		dst = appendStringMapJSON(dst, f.Tags)
+		dst = AppendStringMapJSON(dst, f.Tags)
 	}
 	opt := func(k, v string) {
 		if v != "" {
 			dst = append(dst, `,"`...)
 			dst = append(dst, k...)
 			dst = append(dst, `":`...)
-			dst = appendJSONString(dst, v)
+			dst = AppendJSONString(dst, v)
 		}
 	}
 	opt("x_ClusterName", f.XClusterName)
@@ -242,14 +242,16 @@ func (f FOCUSRow) AppendJSON(dst []byte) []byte {
 	return dst
 }
 
-func appendJSONTime(dst []byte, t time.Time) []byte {
+// AppendJSONTime appends t formatted as a quoted UTC RFC3339Nano JSON string literal.
+func AppendJSONTime(dst []byte, t time.Time) []byte {
 	dst = append(dst, '"')
 	dst = t.UTC().AppendFormat(dst, time.RFC3339Nano)
 	dst = append(dst, '"')
 	return dst
 }
 
-func appendStringMapJSON(dst []byte, m map[string]string) []byte {
+// AppendStringMapJSON deterministically encodes a map[string]string as a JSON object without reflection.
+func AppendStringMapJSON(dst []byte, m map[string]string) []byte {
 	if len(m) == 0 {
 		return append(dst, `{}`...)
 	}
@@ -264,15 +266,16 @@ func appendStringMapJSON(dst []byte, m map[string]string) []byte {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
-		dst = appendJSONString(dst, k)
+		dst = AppendJSONString(dst, k)
 		dst = append(dst, ':')
-		dst = appendJSONString(dst, m[k])
+		dst = AppendJSONString(dst, m[k])
 	}
 	dst = append(dst, '}')
 	return dst
 }
 
-func appendInt64MapJSON(dst []byte, m map[string]int64) []byte {
+// AppendInt64MapJSON deterministically encodes a map[string]int64 as a JSON object without reflection.
+func AppendInt64MapJSON(dst []byte, m map[string]int64) []byte {
 	if len(m) == 0 {
 		return append(dst, `{}`...)
 	}
@@ -287,7 +290,7 @@ func appendInt64MapJSON(dst []byte, m map[string]int64) []byte {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
-		dst = appendJSONString(dst, k)
+		dst = AppendJSONString(dst, k)
 		dst = append(dst, ':')
 		dst = strconv.AppendInt(dst, m[k], 10)
 	}
@@ -295,9 +298,9 @@ func appendInt64MapJSON(dst []byte, m map[string]int64) []byte {
 	return dst
 }
 
-// appendJSONString appends a valid RFC 8259 JSON string literal (matching encoding/json HTML-safe
+// AppendJSONString appends a valid RFC 8259 JSON string literal (matching encoding/json HTML-safe
 // escaping for '<', '>', '&', control chars and invalid UTF-8) with zero allocations.
-func appendJSONString(dst []byte, s string) []byte {
+func AppendJSONString(dst []byte, s string) []byte {
 	const hexDigits = "0123456789abcdef"
 	dst = append(dst, '"')
 	start := 0

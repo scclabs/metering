@@ -63,34 +63,14 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# The e2e suite lives under 'test/e2e'. The default setup assumes Kind is pre-installed and
-# builds/loads the Manager Docker image locally.
-# kubectl kuberc is disabled by default for test isolation; enable with:
-# - KUBECTL_KUBERC=true
-KIND_CLUSTER ?= metering-test-e2e
-
-.PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
-	@command -v $(KIND) >/dev/null 2>&1 || { \
-		echo "Kind is not installed. Please install Kind manually."; \
-		exit 1; \
-	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
-
+# The e2e suite lives under 'test/e2e'.
+# - Default: runs full real-process control-plane E2E (real kube-apiserver + etcd via envtest,
+#   real compiled manager + kubectl-metering + kubectl-metering-minimal binaries, real CRDs & VAPs).
+# - Live cluster: set E2E_KUBE_CONTEXT=<context> (e.g. E2E_KUBE_CONTEXT=bz1-dev1) to run live-cluster E2E.
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
-	$(MAKE) cleanup-test-e2e
-
-.PHONY: cleanup-test-e2e
-cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
-	@$(KIND) delete cluster --name $(KIND_CLUSTER)
+test-e2e: manifests generate fmt vet setup-envtest ## Run E2E tests (envtest control-plane by default, or live cluster via E2E_KUBE_CONTEXT).
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
+	go test -tags=e2e ./test/e2e/ -v -timeout 15m -ginkgo.v
 
 .PHONY: sync-manifests
 sync-manifests: kustomize ## Sync chart CRDs/manager RBAC/dashboard from generated manifests and rebuild dist/install.yaml.
@@ -124,6 +104,10 @@ build: manifests generate fmt vet ## Build manager binary.
 build-cli: fmt vet ## Build kubectl-metering CLI plugin.
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kubectl-metering ./cmd/kubectl-metering
 
+.PHONY: build-cli-minimal
+build-cli-minimal: fmt vet ## Build minimal kubectl-metering CLI without Parquet support (-tags noparquet).
+	CGO_ENABLED=0 go build -tags noparquet -trimpath -ldflags="-s -w" -o bin/kubectl-metering-minimal ./cmd/kubectl-metering
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
@@ -150,13 +134,10 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/amd64,linux/arm64
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name metering-builder
 	$(CONTAINER_TOOL) buildx use metering-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
+	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm metering-builder
-	rm Dockerfile.cross
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
@@ -198,7 +179,6 @@ $(LOCALBIN):
 
 ## Tool Binaries
 KUBECTL ?= kubectl
-KIND ?= kind
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest

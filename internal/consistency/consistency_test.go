@@ -14,12 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package consistency is the documentation / deployment-artefact consistency gate run by
-// `make verify-consistency`. It keeps cmd/main.go flags, charts/metering/values.yaml,
-// the generated CRDs and the Chinese reference docs from drifting apart.
+// Package consistency is the 16-gate documentation / deployment-artefact consistency suite run by
+// `make verify-consistency`. It keeps cmd/main.go flags & Duration defaults, charts/metering/values.yaml,
+// the generated CRDs, RBAC, dashboards, dist/install.yaml, and the reference docs from drifting apart.
 package consistency
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -30,13 +31,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/yaml"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
-	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 	"github.com/scclabs/metering/pkg/metering"
 	"github.com/scclabs/metering/pkg/metering/prommetrics"
 )
@@ -121,9 +123,11 @@ func diff(t *testing.T, what string, want, got map[string]bool) {
 }
 
 type codeFlag struct {
-	name string
-	def  string // literal default value
-	lit  bool   // false when the default is not a basic literal (e.g. 2*time.Second)
+	name   string
+	def    string // literal default value
+	lit    bool   // true when default is a basic literal
+	dur    time.Duration
+	hasDur bool // true when default is a parsed time.Duration expression
 }
 
 // codeFlags parses every non-test Go file directly under cmd/ (the manager binary).
@@ -174,6 +178,12 @@ func codeFlags(t *testing.T) map[string]codeFlag {
 			switch sel.Sel.Name {
 			case "Var", "TextVar", "Func", "BoolFunc":
 				// no literal default argument
+			case "DurationVar", "Duration":
+				if len(call.Args) > idx+1 {
+					if d, ok := evalDurationExpr(call.Args[idx+1]); ok {
+						cf.dur, cf.hasDur = d, true
+					}
+				}
 			default:
 				if len(call.Args) > idx+1 {
 					cf.def, cf.lit = literal(call.Args[idx+1])
@@ -184,6 +194,50 @@ func codeFlags(t *testing.T) map[string]codeFlag {
 		})
 	}
 	return out
+}
+
+func evalDurationExpr(e ast.Expr) (time.Duration, bool) {
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		if v.Kind == token.INT {
+			n, err := strconv.ParseInt(v.Value, 10, 64)
+			return time.Duration(n), err == nil
+		}
+	case *ast.SelectorExpr:
+		id, ok := v.X.(*ast.Ident)
+		if !ok || id.Name != "time" {
+			return 0, false
+		}
+		switch v.Sel.Name {
+		case "Nanosecond":
+			return time.Nanosecond, true
+		case "Microsecond":
+			return time.Microsecond, true
+		case "Millisecond":
+			return time.Millisecond, true
+		case "Second":
+			return time.Second, true
+		case "Minute":
+			return time.Minute, true
+		case "Hour":
+			return time.Hour, true
+		}
+	case *ast.BinaryExpr:
+		a, okA := evalDurationExpr(v.X)
+		b, okB := evalDurationExpr(v.Y)
+		if !okA || !okB {
+			return 0, false
+		}
+		switch v.Op {
+		case token.MUL:
+			return a * b, true
+		case token.ADD:
+			return a + b, true
+		case token.SUB:
+			return a - b, true
+		}
+	}
+	return 0, false
 }
 
 func literal(e ast.Expr) (string, bool) {
@@ -251,14 +305,14 @@ func TestManagerFlagsDocumented(t *testing.T) {
 	}
 }
 
-func flattenValues(prefix string, v any, leaves, nodes map[string]bool) {
+func flattenValues(prefix string, v any, leaves map[string]any, nodes map[string]bool) {
 	m, ok := v.(map[string]any)
 	if prefix != "" {
 		nodes[prefix] = true
 	}
 	if !ok || len(m) == 0 {
 		if prefix != "" {
-			leaves[prefix] = true
+			leaves[prefix] = v
 		}
 		return
 	}
@@ -277,7 +331,7 @@ func TestHelmValuesDocumented(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(readFile(t, "charts/metering/values.yaml")), &values); err != nil {
 		t.Fatalf("parse values.yaml: %v", err)
 	}
-	leaves, nodes := map[string]bool{}, map[string]bool{}
+	leaves, nodes := map[string]any{}, map[string]bool{}
 	flattenValues("", values, leaves, nodes)
 
 	rows := tableKeys(section(t, readFile(t, "docs/deployment.md"), "Helm Chart 参数"))
@@ -441,11 +495,13 @@ func TestChartCRDsInSync(t *testing.T) {
 }
 
 // (e) Architecture decoupling & least-privilege RBAC gates:
-//   - pkg/metering must never import controller-runtime;
-//   - pkg/exporter core and pkg/cli must never import franz-go or controller-runtime;
+//   - pkg/exporter MUST be 100% pure Go stdlib (zero external or K8s imports);
+//   - pkg/metering must never import controller-runtime or prometheus;
+//   - pkg/cli and cmd/kubectl-metering must never import controller-runtime, prometheus, franz-go,
+//     deprecated client auth, or server-side pkg/exporter/sinks;
 //   - ClusterRole in config/rbac/role.yaml must never grant secrets or private external CRDs.
 func TestArchitectureDecouplingGates(t *testing.T) {
-	checkDir := func(dir string, forbidden []string) {
+	checkDir := func(dir string, forbidden []string, stdlibOnly bool) {
 		files, err := filepath.Glob(filepath.Join(repoRoot, dir, "*.go"))
 		if err != nil {
 			t.Fatalf("glob %s: %v", dir, err)
@@ -461,6 +517,12 @@ func TestArchitectureDecouplingGates(t *testing.T) {
 			}
 			for _, imp := range af.Imports {
 				p, _ := strconv.Unquote(imp.Path.Value)
+				if stdlibOnly {
+					firstSeg, _, _ := strings.Cut(p, "/")
+					if strings.Contains(firstSeg, ".") {
+						t.Errorf("%s imports non-stdlib package %q (pkg/exporter must be 100%% pure stdlib)", f, p)
+					}
+				}
 				for _, bad := range forbidden {
 					if strings.HasPrefix(p, bad) {
 						t.Errorf("%s imports forbidden package %q (decoupling gate)", f, p)
@@ -474,13 +536,14 @@ func TestArchitectureDecouplingGates(t *testing.T) {
 		pkgControllerRuntime = "sigs.k8s.io/controller-runtime"
 		pkgPrometheus        = "github.com/prometheus/client_golang"
 		pkgFranzGo           = "github.com/twmb/franz-go"
-		pkgParquetGo         = "github.com/parquet-go/parquet-go"
 		pkgDeprecatedAuth    = "k8s.io/client-go/plugin/pkg/client/auth"
+		pkgExporterSinks     = "github.com/scclabs/metering/pkg/exporter/sinks"
 	)
-	checkDir("pkg/metering", []string{pkgControllerRuntime, pkgPrometheus})
-	checkDir("pkg/exporter", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgParquetGo})
-	checkDir("pkg/cli", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth})
-	checkDir("cmd/kubectl-metering", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth})
+	checkDir("pkg/exporter", nil, true)
+	checkDir("pkg/metering", []string{pkgControllerRuntime, pkgPrometheus}, false)
+	checkDir("pkg/cli", []string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth, pkgExporterSinks}, false)
+	checkDir("cmd/kubectl-metering",
+		[]string{pkgControllerRuntime, pkgPrometheus, pkgFranzGo, pkgDeprecatedAuth, pkgExporterSinks}, false)
 
 	roleYAML := readFile(t, "config/rbac/role.yaml")
 	clusterSection, _, _ := strings.Cut(roleYAML, "\n---\n")
@@ -650,21 +713,25 @@ func TestResourceMeterEnumsAndConditionsDocumented(t *testing.T) {
 	}
 }
 
-// (k) Webhook and OTLP header denylists in pkg/exporter match CRD OpenAPI CEL rules 1-to-1.
+// (k) 3-way header denylist parity: pkg/exporter/sinks runtime denylist <-> CRD CEL rules
+// (legacy webhook/otlp AND named sinks[].webhook/otlp) <-> docs/crd.md.
 func TestDeniedHeadersMatchCRDCEL(t *testing.T) {
 	var crd crdDoc
 	if err := yaml.Unmarshal([]byte(readFile(t, "config/crd/bases/metering.scclabs.dev_resourcemeters.yaml")), &crd); err != nil {
 		t.Fatalf("parse ResourceMeter CRD: %v", err)
 	}
 	expProps := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["export"].Properties
+	sinkItemProps := expProps["sinks"].Items.Properties
 	targets := map[string]*schema{
-		"webhook.headers": expProps["webhook"].Properties["headers"],
-		"otlp.headers":    expProps["otlp"].Properties["headers"],
+		"webhook.headers":         expProps["webhook"].Properties["headers"],
+		"otlp.headers":            expProps["otlp"].Properties["headers"],
+		"sinks[].webhook.headers": sinkItemProps["webhook"].Properties["headers"],
+		"sinks[].otlp.headers":    sinkItemProps["otlp"].Properties["headers"],
 	}
-	names := exporter.DeniedHeaderNames()
-	prefixes := exporter.DeniedHeaderPrefixes()
+	names := sinks.DeniedHeaderNames()
+	prefixes := sinks.DeniedHeaderPrefixes()
 	if len(names) == 0 || len(prefixes) == 0 {
-		t.Fatal("exporter denied header sets must not be empty")
+		t.Fatal("sinks denied header sets must not be empty")
 	}
 	for label, s := range targets {
 		if s == nil || len(s.XValidations) == 0 {
@@ -685,6 +752,18 @@ func TestDeniedHeadersMatchCRDCEL(t *testing.T) {
 			if !strings.Contains(cel, "'"+p+"'") && !strings.Contains(cel, "\""+p+"\"") {
 				t.Errorf("%s CRD CEL rule is missing runtime denied header prefix %q", label, p)
 			}
+		}
+	}
+
+	docLower := strings.ToLower(readFile(t, "docs/crd.md"))
+	for _, n := range names {
+		if !strings.Contains(docLower, "`"+n+"`") {
+			t.Errorf("docs/crd.md is missing denied header %q", n)
+		}
+	}
+	for _, p := range prefixes {
+		if !strings.Contains(docLower, "`"+p+"*`") {
+			t.Errorf("docs/crd.md is missing denied header prefix %q", p+"*")
 		}
 	}
 }
@@ -708,6 +787,206 @@ func TestDocumentationIndexParity(t *testing.T) {
 		rel := "docs/" + filepath.Base(f)
 		if !linked[rel] {
 			t.Errorf("document %q exists under docs/ but is not indexed in README.md", rel)
+		}
+	}
+}
+
+// (m) Duration defaults in cmd/main.go and scalar defaults in charts/metering/values.yaml match docs/deployment.md.
+func TestDurationAndHelmDefaultsParity(t *testing.T) {
+	depDoc := readFile(t, "docs/deployment.md")
+
+	// Part 1: cmd/main.go Duration flags.
+	flagRows := tableKeys(section(t, depDoc, "算子命令行参数"))
+	checkedDur := 0
+	for n, f := range codeFlags(t) {
+		if !f.hasDur {
+			continue
+		}
+		cell, ok := flagRows["--"+n]
+		if !ok {
+			continue
+		}
+		gotStr := normDefault(cell)
+		gotDur, err := time.ParseDuration(gotStr)
+		if err != nil {
+			t.Errorf("--%s: documented duration default %q is not a valid Go duration: %v", n, gotStr, err)
+			continue
+		}
+		if gotDur != f.dur {
+			t.Errorf("--%s: documented default %v (%q) != code default %v", n, gotDur, gotStr, f.dur)
+		}
+		checkedDur++
+	}
+	if checkedDur == 0 {
+		t.Fatal("expected at least one Duration flag parsed from cmd/main.go")
+	}
+
+	// Part 2: charts/metering/values.yaml scalar defaults vs docs/deployment.md Helm table.
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(readFile(t, "charts/metering/values.yaml")), &values); err != nil {
+		t.Fatalf("parse values.yaml: %v", err)
+	}
+	leaves, nodes := map[string]any{}, map[string]bool{}
+	flattenValues("", values, leaves, nodes)
+	helmRows := tableKeys(section(t, depDoc, "Helm Chart 参数"))
+	for k, v := range leaves {
+		cell, direct := helmRows[k]
+		if !direct {
+			continue
+		}
+		got := normDefault(cell)
+		switch val := v.(type) {
+		case string:
+			if got != val {
+				t.Errorf("values.yaml %s: documented default %q != values.yaml %q", k, got, val)
+			}
+		case bool:
+			want := strconv.FormatBool(val)
+			if got != want {
+				t.Errorf("values.yaml %s: documented default %q != values.yaml %q", k, got, want)
+			}
+		case float64:
+			want := strconv.FormatFloat(val, 'f', -1, 64)
+			if got != want {
+				t.Errorf("values.yaml %s: documented default %q != values.yaml %q", k, got, want)
+			}
+		case int64:
+			want := strconv.FormatInt(val, 10)
+			if got != want {
+				t.Errorf("values.yaml %s: documented default %q != values.yaml %q", k, got, want)
+			}
+		case nil:
+			if got != "null" {
+				t.Errorf("values.yaml %s: documented default %q != null", k, got)
+			}
+		}
+	}
+}
+
+// (n) Every ResourceMeter status.* field path is documented in docs/crd.md.
+func TestResourceMeterStatusFieldsDocumented(t *testing.T) {
+	var crd crdDoc
+	if err := yaml.Unmarshal([]byte(readFile(t, "config/crd/bases/metering.scclabs.dev_resourcemeters.yaml")), &crd); err != nil {
+		t.Fatalf("parse ResourceMeter CRD: %v", err)
+	}
+	if len(crd.Spec.Versions) == 0 {
+		t.Fatal("ResourceMeter CRD has no versions")
+	}
+	paths := map[string]bool{}
+	specPaths("status", crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"], paths)
+	if len(paths) == 0 {
+		t.Fatal("no ResourceMeter status paths found")
+	}
+	doc := readFile(t, "docs/crd.md")
+	missing := map[string]bool{}
+	for p := range paths {
+		if !strings.Contains(doc, "`"+p+"`") {
+			missing[p] = true
+		}
+	}
+	diff(t, "ResourceMeter status fields not referenced as `status.<path>` in docs/crd.md", missing, map[string]bool{})
+}
+
+// (o) dist/install.yaml integrity:
+//   - Cluster-scoped ValidatingAdmissionPolicy* objects have no metadata.namespace (AUTH-01);
+//   - Every ValidatingAdmissionPolicyBinding.spec.policyName matches a policy in dist/install.yaml,
+//     and both protect-usage-records and protect-node-tenant-label are present (AUTH-03);
+//   - No container ships with placeholder `image: controller:latest`.
+func TestDistInstallYAMLIntegrity(t *testing.T) {
+	raw := readFile(t, "dist/install.yaml")
+	if strings.Contains(raw, "image: controller:latest") {
+		t.Errorf("dist/install.yaml must not contain placeholder image: controller:latest")
+	}
+
+	type k8sDoc struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			PolicyName string `json:"policyName"`
+		} `json:"spec"`
+	}
+	policies := map[string]bool{}
+	bindings := map[string]string{}
+	for doc := range strings.SplitSeq(raw, "\n---\n") {
+		doc = strings.TrimSpace(doc)
+		if doc == "" {
+			continue
+		}
+		var obj k8sDoc
+		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
+			t.Fatalf("parse YAML doc in dist/install.yaml: %v", err)
+		}
+		switch obj.Kind {
+		case "ValidatingAdmissionPolicy":
+			if obj.Metadata.Namespace != "" {
+				t.Errorf("ValidatingAdmissionPolicy %q in dist/install.yaml must not set metadata.namespace (%q)",
+					obj.Metadata.Name, obj.Metadata.Namespace)
+			}
+			policies[obj.Metadata.Name] = true
+		case "ValidatingAdmissionPolicyBinding":
+			if obj.Metadata.Namespace != "" {
+				t.Errorf("ValidatingAdmissionPolicyBinding %q in dist/install.yaml must not set metadata.namespace (%q)",
+					obj.Metadata.Name, obj.Metadata.Namespace)
+			}
+			bindings[obj.Metadata.Name] = obj.Spec.PolicyName
+		}
+	}
+	if len(policies) < 2 {
+		t.Fatalf("expected at least 2 ValidatingAdmissionPolicies in dist/install.yaml, got %v", policies)
+	}
+	for _, wantSuffix := range []string{"protect-usage-records", "protect-node-tenant-label"} {
+		found := false
+		for p := range policies {
+			if strings.HasSuffix(p, wantSuffix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("dist/install.yaml missing ValidatingAdmissionPolicy ending in %q (have %v)", wantSuffix, policies)
+		}
+	}
+	for bName, pName := range bindings {
+		if !policies[pName] {
+			t.Errorf("ValidatingAdmissionPolicyBinding %q references unknown policyName %q", bName, pName)
+		}
+	}
+}
+
+// (p) Chart dashboard copy and manager-role RBAC template stay synchronized with source manifests.
+func TestChartDashboardAndRBACInSync(t *testing.T) {
+	srcDash := readFile(t, "examples/dashboards/metering-overview.json")
+	chartDash := readFile(t, "charts/metering/dashboards/metering-overview.json")
+	if srcDash != chartDash {
+		t.Errorf("charts/metering/dashboards/metering-overview.json differs from examples/dashboards/metering-overview.json; run make sync-manifests")
+	}
+
+	type policyRule struct {
+		APIGroups []string `json:"apiGroups"`
+		Resources []string `json:"resources"`
+		Verbs     []string `json:"verbs"`
+	}
+	type rbacDoc struct {
+		Kind  string       `json:"kind"`
+		Rules []policyRule `json:"rules"`
+	}
+	roleYAML := readFile(t, "config/rbac/role.yaml")
+	chartRole := readFile(t, "charts/metering/templates/rbac/manager-role.yaml")
+	for doc := range strings.SplitSeq(roleYAML, "\n---\n") {
+		var r rbacDoc
+		if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
+			t.Fatalf("parse config/rbac/role.yaml: %v", err)
+		}
+		for _, rule := range r.Rules {
+			for _, res := range rule.Resources {
+				needle := fmt.Sprintf("- %s", res)
+				if !strings.Contains(chartRole, needle) {
+					t.Errorf("charts/metering/templates/rbac/manager-role.yaml is missing resource %q from config/rbac/role.yaml; run make sync-manifests", res)
+				}
+			}
 		}
 	}
 }

@@ -44,14 +44,20 @@ Usage:
 
 Commands:
   query    Aggregate records into Core·h / GiB·h / Unit·h (alias: summary)
-  export   Stream records as json, jsonl, cloudevents, focus, parquet or csv
+  export   Stream records as json, jsonl, cloudevents, focus, parquet, csv or csv-wide
   status   Show ResourceMeter health, shard watermark lag, overlaps and export backlog
-  explain  Explain how ResourceMeters match a Pod/PVC/Service/Node and compute requests/dimensions
+  explain  Explain how ResourceMeters match a resource and compute its requests and dimensions
   audit    Check sealed windows for gaps, export backlog, policy overlaps and saturated usage
   version  Print the CLI version
   help     Show help for a command
 
 Run "kubectl-metering <command> --help" for command flags.
+`
+
+const versionUsage = `Print the kubectl-metering CLI version.
+
+Usage:
+  kubectl-metering version
 `
 
 // ConfigLoader returns a REST config and the kubeconfig context default namespace.
@@ -88,8 +94,9 @@ type globalFlags struct {
 }
 
 func (g *globalFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&g.kubeconfig, "kubeconfig", "", "Path to the kubeconfig file")
-	fs.StringVar(&g.kubeContext, "context", "", "Name of the kubeconfig context to use")
+	// Preserve values already parsed on the root FlagSet when re-registering on a subcommand FlagSet.
+	fs.StringVar(&g.kubeconfig, "kubeconfig", g.kubeconfig, "Path to the kubeconfig file")
+	fs.StringVar(&g.kubeContext, "context", g.kubeContext, "Name of the kubeconfig context to use")
 }
 
 type subcommand struct {
@@ -149,11 +156,18 @@ func Run(ctx context.Context, opts Options, args []string) error {
 func printHelp(out io.Writer, args []string) error {
 	text := rootUsage
 	if len(args) > 0 {
-		cmd, ok := subcommands[args[0]]
-		if !ok {
-			return fmt.Errorf("unknown help topic %q", args[0])
+		switch args[0] {
+		case "version":
+			text = versionUsage
+		case "help":
+			text = rootUsage
+		default:
+			cmd, ok := subcommands[args[0]]
+			if !ok {
+				return fmt.Errorf("unknown help topic %q", args[0])
+			}
+			text = cmd.usage
 		}
-		text = cmd.usage
 	}
 	_, err := io.WriteString(out, text)
 	return err

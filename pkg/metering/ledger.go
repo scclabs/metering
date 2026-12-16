@@ -31,7 +31,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
@@ -130,7 +129,7 @@ func DetectMeterOverlaps(
 	if self == nil || self.Spec.Paused || !self.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	selfNS := namespaceSelectorFor(self.Spec.Selector)
+	selfNS := CompileLabelSelector(self.Spec.Selector.NamespaceSelector)
 	var overlaps []string
 	for i := range all {
 		other := &all[i]
@@ -140,15 +139,18 @@ func DetectMeterOverlaps(
 		if !sharesResourceKind(&self.Spec, &other.Spec) {
 			continue
 		}
-		otherNS := namespaceSelectorFor(other.Spec.Selector)
+		otherNS := CompileLabelSelector(other.Spec.Selector.NamespaceSelector)
 		for j := range namespaces {
 			ns := &namespaces[j]
-			if !ns.DeletionTimestamp.IsZero() || ns.Status.Phase == corev1.NamespaceTerminating ||
-				slices.Contains(protected, ns.Name) {
+			if !ns.DeletionTimestamp.IsZero() || ns.Status.Phase == corev1.NamespaceTerminating {
 				continue
 			}
-			if selectorMatchesNS(self.Spec.Selector, selfNS, ns) &&
-				selectorMatchesNS(other.Spec.Selector, otherNS, ns) {
+			selfOK, _ := MatchNamespace(self.Spec.Selector, selfNS, ns, protected)
+			if !selfOK {
+				continue
+			}
+			otherOK, _ := MatchNamespace(other.Spec.Selector, otherNS, ns, protected)
+			if otherOK {
 				overlaps = append(overlaps, other.Name)
 				break
 			}
@@ -156,27 +158,6 @@ func DetectMeterOverlaps(
 	}
 	slices.Sort(overlaps)
 	return overlaps
-}
-
-func namespaceSelectorFor(sel meteringv1alpha1.ResourceSelector) labels.Selector {
-	if sel.NamespaceSelector == nil {
-		return labels.Everything()
-	}
-	s, err := metav1.LabelSelectorAsSelector(sel.NamespaceSelector)
-	if err != nil {
-		return labels.Nothing()
-	}
-	return s
-}
-
-func selectorMatchesNS(sel meteringv1alpha1.ResourceSelector, compiled labels.Selector, ns *corev1.Namespace) bool {
-	if len(sel.Namespaces) > 0 && !slices.Contains(sel.Namespaces, ns.Name) {
-		return false
-	}
-	if slices.Contains(sel.ExcludeNamespaces, ns.Name) {
-		return false
-	}
-	return compiled.Matches(labels.Set(ns.Labels))
 }
 
 func sharesResourceKind(a, b *meteringv1alpha1.ResourceMeterSpec) bool {
@@ -218,13 +199,6 @@ func observedPeakFromSealed(sd *Sealed) *meteringv1alpha1.ObservedPeakUsage {
 		MemoryBytes:   sd.PeakMem,
 		SampleCount:   sd.PeakSamples,
 	}
-}
-
-// NewRollupContribution derives the summary bucket and group key of a sealed ResourceUsage.
-func NewRollupContribution(
-	meter *meteringv1alpha1.ResourceMeter, u *meteringv1alpha1.ResourceUsage,
-) RollupContribution {
-	return NewRollupContributionWithShard(meter, u, "")
 }
 
 // NewRollupContributionWithShard derives the summary bucket and group key, optionally scoping the
@@ -282,19 +256,29 @@ func NewRollupContributionWithShard(
 	return c
 }
 
+// HasDimensionPartition reports whether this contribution partitions summaries by any dimension key
+// (either groupByDimensions or dimensionKeys).
+func (r *RollupContribution) HasDimensionPartition() bool {
+	return len(r.GroupByDimensions) > 0 || len(r.Dims) > 0
+}
+
 // CollapseToOverflow re-keys a contribution into the per-namespace/window overflow bucket when
-// groupByDimensions cardinality exceeds the configured cap, preserving total usage conservation.
+// dimension-partitioned cardinality exceeds the configured cap, preserving total usage conservation.
 // Non-grouping dimensions are dropped from the overflow key so all overflowed contributions merge
 // into a single deterministic _overflow summary per (namespace, workload?, kind?, bucket).
 func (r *RollupContribution) CollapseToOverflow(meterName string) {
-	if len(r.GroupByDimensions) == 0 {
+	if !r.HasDimensionPartition() {
 		return
 	}
 	r.Overflowed = true
-	r.Dims = make(map[string]string, len(r.GroupByDimensions))
-	for k := range r.GroupByDimensions {
-		r.GroupByDimensions[k] = OverflowDimensionValue
-		r.Dims[k] = OverflowDimensionValue
+	if len(r.GroupByDimensions) > 0 {
+		r.Dims = make(map[string]string, len(r.GroupByDimensions))
+		for k := range r.GroupByDimensions {
+			r.GroupByDimensions[k] = OverflowDimensionValue
+			r.Dims[k] = OverflowDimensionValue
+		}
+	} else {
+		r.Dims = map[string]string{OverflowDimensionValue: OverflowDimensionValue}
 	}
 	r.Summary = computeSummaryName(meterName, r)
 }

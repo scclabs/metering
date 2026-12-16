@@ -62,8 +62,11 @@ spec:
           - --kube-api-qps=50
           - --kube-api-burst=100
           - --gc-interval=15m
+          - --max-summary-groups-per-ns=500
           - --export-batch-size=5000
           - --export-flush-interval=2s
+          - --zap-log-level=info
+          - --zap-encoder=json
         env:
         - name: POD_NAMESPACE
           valueFrom:
@@ -83,6 +86,7 @@ spec:
           runAsNonRoot: true
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
+          privileged: false
           capabilities:
             drop:
             - "ALL"
@@ -110,4 +114,4 @@ spec:
         volumeMounts: []
       volumes: []
       serviceAccountName: controller-manager
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 45

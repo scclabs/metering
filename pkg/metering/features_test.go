@@ -389,10 +389,10 @@ func TestWaitForFirstConsumerPVCBoundTimeFix(t *testing.T) {
 		t.Fatalf("PVCLifecycleWithBoundTime = (%v, %v), want (%v, true)", start, active, pvCreated)
 	}
 
-	// Backward-compatible PVCLifecycle uses CreationTimestamp.
-	compatStart, _, compatActive := PVCLifecycle(pvc, nil)
+	// Passing nil boundAt falls back to CreationTimestamp.
+	compatStart, _, compatActive := PVCLifecycleWithBoundTime(pvc, nil, nil)
 	if !compatActive || !compatStart.Equal(created) {
-		t.Fatalf("PVCLifecycle = (%v, %v), want (%v, true)", compatStart, compatActive, created)
+		t.Fatalf("PVCLifecycleWithBoundTime(nil) = (%v, %v), want (%v, true)", compatStart, compatActive, created)
 	}
 }
 
@@ -418,12 +418,17 @@ func TestVolumeSnapshotRequestsAndLifecycle(t *testing.T) {
 	if qtyVal(vsReqs, corev1.ResourceStorage) != 20*1024*1024*1024 {
 		t.Fatalf("VolumeSnapshot storage = %v, want 20Gi", vsReqs)
 	}
-	if _, _, ok := VolumeSnapshotLifecycle(t0, false, nil); ok {
+	if _, _, ok := VolumeSnapshotLifecycle(t0, false, nil, nil); ok {
 		t.Fatal("expected readyToUse=false VolumeSnapshot to be inactive")
 	}
-	vsStart, vsEnd, vsActive := VolumeSnapshotLifecycle(t0, true, &tDel)
+	vsStart, vsEnd, vsActive := VolumeSnapshotLifecycle(t0, true, &tDel, nil)
 	if !vsActive || !vsStart.Equal(t0) || vsEnd == nil || !vsEnd.Equal(tDel) {
 		t.Fatalf("VolumeSnapshotLifecycle = (%v, %v, %v)", vsStart, vsEnd, vsActive)
+	}
+	tReady := t0.Add(10 * time.Minute)
+	vsStart2, _, vsActive2 := VolumeSnapshotLifecycle(t0, true, &tDel, &tReady)
+	if !vsActive2 || !vsStart2.Equal(tReady) {
+		t.Fatalf("VolumeSnapshotLifecycle(readyAt) = (%v, %v), want (%v, true)", vsStart2, vsActive2, tReady)
 	}
 }
 

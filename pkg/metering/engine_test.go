@@ -535,3 +535,113 @@ func TestSlotEngineMemoryBudget(t *testing.T) {
 		t.Fatalf("engine uses %.1f MiB for 100k pods, budget 32 MiB", mib)
 	}
 }
+
+func BenchmarkSlotEngineConcurrentObserve(b *testing.B) {
+	e := fillEngine(10000)
+	const workers = 64
+	obs := make([]*Observation, workers)
+	for i := range workers {
+		o := &Observation{
+			ID: ResourceID{
+				Kind: meteringv1alpha1.MeteredKindPod, APIVersion: "v1",
+				Namespace: fmt.Sprintf("tenant-%d", i%16), Name: fmt.Sprintf("pod-%d", i),
+				UID: fmt.Sprintf("00000000-0000-4000-8000-%012x", i),
+			},
+			Start: time.Unix(testBase, 0), Active: true,
+		}
+		o.SetRequests(corev1.ResourceList{
+			corev1.ResourceCPU:    *resource.NewMilliQuantity(250, resource.DecimalSI),
+			corev1.ResourceMemory: *resource.NewQuantity(256<<20, resource.BinarySI),
+		})
+		e.Observe(o, testBase, nil)
+		obs[i] = o
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var dst []Sealed
+		idx := 0
+		for pb.Next() {
+			o := obs[idx%workers]
+			idx++
+			dst = e.Observe(o, testBase+10, dst[:0])
+		}
+	})
+}
+
+func TestSlotEngineFinishedDedupAndRestoredRateChange(t *testing.T) {
+	const testNS = "ns1"
+	// ROB-02: Late Update/Delete for an already-finished UID must not double-seal.
+	e := NewEngine(time.Hour)
+	end := time.Unix(testBase+120, 0)
+	o := &Observation{
+		ID: ResourceID{
+			Kind: meteringv1alpha1.MeteredKindPod, APIVersion: "v1",
+			Namespace: testNS, Name: "p1", UID: "11111111-1111-4111-8111-111111111111",
+		},
+		Start: time.Unix(testBase, 0), End: &end, Active: true,
+		Rate: Vec{CPU: 1000},
+	}
+	seals1 := e.Observe(o, testBase+120, nil)
+	if len(seals1) != 1 || seals1[0].Usage.CPU != 120000 {
+		t.Fatalf("first finish = %+v, want 1 seal with 120000", seals1)
+	}
+	seals2 := e.Observe(o, testBase+125, nil)
+	if len(seals2) != 0 {
+		t.Fatalf("duplicate stale event produced %d seals, want 0 (ROB-02)", len(seals2))
+	}
+
+	// ROB-04: Restored checkpoint with a rate change on restart must integrate downtime at old rate first.
+	e2 := NewEngine(time.Hour)
+	p2ID := ResourceID{
+		Kind: meteringv1alpha1.MeteredKindPod, APIVersion: "v1",
+		Namespace: testNS, Name: "p2", UID: "22222222-2222-4222-8222-222222222222",
+	}
+	e2.Restore(&Sealed{
+		ID:          p2ID,
+		WindowStart: testBase, WindowEnd: testBase + 3600,
+		First: testBase, Last: testBase + 60, Active: 60,
+		Usage: Vec{CPU: 60000}, Rate: Vec{CPU: 1000},
+	})
+	// Restarted at testBase+160 with a resized pod (CPU=2000).
+	seals := e2.Observe(&Observation{
+		ID:    p2ID,
+		Start: time.Unix(testBase, 0), Active: true, Rate: Vec{CPU: 2000},
+	}, testBase+160, nil)
+	if len(seals) != 0 {
+		t.Fatalf("unexpected early seal: %+v", seals)
+	}
+	final := e2.Advance(testBase+3600, nil)
+	// 60s*1000 (restored) + 100s*1000 (downtime gap [60,160)) + 3440s*2000 (resized [160,3600)) = 7,040,000
+	wantCPU := int64(60*1000 + 100*1000 + 3440*2000)
+	if len(final) != 1 || final[0].Usage.CPU != wantCPU {
+		t.Fatalf("restored rate-change seal CPU = %d, want %d (ROB-04)", final[0].Usage.CPU, wantCPU)
+	}
+
+	// RACE-04: Deleting old pod with same ns/name must not clobber new pod's peak lookup index.
+	e3 := NewEngine(time.Hour)
+	uidOld := "33333333-3333-4333-8333-333333333333"
+	uidNew := "44444444-4444-4444-8444-444444444444"
+	e3.Observe(&Observation{
+		ID: ResourceID{
+			Kind: meteringv1alpha1.MeteredKindPod, APIVersion: "v1",
+			Namespace: testNS, Name: "web-0", UID: uidOld,
+		},
+		Start: time.Unix(testBase, 0), Active: true, Rate: Vec{CPU: 500},
+	}, testBase, nil)
+	// Trigger lazy initialization of podNameIdx.
+	e3.RecordPeakByName(testNS, "web-0", 100, 128)
+	e3.Observe(&Observation{
+		ID: ResourceID{
+			Kind: meteringv1alpha1.MeteredKindPod, APIVersion: "v1",
+			Namespace: testNS, Name: "web-0", UID: uidNew,
+		},
+		Start: time.Unix(testBase+10, 0), Active: true, Rate: Vec{CPU: 500},
+	}, testBase+10, nil)
+	e3.Forget(uidOld, testBase+15, nil)
+	e3.RecordPeakByName(testNS, "web-0", 900, 1024)
+	closed := e3.Advance(testBase+3600, nil)
+	if len(closed) != 1 || closed[0].ID.UID != uidNew || closed[0].PeakCPU != 900 || closed[0].PeakMem != 1024 {
+		t.Fatalf("expected new pod web-0 peak=(900,1024) intact after old pod Forget (RACE-04), got %+v", closed)
+	}
+}

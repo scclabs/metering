@@ -41,41 +41,85 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 	"github.com/scclabs/metering/pkg/metering"
 )
 
-func TestFetchSecretRejectsNonOpaqueSecrets(t *testing.T) {
-	const ctrlNS = "metering-system"
+func TestFetchSecretAuthorizationAndTypes(t *testing.T) {
+	const (
+		ctrlNS         = "metering-system"
+		keyBearerToken = "bearerToken"
+		nameMetricsTLS = "metrics-tls"
+		nameSinkCreds  = "sink-creds"
+	)
+	authLabel := map[string]string{meteringv1alpha1.LabelExportSecret: "true"}
+
+	unlabeledSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "unlabeled-creds"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{keyBearerToken: []byte("nope")},
+	}
 	tlsSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "metrics-tls"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: nameMetricsTLS, Labels: authLabel},
 		Type:       corev1.SecretTypeTLS,
-		Data:       map[string][]byte{"tls.key": []byte("private"), "bearerToken": []byte("tok")},
+		Data:       map[string][]byte{"tls.crt": []byte("cert"), "tls.key": []byte("private"), keyBearerToken: []byte("tok")},
 	}
 	saSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "sa-token"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "sa-token", Labels: authLabel},
 		Type:       corev1.SecretTypeServiceAccountToken,
 		Data:       map[string][]byte{"token": []byte("jwt")},
 	}
-	opaqueSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "sink-creds"},
-		Type:       corev1.SecretTypeOpaque,
-		Data:       map[string][]byte{"bearerToken": []byte("secret-ok")},
+	scopedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ctrlNS, Name: nameSinkCreds, Labels: authLabel,
+			Annotations: map[string]string{
+				meteringv1alpha1.AnnotationAllowedMeters: "meter-a, meter-b",
+				meteringv1alpha1.AnnotationAllowedHosts:  "ingest.example.com, *.internal.corp",
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{keyBearerToken: []byte("secret-ok")},
 	}
-	cl := fake.NewClientBuilder().WithObjects(tlsSec, saSec, opaqueSec).Build()
+	cl := fake.NewClientBuilder().WithObjects(unlabeledSec, tlsSec, saSec, scopedSec).Build()
 	rt := &Metering{
 		reader: cl,
 		opts:   Options{ControllerNamespace: ctrlNS, Clock: time.Now},
 	}
 
-	if _, err := rt.fetchSecret(context.Background(), "metrics-tls"); err == nil || !strings.Contains(err.Error(), "Opaque") {
-		t.Fatalf("expected TLS secret to be rejected, got err=%v", err)
+	// AUTH-02: Secrets without metering.scclabs.dev/export-secret=true are always refused.
+	if _, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{Name: "unlabeled-creds", RequireOpaque: true}); err == nil ||
+		!strings.Contains(err.Error(), meteringv1alpha1.LabelExportSecret) {
+		t.Fatalf("expected unlabeled secret to be rejected, got err=%v", err)
 	}
-	if _, err := rt.fetchSecret(context.Background(), "sa-token"); err == nil || !strings.Contains(err.Error(), "Opaque") {
+	// Credentials require Opaque type (TLS secret rejected for credentials, accepted for mTLS).
+	if _, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{Name: nameMetricsTLS, RequireOpaque: true}); err == nil ||
+		!strings.Contains(err.Error(), "Opaque") {
+		t.Fatalf("expected TLS secret to be rejected for credentials, got err=%v", err)
+	}
+	if data, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{Name: nameMetricsTLS, RequireOpaque: false}); err != nil ||
+		string(data["tls.crt"]) != "cert" {
+		t.Fatalf("expected labeled TLS secret to succeed for mTLS lookup, got data=%v err=%v", data, err)
+	}
+	if _, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{Name: "sa-token", RequireOpaque: true}); err == nil ||
+		!strings.Contains(err.Error(), "Opaque") {
 		t.Fatalf("expected SA token secret to be rejected, got err=%v", err)
 	}
-	data, err := rt.fetchSecret(context.Background(), "sink-creds")
-	if err != nil || string(data["bearerToken"]) != "secret-ok" {
-		t.Fatalf("expected Opaque secret to succeed, got data=%v err=%v", data, err)
+	// AUTH-02: allowed-meters & allowed-hosts enforcement.
+	if _, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{
+		Name: nameSinkCreds, MeterName: "evil-meter", TargetHosts: []string{"ingest.example.com"}, RequireOpaque: true,
+	}); err == nil {
+		t.Fatalf("expected disallowed meter to be rejected")
+	}
+	if _, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{
+		Name: nameSinkCreds, MeterName: "meter-a", TargetHosts: []string{"attacker.invalid"}, RequireOpaque: true,
+	}); err == nil {
+		t.Fatalf("expected disallowed target host to be rejected")
+	}
+	data, err := rt.fetchSecret(context.Background(), sinks.SecretRequest{
+		Name: nameSinkCreds, MeterName: "meter-a", TargetHosts: []string{"minio.internal.corp"}, RequireOpaque: true,
+	})
+	if err != nil || string(data[keyBearerToken]) != "secret-ok" {
+		t.Fatalf("expected authorized secret lookup to succeed, got data=%v err=%v", data, err)
 	}
 }
 
@@ -178,7 +222,7 @@ var _ = Describe("Conservation invariant & WindowManifest mid-window accuracy (B
 
 		h := newHarness()
 		h.opts.ClusterName = "bz1-dev1"
-		h.opts.ExportPolicy = exporter.Policy{
+		h.opts.ExportPolicy = sinks.Policy{
 			AllowInsecureHTTP: true,
 			AllowCIDRs:        []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 			FileRoot:          fileRoot,
@@ -335,6 +379,6 @@ var _ = Describe("Conservation invariant & WindowManifest mid-window accuracy (B
 			WindowEnd: h.base.Add(time.Minute),
 			Active:    30,
 		}, meter.Name, 500)
-		Expect(h.rt.foldRollup(ctx, st, h.base.Add(time.Minute))).To(Succeed())
+		Expect(h.rt.foldRollup(ctx, st, h.base.Add(time.Minute), false)).To(Succeed())
 	})
 })

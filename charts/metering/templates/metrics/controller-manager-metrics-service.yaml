@@ -4,20 +4,16 @@ apiVersion: v1
 kind: Service
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
     control-plane: controller-manager
   name: {{ include "metering.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}
   namespace: {{ .Release.Namespace }}
 spec:
   ports:
-  - name: {{ if $metrics.secure }}https{{ else }}http{{ end }}
+  - name: {{ if ne $metrics.secure false }}https{{ else }}http{{ end }}
     port: {{ $metrics.port | default 8443 }}
     protocol: TCP
     targetPort: {{ $metrics.port | default 8443 }}
   selector:
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    control-plane: controller-manager
+    {{- include "metering.selectorLabels" . | nindent 4 }}
 {{- end }}

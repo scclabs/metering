@@ -27,6 +27,10 @@ patches:
   target:
     kind: Deployment
 
+# Ensure Kustomize's top-level namespace does not leak onto cluster-scoped admission policies.
+transformers:
+- strip_admission_namespace.yaml
+
 # [METRICS-TLS] Serve metrics with a certificate from an existing kubernetes.io/tls Secret named
 # "metrics-server-cert" (issued by any CA: cert-manager, Vault, manual, ...). Without this patch the
 # controller uses an auto-generated self-signed certificate.

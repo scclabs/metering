@@ -67,7 +67,7 @@ type ResourceUsageSummarySpec struct {
 
 // ResourceUsageSummaryStatus defines the aggregated usage state of a ResourceUsageSummary.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0))",message="usage and activeSeconds are immutable once the window is closed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)) && ((has(self.recordCount) ? self.recordCount : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0))",message="usage, activeSeconds, and recordCount are immutable once the window is closed"
 // +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount : 0) >= (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)",message="activeSeconds and recordCount cannot decrease"
 type ResourceUsageSummaryStatus struct {
 	// RecordCount is the number of sealed per-resource windows aggregated into this summary.

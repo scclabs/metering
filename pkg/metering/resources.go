@@ -44,16 +44,9 @@ type DRAClaimAllocation struct {
 	Count           int64
 }
 
-// EffectivePodRequests computes Kubernetes KEP-753 scheduling-semantic pod resource
-// reservations across regular containers, sidecar init containers, and init peaks.
-// When KEP-753 in-place pod resize AllocatedResources are reported in container status,
-// AllocatedResources take precedence over spec.containers[].resources.requests.
-func EffectivePodRequests(pod *corev1.Pod) corev1.ResourceList {
-	return EffectivePodRequestsWithPolicy(pod, meteringv1alpha1.PodMeteringPolicy{}, nil)
-}
-
 // EffectivePodRequestsWithPolicy computes effective Pod resource reservations according to
-// PodMeteringPolicy (requests/limits policy, KEP-2837 pod-level resources, PodOverhead, and DRA claims).
+// PodMeteringPolicy (requests/limits policy, KEP-2837 pod-level resources, PodOverhead, and DRA claims),
+// using saturating arithmetic to prevent int64 wraparound evasion (VULN-01).
 func EffectivePodRequestsWithPolicy(
 	pod *corev1.Pod,
 	policy meteringv1alpha1.PodMeteringPolicy,
@@ -108,7 +101,7 @@ func EffectivePodRequestsWithPolicy(
 
 	finalUnits := make(map[corev1.ResourceName]int64, len(formats))
 	for resName := range formats {
-		eff := max(podLevel[resName], max(regular[resName]+sidecars[resName], maxInit[resName]))
+		eff := max(podLevel[resName], max(satAdd(regular[resName], sidecars[resName]), maxInit[resName]))
 		if eff > 0 {
 			finalUnits[resName] = eff
 		}
@@ -174,7 +167,7 @@ func addDRAClaims(
 		if _, exists := formats[resName]; !exists {
 			formats[resName] = resource.DecimalSI
 		}
-		dst[resName] += claim.Count
+		dst[resName] = satAdd(dst[resName], claim.Count)
 	}
 }
 
@@ -191,7 +184,7 @@ func addResourceUnits(
 			formats[name] = q.Format
 		}
 		if u := quantityToUnits(name, q); u > 0 {
-			dst[name] += u
+			dst[name] = satAdd(dst[name], u)
 		}
 	}
 }
@@ -298,31 +291,17 @@ func accumulateInitRequests(
 			}
 			u := quantityToUnits(name, q)
 			if isSidecar {
-				s := sidecars[name] + u
+				s := satAdd(sidecars[name], u)
 				sidecars[name] = s
 				if s > maxInit[name] {
 					maxInit[name] = s
 				}
-			} else if peak := sidecars[name] + u; peak > maxInit[name] {
+			} else if peak := satAdd(sidecars[name], u); peak > maxInit[name] {
 				maxInit[name] = peak
 			}
 		}
 	}
 	return sidecars, maxInit
-}
-
-// ResourceListsEqual reports whether two ResourceLists contain identical keys and quantities without reflection.
-func ResourceListsEqual(a, b corev1.ResourceList) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, qa := range a {
-		qb, ok := b[k]
-		if !ok || qa.Cmp(qb) != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func quantityToUnits(name corev1.ResourceName, q resource.Quantity) int64 {
@@ -345,10 +324,35 @@ func unitsToQuantity(name corev1.ResourceName, val int64, format resource.Format
 	return *resource.NewQuantity(val, format)
 }
 
-// PodLifecycle extracts the active resource reservation interval [start, end) for a Pod
-// using PodStartPolicyScheduled.
-func PodLifecycle(pod *corev1.Pod, deletedAt *time.Time) (start time.Time, end *time.Time, active bool) {
-	return PodLifecycleWithPolicy(pod, deletedAt, meteringv1alpha1.PodStartPolicyScheduled)
+// EffectivePodRatesWithPolicy computes compact per-second engine rates directly for a Pod,
+// avoiding intermediate corev1.ResourceList allocations on the single-container fast path.
+func EffectivePodRatesWithPolicy(
+	pod *corev1.Pod,
+	policy meteringv1alpha1.PodMeteringPolicy,
+	draClaims []DRAClaimAllocation,
+) (Vec, []ExtEntry) {
+	if pod == nil {
+		return Vec{}, nil
+	}
+	spec := &pod.Spec
+	if policy.EffectiveResourcePolicy() == meteringv1alpha1.ResourceCalculationPolicyRequests &&
+		spec.Resources == nil &&
+		(!policy.IncludeOverhead || len(spec.Overhead) == 0) &&
+		(!policy.EffectiveIncludeDRA() || len(draClaims) == 0) &&
+		policy.ResourceFilter == nil &&
+		len(spec.InitContainers) == 0 &&
+		len(spec.Containers) == 1 {
+		c := &spec.Containers[0]
+		reqs := c.Resources.Requests
+		for i := range pod.Status.ContainerStatuses {
+			if pod.Status.ContainerStatuses[i].Name == c.Name && len(pod.Status.ContainerStatuses[i].AllocatedResources) > 0 {
+				reqs = pod.Status.ContainerStatuses[i].AllocatedResources
+				break
+			}
+		}
+		return RatesFor(meteringv1alpha1.MeteredKindPod, reqs)
+	}
+	return RatesFor(meteringv1alpha1.MeteredKindPod, EffectivePodRequestsWithPolicy(pod, policy, draClaims))
 }
 
 // PodLifecycleWithPolicy extracts the active interval [start, end) for a Pod according to PodStartPolicy.
@@ -529,15 +533,6 @@ func EffectivePVCRequests(pvc *corev1.PersistentVolumeClaim) corev1.ResourceList
 	return nil
 }
 
-// PVCLifecycle extracts the active interval [start, end) for a PersistentVolumeClaim.
-// Unbound Pending PVCs (e.g. WaitForFirstConsumer) return active=false until ClaimBound.
-func PVCLifecycle(
-	pvc *corev1.PersistentVolumeClaim,
-	deletedAt *time.Time,
-) (start time.Time, end *time.Time, active bool) {
-	return PVCLifecycleWithBoundTime(pvc, deletedAt, nil)
-}
-
 // PVCLifecycleWithBoundTime extracts the active interval [start, end) for a PersistentVolumeClaim,
 // using boundAt as start when non-zero and strictly after pvc.CreationTimestamp to prevent
 // WaitForFirstConsumer Pending backfill.
@@ -615,15 +610,37 @@ func EffectiveVolumeSnapshotRequests(restoreSize *resource.Quantity) corev1.Reso
 }
 
 // VolumeSnapshotLifecycle extracts [start, end) for a VolumeSnapshot, active only when readyToUse is true.
+// When readyAt is non-zero and strictly after creationTime, readyAt is used to prevent backfilling upload time.
 func VolumeSnapshotLifecycle(
 	creationTime time.Time,
 	readyToUse bool,
-	deletedAt *time.Time,
+	deletedAt, readyAt *time.Time,
 ) (start time.Time, end *time.Time, active bool) {
 	if !readyToUse || creationTime.IsZero() {
 		return time.Time{}, nil, false
 	}
 	start = creationTime.UTC()
+	if readyAt != nil && !readyAt.IsZero() && readyAt.UTC().After(start) {
+		start = readyAt.UTC()
+	}
+	end = resolveDeletedEnd(start, deletedAt, nil)
+	return start, end, true
+}
+
+// GatewayLifecycle extracts [start, end) for a Gateway, active only when provisioned is true.
+// When readyAt is non-zero and strictly after creationTime, readyAt prevents backfilling unprogrammed time.
+func GatewayLifecycle(
+	creationTime time.Time,
+	provisioned bool,
+	deletedAt, readyAt *time.Time,
+) (start time.Time, end *time.Time, active bool) {
+	if !provisioned || creationTime.IsZero() {
+		return time.Time{}, nil, false
+	}
+	start = creationTime.UTC()
+	if readyAt != nil && !readyAt.IsZero() && readyAt.UTC().After(start) {
+		start = readyAt.UTC()
+	}
 	end = resolveDeletedEnd(start, deletedAt, nil)
 	return start, end, true
 }

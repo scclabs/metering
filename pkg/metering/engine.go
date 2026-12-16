@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,12 +31,13 @@ import (
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
-// noEnd marks a resource that has not ended yet.
 const (
 	noEnd                   = math.MaxInt64
 	standaloneWorkloadName  = "_standalone"
 	overflowSeriesLabel     = "_overflow"
 	maxEngineWorkloadSeries = 10000
+	numEngineStripes        = 32
+	maxFinishedPerStripe    = 4096
 )
 
 // Vec holds the well-known per-second rates or accumulated resource-seconds of a slot.
@@ -161,8 +163,7 @@ func (o *Observation) SetRequests(reqs corev1.ResourceList) {
 }
 
 const (
-	flagUsed uint8 = 1 << iota
-	flagRunning
+	flagRunning uint8 = 1 << iota
 	flagDirty
 	flagLive
 	flagRestored
@@ -170,7 +171,7 @@ const (
 	flagExt
 )
 
-// Slot is the pointer-free (noscan) integration state of one resource inside its current window.
+// Slot is the pointer-free (noscan) integration state of one active resource inside its current window.
 // MarkOff stores the watermark offset from WinStart in whole seconds (bounded by 24h = 86400s).
 type Slot struct {
 	WinStart int64
@@ -185,22 +186,19 @@ type Slot struct {
 func (s *Slot) mark() int64       { return s.WinStart + int64(s.MarkOff) }
 func (s *Slot) setMark(sec int64) { s.MarkOff = int32(sec - s.WinStart) }
 
-// peakSample stores optional observed peak usage in a sparse side table so slots pay zero memory
-// overhead when peak observation is disabled.
 type peakSample struct {
 	cpuMilli int64
 	memBytes int64
 	samples  int32
 }
 
-// slotMeta is the compact identity of a slot: namespace is interned as a 32-bit ID and canonical
-// 36-char RFC 4122 UUIDs are stored inline in uidKey without allocating a 36-byte heap string.
+// slotMeta is the compact 48-byte aligned identity of an active slot: uidKey is 8B-aligned at offset 0
+// and non-canonical UID strings live in a sparse side map so canonical K8s UUIDs pay zero heap cost.
 type slotMeta struct {
+	uidKey       UIDKey
 	nsID         uint32
 	typ          uint16
 	canonicalUID bool
-	uidKey       UIDKey
-	rawUID       string // empty when canonicalUID is true
 	name         string
 	Attr         *Attribution
 }
@@ -208,6 +206,24 @@ type slotMeta struct {
 type slotType struct {
 	kind meteringv1alpha1.MeteredResourceKind
 	apiv string
+}
+
+type podNameKey struct {
+	nsID uint32
+	name string
+}
+
+// EngineStats is a single-pass snapshot of active slot counts per kind and Namespace skew.
+type EngineStats struct {
+	Total             int
+	Namespaces        int
+	TopNamespaceRatio float64
+	ByKind            [8]int
+}
+
+// CountFor returns the active slot count for kind from a snapshot.
+func (s EngineStats) CountFor(kind meteringv1alpha1.MeteredResourceKind) int {
+	return s.ByKind[kindOrd(kind)]
 }
 
 // WorkloadSeriesKey identifies one tenant workload series for lazy real-time Prometheus scraping.
@@ -233,6 +249,72 @@ type WorkloadSeriesSample struct {
 	Totals WorkloadTotals
 }
 
+// Sealed is an immutable snapshot of one slot window (sealed record or open checkpoint).
+type Sealed struct {
+	ID          ResourceID
+	Attr        *Attribution
+	WindowStart int64
+	WindowEnd   int64
+	First       int64
+	Last        int64
+	Active      int64
+	Usage       Vec
+	Rate        Vec
+	Ext         []ExtEntry
+	PeakCPU     int64
+	PeakMem     int64
+	PeakSamples int32
+	Ended       bool
+	Final       bool
+	Persisted   bool
+}
+
+type engineStripe struct {
+	mu           sync.RWMutex
+	index        map[UIDKey]int32
+	slots        []Slot
+	meta         []slotMeta
+	rawUIDs      map[int32]string
+	ext          map[int32][]ExtEntry
+	peaks        map[int32]peakSample
+	nsCounts     map[uint32]int32
+	kindCounts   [8]int32
+	finishedCurr map[UIDKey]int64
+	finishedPrev map[UIDKey]int64
+}
+
+// Engine integrates resource-seconds for every resource matched by one ResourceMeter on an
+// integer-second grid aligned to UTC windows. Internal state is partitioned into 32 lock-striped
+// dense-swap arenas for multi-core scalability and automatic high-water memory reclamation.
+type Engine struct {
+	step     int64
+	floor    atomic.Int64
+	synced   atomic.Bool
+	syncedAt atomic.Int64
+	paused   atomic.Bool
+
+	stripes [numEngineStripes]engineStripe
+
+	nsMu    sync.RWMutex
+	nsNames []string
+	nsSnap  atomic.Pointer[[]string]
+	nsRef   []int32
+	nsFree  []uint32
+	nsIDs   map[string]uint32
+
+	typeMu    sync.RWMutex
+	types     []slotType
+	typesSnap atomic.Pointer[[]slotType]
+
+	peakIndexActive atomic.Bool
+	podNameMu       sync.RWMutex
+	podNameIdx      map[podNameKey]UIDKey
+
+	sealedMu        sync.RWMutex
+	sealedWorkloads map[WorkloadSeriesKey]*WorkloadTotals
+	workloadOverflw uint64
+}
+
 func kindOrd(k meteringv1alpha1.MeteredResourceKind) int {
 	switch k {
 	case meteringv1alpha1.MeteredKindPod:
@@ -254,166 +336,33 @@ func kindOrd(k meteringv1alpha1.MeteredResourceKind) int {
 	}
 }
 
-func (e *Engine) internNS(ns string) uint32 {
-	if ns == "" {
-		return 0
-	}
-	if id, ok := e.nsIDs[ns]; ok {
-		return id
-	}
-	id := uint32(len(e.nsNames))
-	e.nsNames = append(e.nsNames, ns)
-	e.nsIDs[ns] = id
-	return id
-}
-
-func (e *Engine) uidOf(m *slotMeta) string {
-	if m.canonicalUID {
-		return FormatUUID(m.uidKey)
-	}
-	return m.rawUID
-}
-
-func (e *Engine) id(i int32) ResourceID {
-	m := &e.meta[i]
-	t := e.types[m.typ]
-	return ResourceID{
-		Kind: t.kind, APIVersion: t.apiv,
-		Namespace: e.nsNames[m.nsID], Name: m.name, UID: e.uidOf(m),
-	}
-}
-
-func (e *Engine) setMeta(i int32, id ResourceID, uidKey UIDKey, canonical bool, attr *Attribution) {
-	typ := -1
-	for k, t := range e.types {
-		if t.kind == id.Kind && t.apiv == id.APIVersion {
-			typ = k
-			break
-		}
-	}
-	if typ < 0 {
-		e.types = append(e.types, slotType{kind: id.Kind, apiv: id.APIVersion})
-		typ = len(e.types) - 1
-	}
-	nsID := e.internNS(id.Namespace)
-	ns := e.nsNames[nsID]
-	m := &e.meta[i]
-	hadSlot := m.uidKey != (UIDKey{}) || m.rawUID != "" || m.nsID != 0
-	if hadSlot {
-		oldKind := e.types[m.typ].kind
-		if oldKind != id.Kind {
-			e.kindCounts[kindOrd(oldKind)]--
-			e.kindCounts[kindOrd(id.Kind)]++
-		}
-	} else {
-		e.kindCounts[kindOrd(id.Kind)]++
-	}
-	if m.nsID != nsID {
-		if m.nsID != 0 {
-			oldNS := e.nsNames[m.nsID]
-			if e.nsCounts[oldNS]--; e.nsCounts[oldNS] <= 0 {
-				delete(e.nsCounts, oldNS)
-			}
-		}
-		if ns != "" {
-			e.nsCounts[ns]++
-		}
-	}
-	if e.podByName != nil && hadSlot && e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod &&
-		(m.nsID != nsID || m.name != id.Name) {
-		delete(e.podByName, e.nsNames[m.nsID]+"\x00"+m.name)
-	}
-	m.nsID, m.typ, m.Attr = nsID, uint16(typ), attr
-	m.uidKey, m.canonicalUID = uidKey, canonical
-	if canonical {
-		m.rawUID = ""
-	} else {
-		m.rawUID = id.UID
-	}
-	if m.name != id.Name {
-		m.name = id.Name
-	}
-	if e.podByName != nil && id.Kind == meteringv1alpha1.MeteredKindPod {
-		e.podByName[ns+"\x00"+m.name] = i
-	}
-}
-
-func (e *Engine) setExt(i int32, ext []ExtEntry) {
-	if len(ext) == 0 {
-		delete(e.ext, i)
-		e.slots[i].Flags &^= flagExt
-		return
-	}
-	e.ext[i] = ext
-	e.slots[i].Flags |= flagExt
-}
-
-func (e *Engine) getExt(i int32) []ExtEntry {
-	if e.slots[i].Flags&flagExt == 0 {
-		return nil
-	}
-	return e.ext[i]
-}
-
-// Sealed is an immutable snapshot of one slot window (sealed record or open checkpoint).
-type Sealed struct {
-	ID          ResourceID
-	Attr        *Attribution
-	WindowStart int64
-	WindowEnd   int64
-	First       int64
-	Last        int64
-	Active      int64
-	Ended       bool
-	Final       bool
-	Usage       Vec
-	Rate        Vec
-	Ext         []ExtEntry
-	PeakCPU     int64
-	PeakMem     int64
-	PeakSamples int32
-}
-
-// Engine integrates resource-seconds for every resource matched by one ResourceMeter on an
-// integer-second grid aligned to UTC windows. It is safe for concurrent use.
-type Engine struct {
-	mu              sync.Mutex
-	step            int64
-	floor           int64
-	synced          bool
-	syncedAt        int64
-	paused          bool
-	index           map[UIDKey]int32
-	podByName       map[string]int32
-	nsCounts        map[string]int32
-	kindCounts      [8]int32
-	nsNames         []string
-	nsIDs           map[string]uint32
-	slots           []Slot
-	meta            []slotMeta
-	ext             map[int32][]ExtEntry
-	peaks           map[int32]peakSample
-	types           []slotType
-	free            []int32
-	sealedWorkloads map[WorkloadSeriesKey]*WorkloadTotals
-	workloadOverflw uint64
-}
-
 // NewEngine creates an engine with the given window duration (whole seconds dividing 24h).
 func NewEngine(window time.Duration) *Engine {
 	step := int64(window / time.Second)
 	if step <= 0 {
 		step = int64(meteringv1alpha1.DefaultWindowDuration / time.Second)
 	}
-	return &Engine{
+	e := &Engine{
 		step:            step,
-		index:           make(map[UIDKey]int32),
-		nsCounts:        make(map[string]int32),
 		nsNames:         []string{""},
+		nsRef:           []int32{0},
 		nsIDs:           make(map[string]uint32),
-		ext:             make(map[int32][]ExtEntry),
+		types:           make([]slotType, 0, 8),
 		sealedWorkloads: make(map[WorkloadSeriesKey]*WorkloadTotals),
 	}
+	nsInit := []string{""}
+	e.nsSnap.Store(&nsInit)
+	typesInit := make([]slotType, 0, 8)
+	e.typesSnap.Store(&typesInit)
+	for i := range e.stripes {
+		e.stripes[i].index = make(map[UIDKey]int32)
+		e.stripes[i].nsCounts = make(map[uint32]int32)
+	}
+	return e
+}
+
+func (e *Engine) stripeFor(k UIDKey) *engineStripe {
+	return &e.stripes[k[0]&(numEngineStripes-1)]
 }
 
 // Step returns the window length in seconds.
@@ -430,45 +379,108 @@ func (e *Engine) Align(t int64) int64 {
 
 // SetFloor sets the earliest second the engine may integrate for newly observed resources.
 func (e *Engine) SetFloor(sec int64) {
-	e.mu.Lock()
-	e.floor = sec
-	e.mu.Unlock()
+	e.floor.Store(sec)
+}
+
+// AdvanceFloor monotonically raises the engine floor to at least sec (used when settledWindowEnd advances).
+func (e *Engine) AdvanceFloor(sec int64) {
+	for {
+		cur := e.floor.Load()
+		if sec <= cur {
+			return
+		}
+		if e.floor.CompareAndSwap(cur, sec) {
+			return
+		}
+	}
 }
 
 // MarkSynced records that the initial listing finished at now. Resources first observed afterwards
 // with a lifecycle start before now are metered from the observation time (newly matched).
 func (e *Engine) MarkSynced(now int64) {
-	e.mu.Lock()
-	e.synced, e.syncedAt = true, now
-	e.mu.Unlock()
+	e.syncedAt.Store(now)
+	e.synced.Store(true)
 }
 
 // Synced reports whether MarkSynced has been called.
-func (e *Engine) Synced() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.synced
-}
+func (e *Engine) Synced() bool { return e.synced.Load() }
 
-// Len returns the number of tracked slots in O(1).
+// Len returns the number of tracked slots across all stripes.
 func (e *Engine) Len() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.index)
+	total := 0
+	for i := range e.stripes {
+		st := &e.stripes[i]
+		st.mu.RLock()
+		total += len(st.slots)
+		st.mu.RUnlock()
+	}
+	return total
 }
 
-// TrackedByKind returns the number of active slots of kind in O(1) without allocating.
+// TrackedByKind returns the number of active slots of kind without allocating.
 func (e *Engine) TrackedByKind(kind meteringv1alpha1.MeteredResourceKind) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return int(e.kindCounts[kindOrd(kind)])
+	ord := kindOrd(kind)
+	total := 0
+	for i := range e.stripes {
+		st := &e.stripes[i]
+		st.mu.RLock()
+		total += int(st.kindCounts[ord])
+		st.mu.RUnlock()
+	}
+	return total
 }
 
-// Namespaces returns the number of distinct namespaces with tracked slots in O(1).
+// Namespaces returns the number of distinct namespaces with active tracked slots.
 func (e *Engine) Namespaces() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.nsCounts)
+	e.nsMu.RLock()
+	n := len(e.nsIDs)
+	e.nsMu.RUnlock()
+	return n
+}
+
+// ActiveNamespaces returns a snapshot of distinct namespace names currently holding active slots.
+func (e *Engine) ActiveNamespaces() []string {
+	e.nsMu.RLock()
+	out := make([]string, 0, len(e.nsIDs))
+	for ns := range e.nsIDs {
+		out = append(out, ns)
+	}
+	e.nsMu.RUnlock()
+	return out
+}
+
+// Stats returns a consistent single-pass snapshot of total slots, per-kind counts, namespace count,
+// and maximum single-namespace share without allocating per-slot slices.
+func (e *Engine) Stats() EngineStats {
+	var out EngineStats
+	var maxNS int32
+	for i := range e.stripes {
+		st := &e.stripes[i]
+		st.mu.RLock()
+		out.Total += len(st.slots)
+		for k := range out.ByKind {
+			out.ByKind[k] += int(st.kindCounts[k])
+		}
+		st.mu.RUnlock()
+	}
+	e.nsMu.RLock()
+	out.Namespaces = len(e.nsIDs)
+	for _, id := range e.nsIDs {
+		if int(id) < len(e.nsRef) && e.nsRef[id] > maxNS {
+			maxNS = e.nsRef[id]
+		}
+	}
+	e.nsMu.RUnlock()
+	if out.Total > 0 {
+		out.TopNamespaceRatio = min(float64(maxNS)/float64(out.Total), 1.0)
+	}
+	return out
+}
+
+// NamespaceSlotStats returns total active slots and the maximum share held by any single Namespace.
+func (e *Engine) NamespaceSlotStats() (total int, topRatio float64) {
+	st := e.Stats()
+	return st.Total, st.TopNamespaceRatio
 }
 
 // FloorSec converts a time to whole seconds rounding down.
@@ -483,17 +495,265 @@ func CeilSec(t time.Time) int64 {
 	return s
 }
 
+func (e *Engine) acquireNS(ns string) uint32 {
+	if ns == "" {
+		return 0
+	}
+	e.nsMu.Lock()
+	defer e.nsMu.Unlock()
+	if id, ok := e.nsIDs[ns]; ok {
+		e.nsRef[id]++
+		return id
+	}
+	var id uint32
+	if n := len(e.nsFree); n > 0 {
+		id = e.nsFree[n-1]
+		e.nsFree = e.nsFree[:n-1]
+		e.nsNames[id] = ns
+		e.nsRef[id] = 1
+	} else {
+		id = uint32(len(e.nsNames))
+		e.nsNames = append(e.nsNames, ns)
+		e.nsRef = append(e.nsRef, 1)
+	}
+	e.nsIDs[ns] = id
+	snap := slices.Clone(e.nsNames)
+	e.nsSnap.Store(&snap)
+	return id
+}
+
+func (e *Engine) releaseNS(id uint32) {
+	if id == 0 {
+		return
+	}
+	e.nsMu.Lock()
+	if int(id) < len(e.nsRef) {
+		e.nsRef[id]--
+		if e.nsRef[id] <= 0 {
+			delete(e.nsIDs, e.nsNames[id])
+			e.nsNames[id] = ""
+			e.nsRef[id] = 0
+			e.nsFree = append(e.nsFree, id)
+			snap := slices.Clone(e.nsNames)
+			e.nsSnap.Store(&snap)
+		}
+	}
+	e.nsMu.Unlock()
+}
+
+func (e *Engine) lookupNSID(ns string) (uint32, bool) {
+	if ns == "" {
+		return 0, false
+	}
+	e.nsMu.RLock()
+	id, ok := e.nsIDs[ns]
+	e.nsMu.RUnlock()
+	return id, ok
+}
+
+func (e *Engine) nsName(id uint32) string {
+	if id == 0 {
+		return ""
+	}
+	snap := *e.nsSnap.Load()
+	if int(id) < len(snap) {
+		return snap[id]
+	}
+	return ""
+}
+
+func (e *Engine) internType(kind meteringv1alpha1.MeteredResourceKind, apiv string) uint16 {
+	if snap := *e.typesSnap.Load(); len(snap) > 0 {
+		for i, t := range snap {
+			if t.kind == kind && t.apiv == apiv {
+				return uint16(i)
+			}
+		}
+	}
+
+	e.typeMu.Lock()
+	defer e.typeMu.Unlock()
+	for i, t := range e.types {
+		if t.kind == kind && t.apiv == apiv {
+			return uint16(i)
+		}
+	}
+	e.types = append(e.types, slotType{kind: kind, apiv: apiv})
+	snap := slices.Clone(e.types)
+	e.typesSnap.Store(&snap)
+	return uint16(len(e.types) - 1)
+}
+
+func (e *Engine) typeOf(typ uint16) slotType {
+	snap := *e.typesSnap.Load()
+	return snap[typ]
+}
+
+func (e *Engine) uidOf(st *engineStripe, i int32) string {
+	m := &st.meta[i]
+	if m.canonicalUID {
+		return FormatUUID(m.uidKey)
+	}
+	return st.rawUIDs[i]
+}
+
+func (e *Engine) idOf(st *engineStripe, i int32) ResourceID {
+	m := &st.meta[i]
+	t := e.typeOf(m.typ)
+	return ResourceID{
+		Kind:       t.kind,
+		APIVersion: t.apiv,
+		Namespace:  e.nsName(m.nsID),
+		Name:       m.name,
+		UID:        e.uidOf(st, i),
+	}
+}
+
+func (st *engineStripe) markFinishedLocked(k UIDKey, end int64) {
+	if st.finishedCurr == nil {
+		st.finishedCurr = make(map[UIDKey]int64, 64)
+	}
+	if prev, ok := st.finishedCurr[k]; ok && prev >= end {
+		return
+	}
+	if len(st.finishedCurr) >= maxFinishedPerStripe {
+		st.finishedPrev = st.finishedCurr
+		st.finishedCurr = make(map[UIDKey]int64, 256)
+	}
+	st.finishedCurr[k] = end
+}
+
+func (st *engineStripe) lookupFinishedLocked(k UIDKey) (int64, bool) {
+	if st.finishedCurr != nil {
+		if end, ok := st.finishedCurr[k]; ok {
+			return end, true
+		}
+	}
+	if st.finishedPrev != nil {
+		if end, ok := st.finishedPrev[k]; ok {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+func (e *Engine) setMetaLocked(
+	st *engineStripe, i int32, id ResourceID, uidKey UIDKey, canonical bool, attr *Attribution, isNew bool,
+) {
+	typ := e.internType(id.Kind, id.APIVersion)
+	m := &st.meta[i]
+	oldNSID := m.nsID
+	oldName := m.name
+	oldKind := meteringv1alpha1.MeteredResourceKind("")
+	if !isNew {
+		oldKind = e.typeOf(m.typ).kind
+		if oldKind != id.Kind {
+			st.kindCounts[kindOrd(oldKind)]--
+			st.kindCounts[kindOrd(id.Kind)]++
+		}
+	} else {
+		st.kindCounts[kindOrd(id.Kind)]++
+	}
+
+	var nsID uint32
+	if !isNew && oldNSID != 0 && e.nsName(oldNSID) == id.Namespace {
+		nsID = oldNSID
+	} else {
+		nsID = e.acquireNS(id.Namespace)
+		if !isNew && oldNSID != 0 {
+			if st.nsCounts[oldNSID]--; st.nsCounts[oldNSID] <= 0 {
+				delete(st.nsCounts, oldNSID)
+			}
+			e.releaseNS(oldNSID)
+		}
+		if nsID != 0 {
+			st.nsCounts[nsID]++
+		}
+	}
+
+	if e.peakIndexActive.Load() {
+		if !isNew && oldKind == meteringv1alpha1.MeteredKindPod && (oldNSID != nsID || oldName != id.Name) {
+			e.removePodNameIdx(podNameKey{nsID: oldNSID, name: oldName}, uidKey)
+		}
+		if id.Kind == meteringv1alpha1.MeteredKindPod && (isNew || oldNSID != nsID || oldName != id.Name) {
+			e.setPodNameIdx(podNameKey{nsID: nsID, name: id.Name}, uidKey)
+		}
+	}
+
+	m.uidKey, m.nsID, m.typ, m.canonicalUID, m.Attr = uidKey, nsID, typ, canonical, attr
+	if canonical {
+		if st.rawUIDs != nil {
+			delete(st.rawUIDs, i)
+		}
+	} else {
+		if st.rawUIDs == nil {
+			st.rawUIDs = make(map[int32]string)
+		}
+		st.rawUIDs[i] = id.UID
+	}
+	if m.name != id.Name {
+		m.name = id.Name
+	}
+}
+
+func (e *Engine) setPodNameIdx(k podNameKey, uid UIDKey) {
+	e.podNameMu.Lock()
+	if e.podNameIdx != nil {
+		e.podNameIdx[k] = uid
+	}
+	e.podNameMu.Unlock()
+}
+
+func (e *Engine) removePodNameIdx(k podNameKey, uid UIDKey) {
+	e.podNameMu.Lock()
+	if e.podNameIdx != nil {
+		if cur, ok := e.podNameIdx[k]; ok && cur == uid {
+			delete(e.podNameIdx, k)
+		}
+	}
+	e.podNameMu.Unlock()
+}
+
+func (st *engineStripe) setExtLocked(i int32, ext []ExtEntry) {
+	if len(ext) == 0 {
+		if st.ext != nil {
+			delete(st.ext, i)
+		}
+		st.slots[i].Flags &^= flagExt
+		return
+	}
+	if st.ext == nil {
+		st.ext = make(map[int32][]ExtEntry)
+	}
+	st.ext[i] = ext
+	st.slots[i].Flags |= flagExt
+}
+
+func (st *engineStripe) getExtLocked(i int32) []ExtEntry {
+	if st.slots[i].Flags&flagExt == 0 {
+		return nil
+	}
+	return st.ext[i]
+}
+
 // Observe applies the desired state of one resource at wall-clock second now and appends any
 // windows sealed as a consequence to dst.
 func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 	uidKey, canonical := ParseUIDKey(o.ID.UID)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	i, ok := e.index[uidKey]
+	st := e.stripeFor(uidKey)
+	floor := e.floor.Load()
+	synced := e.synced.Load()
+	syncedAt := e.syncedAt.Load()
+	paused := e.paused.Load()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	i, ok := st.index[uidKey]
 	moved := false
-	if ok && e.nsNames[e.meta[i].nsID] != o.ID.Namespace {
+	if ok && e.nsName(st.meta[i].nsID) != o.ID.Namespace {
 		// Attribution moved to another tenant (e.g. Node tenant label change): close and reopen.
-		dst = e.finish(i, now, dst)
+		dst = e.finishLocked(st, i, now, dst, false)
 		ok, moved = false, true
 	}
 	end := int64(noEnd)
@@ -502,13 +762,13 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 	}
 	if !o.Active {
 		if ok {
-			dst = e.advance(i, min(now, end), dst)
-			if s := &e.slots[i]; s.Flags&flagRunning != 0 {
+			dst = e.advanceLocked(st, i, min(now, end), dst)
+			if s := &st.slots[i]; s.Flags&flagRunning != 0 {
 				s.Flags = (s.Flags &^ flagRunning) | flagDirty
 			}
-			e.slots[i].Flags |= flagLive
+			st.slots[i].Flags |= flagLive
 			if end != noEnd {
-				dst = e.finish(i, end, dst)
+				dst = e.finishLocked(st, i, end, dst, true)
 			}
 		}
 		return dst
@@ -516,110 +776,123 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 	start := FloorSec(o.Start)
 	rate, ext := o.Rate, o.Ext
 	if !ok {
-		begin := max(start, e.floor)
-		if moved || (e.synced && start < e.syncedAt) {
+		// ROB-02: Never re-integrate or double-seal an already-finished UID when a stale Update/Delete arrives.
+		if end != noEnd {
+			if prevEnd, done := st.lookupFinishedLocked(uidKey); done && end <= prevEnd {
+				return dst
+			}
+		}
+		begin := max(start, floor)
+		if moved || (synced && start < syncedAt) {
 			begin = max(begin, now)
 		}
 		if end <= begin {
 			return dst
 		}
-		i = e.alloc()
-		flags := flagUsed | flagDirty | flagLive
-		if !e.paused {
+		i = st.allocLocked()
+		flags := flagDirty | flagLive
+		if !paused {
 			flags |= flagRunning
 		}
 		ws := e.Align(begin)
-		e.slots[i] = Slot{
+		st.slots[i] = Slot{
 			WinStart: ws, MarkOff: int32(begin - ws), First: -1,
 			Rate: rate, Flags: flags,
 		}
-		e.setMeta(i, o.ID, uidKey, canonical, o.Attr)
-		e.setExt(i, ext)
-		e.index[uidKey] = i
+		e.setMetaLocked(st, i, o.ID, uidKey, canonical, o.Attr, true)
+		st.setExtLocked(i, ext)
+		st.index[uidKey] = i
 	} else {
-		s := &e.slots[i]
+		s := &st.slots[i]
+		// ROB-04: Resume restored checkpoints BEFORE applying rate changes so downtime usage
+		// between the checkpoint watermark and restart is never dropped, while clamping to floor.
+		if s.Flags&flagRunning == 0 && !paused {
+			resume := now
+			if s.Flags&flagRestored != 0 && s.Flags&flagLive == 0 {
+				resume = max(max(s.mark(), start), floor)
+			}
+			if resume < end {
+				if resume > s.mark() {
+					dst = e.advanceLocked(st, i, resume, dst)
+				}
+				s.Flags |= flagRunning | flagDirty
+			}
+		}
 		curMark := s.mark()
-		if s.Rate != rate || !extRatesEqual(e.getExt(i), ext) {
-			dst = e.advance(i, max(min(now, end), curMark), dst)
+		if s.Rate != rate || !extRatesEqual(st.getExtLocked(i), ext) {
+			dst = e.advanceLocked(st, i, max(min(now, end), curMark), dst)
 			s.Rate = rate
-			e.setExt(i, mergeExtRates(e.getExt(i), ext))
+			st.setExtLocked(i, mergeExtRates(st.getExtLocked(i), ext))
 			s.Flags |= flagDirty
 		}
-		attr := e.meta[i].Attr
+		attr := st.meta[i].Attr
 		if !attr.Equal(o.Attr) {
 			attr = o.Attr
 			s.Flags |= flagDirty
 		}
-		if e.meta[i].name != o.ID.Name || e.meta[i].Attr != attr {
-			e.setMeta(i, o.ID, uidKey, canonical, attr)
-		}
-		if s.Flags&flagRunning == 0 && !e.paused {
-			resume := now
-			if s.Flags&flagRestored != 0 && s.Flags&flagLive == 0 {
-				resume = max(s.mark(), start)
-			}
-			if resume < end {
-				dst = e.advance(i, max(resume, s.mark()), dst)
-				s.setMark(max(s.mark(), resume))
-				s.Flags |= flagRunning | flagDirty
-			}
+		if st.meta[i].name != o.ID.Name || st.meta[i].Attr != attr {
+			e.setMetaLocked(st, i, o.ID, uidKey, canonical, attr, false)
 		}
 		s.Flags |= flagLive
 	}
 	if end != noEnd {
-		dst = e.finish(i, end, dst)
+		dst = e.finishLocked(st, i, end, dst, true)
 	}
 	return dst
 }
 
-// Forget closes the slot of uid at second t (resource no longer matched by the meter).
+// Forget closes the slot of uid at second t (resource no longer matched by the meter or deleted).
 func (e *Engine) Forget(uid string, t int64, dst []Sealed) []Sealed {
 	uidKey, _ := ParseUIDKey(uid)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if i, ok := e.index[uidKey]; ok {
-		dst = e.finish(i, t, dst)
+	st := e.stripeFor(uidKey)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if i, ok := st.index[uidKey]; ok {
+		dst = e.finishLocked(st, i, t, dst, true)
 	}
 	return dst
 }
 
-// Has reports whether uid is tracked.
+// Has reports whether uid is currently tracked in the engine.
 func (e *Engine) Has(uid string) bool {
 	uidKey, _ := ParseUIDKey(uid)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	_, ok := e.index[uidKey]
+	st := e.stripeFor(uidKey)
+	st.mu.RLock()
+	_, ok := st.index[uidKey]
+	st.mu.RUnlock()
 	return ok
 }
 
-// Advance integrates every slot up to now and seals each elapsed window boundary.
+// Advance integrates every active slot up to now and seals each elapsed window boundary.
 func (e *Engine) Advance(now int64, dst []Sealed) []Sealed {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i := range e.slots {
-		if e.slots[i].Flags&flagUsed != 0 {
-			dst = e.advance(int32(i), now, dst)
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		for i := range len(st.slots) {
+			dst = e.advanceLocked(st, int32(i), now, dst)
 		}
+		st.mu.Unlock()
 	}
 	return dst
 }
 
-// Checkpoint advances all slots to now and appends open snapshots of dirty slots to cps.
+// Checkpoint advances all active slots to now and appends open snapshots of dirty slots to cps.
 // Elapsed windows are appended to seals.
 func (e *Engine) Checkpoint(now int64, seals, cps []Sealed) ([]Sealed, []Sealed) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for idx := range e.slots {
-		s := &e.slots[idx]
-		if s.Flags&flagUsed == 0 {
-			continue
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		for i := range len(st.slots) {
+			idx := int32(i)
+			seals = e.advanceLocked(st, idx, now, seals)
+			sl := &st.slots[idx]
+			if sl.Flags&flagDirty == 0 {
+				continue
+			}
+			sl.Flags = (sl.Flags &^ flagDirty) | flagPersisted
+			cps = append(cps, e.snapshotLocked(st, idx, false, false))
 		}
-		seals = e.advance(int32(idx), now, seals)
-		if s.Flags&flagDirty == 0 {
-			continue
-		}
-		s.Flags = (s.Flags &^ flagDirty) | flagPersisted
-		cps = append(cps, e.snapshot(int32(idx), false, false))
+		st.mu.Unlock()
 	}
 	return seals, cps
 }
@@ -627,274 +900,305 @@ func (e *Engine) Checkpoint(now int64, seals, cps []Sealed) ([]Sealed, []Sealed)
 // MarkDirty re-marks uid dirty so the next Checkpoint retries persisting it.
 func (e *Engine) MarkDirty(uid string) {
 	uidKey, _ := ParseUIDKey(uid)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if i, ok := e.index[uidKey]; ok {
-		e.slots[i].Flags |= flagDirty
+	st := e.stripeFor(uidKey)
+	st.mu.Lock()
+	if i, ok := st.index[uidKey]; ok {
+		st.slots[i].Flags |= flagDirty
 	}
+	st.mu.Unlock()
 }
 
 // Restore loads an open checkpoint. The slot stays stopped until the live object is observed,
-// at which point it resumes from its checkpoint watermark.
+// at which point it resumes from its checkpoint watermark (clamped to floor).
 func (e *Engine) Restore(cp *Sealed) {
 	uidKey, canonical := ParseUIDKey(cp.ID.UID)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if j, ok := e.index[uidKey]; ok {
-		if e.slots[j].WinStart >= cp.WindowStart {
+	st := e.stripeFor(uidKey)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if j, ok := st.index[uidKey]; ok {
+		if st.slots[j].WinStart >= cp.WindowStart {
 			return
 		}
-		e.release(j)
+		e.releaseLocked(st, j)
 	}
-	i := e.alloc()
+	i := st.allocLocked()
 	mark := min(max(cp.Last, cp.WindowStart), cp.WindowStart+e.step)
-	e.slots[i] = Slot{
+	active := min(max(cp.Active, 0), e.step)
+	firstOff := int32(-1)
+	if active > 0 {
+		firstSec := min(max(cp.First, cp.WindowStart), mark)
+		firstOff = int32(firstSec - cp.WindowStart)
+	}
+	st.slots[i] = Slot{
 		WinStart: cp.WindowStart,
 		MarkOff:  int32(mark - cp.WindowStart),
-		First:    int32(cp.First - cp.WindowStart),
-		Active:   int32(cp.Active),
-		Rate:     cp.Rate, Acc: cp.Usage,
-		Flags: flagUsed | flagRestored | flagPersisted,
+		First:    firstOff,
+		Active:   int32(active),
+		Rate:     cp.Rate,
+		Acc:      cp.Usage,
+		Flags:    flagRestored | flagPersisted,
 	}
-	if cp.Active == 0 {
-		e.slots[i].First = -1
+	e.setMetaLocked(st, i, cp.ID, uidKey, canonical, cp.Attr, true)
+	st.setExtLocked(i, append([]ExtEntry(nil), cp.Ext...))
+	if cp.PeakSamples > 0 {
+		if st.peaks == nil {
+			st.peaks = make(map[int32]peakSample)
+		}
+		st.peaks[i] = peakSample{
+			cpuMilli: cp.PeakCPU,
+			memBytes: cp.PeakMem,
+			samples:  cp.PeakSamples,
+		}
 	}
-	e.setMeta(i, cp.ID, uidKey, canonical, cp.Attr)
-	e.setExt(i, append([]ExtEntry(nil), cp.Ext...))
-	e.index[uidKey] = i
+	st.index[uidKey] = i
 }
 
 // ReapUnseen closes restored slots whose live object was not observed during the initial sync,
 // at their checkpoint watermark.
 func (e *Engine) ReapUnseen(dst []Sealed) []Sealed {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, i := range e.index {
-		s := &e.slots[i]
-		if s.Flags&flagRestored != 0 && s.Flags&flagLive == 0 {
-			dst = e.finish(i, s.mark(), dst)
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		for i := int32(len(st.slots)) - 1; i >= 0; i-- {
+			sl := &st.slots[i]
+			if sl.Flags&flagRestored != 0 && sl.Flags&flagLive == 0 {
+				dst = e.finishLocked(st, i, sl.mark(), dst, true)
+			}
 		}
+		st.mu.Unlock()
 	}
 	return dst
 }
 
-// SealNamespace closes every slot in namespace ns at second t.
+// SealNamespace closes every active slot in namespace ns at second t.
 func (e *Engine) SealNamespace(ns string, t int64, dst []Sealed) []Sealed {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	nsID, ok := e.nsIDs[ns]
+	nsID, ok := e.lookupNSID(ns)
 	if !ok || nsID == 0 {
 		return dst
 	}
-	for _, i := range e.index {
-		if e.meta[i].nsID == nsID {
-			dst = e.finish(i, t, dst)
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		if st.nsCounts[nsID] > 0 {
+			for i := int32(len(st.slots)) - 1; i >= 0; i-- {
+				if st.meta[i].nsID == nsID {
+					dst = e.finishLocked(st, i, t, dst, true)
+				}
+			}
 		}
+		st.mu.Unlock()
 	}
 	return dst
 }
 
-// SealAll closes every slot at second t (meter deleted).
+// SealAll closes every active slot at second t (meter deleted).
 func (e *Engine) SealAll(t int64, dst []Sealed) []Sealed {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, i := range e.index {
-		dst = e.finish(i, t, dst)
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		for i := int32(len(st.slots)) - 1; i >= 0; i-- {
+			dst = e.finishLocked(st, i, t, dst, true)
+		}
+		st.mu.Unlock()
 	}
 	return dst
 }
 
 // Pause stops accrual of every slot at second t. Windows keep sealing at their normal boundary.
 func (e *Engine) Pause(t int64, dst []Sealed) []Sealed {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.paused = true
-	for _, i := range e.index {
-		dst = e.advance(i, t, dst)
-		if s := &e.slots[i]; s.Flags&flagRunning != 0 {
-			s.Flags = (s.Flags &^ flagRunning) | flagDirty
+	e.paused.Store(true)
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.Lock()
+		for i := range len(st.slots) {
+			idx := int32(i)
+			dst = e.advanceLocked(st, idx, t, dst)
+			if sl := &st.slots[idx]; sl.Flags&flagRunning != 0 {
+				sl.Flags = (sl.Flags &^ flagRunning) | flagDirty
+			}
 		}
+		st.mu.Unlock()
 	}
 	return dst
 }
 
 // Resume re-enables accrual; slots restart on their next observation.
-func (e *Engine) Resume() {
-	e.mu.Lock()
-	e.paused = false
-	e.mu.Unlock()
-}
+func (e *Engine) Resume() { e.paused.Store(false) }
 
 // Paused reports whether accrual is paused.
-func (e *Engine) Paused() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.paused
-}
-
-// RecordPeak records an optional observed actual CPU/Memory sample for uid inside its current window.
-// Peak values are informational only and never alter deterministic request-based integration.
-func (e *Engine) RecordPeak(uid string, cpuMilli, memBytes int64) {
-	uidKey, _ := ParseUIDKey(uid)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	i, ok := e.index[uidKey]
-	if !ok {
-		return
-	}
-	e.recordPeakLocked(i, cpuMilli, memBytes)
-}
+func (e *Engine) Paused() bool { return e.paused.Load() }
 
 // RecordPeakByName records an optional observed peak for a Pod identified by (namespace, name),
 // avoiding Kubernetes API Get calls in the metrics sampler. The name index is built lazily on
 // first call so engines without peak observation pay zero memory overhead.
 func (e *Engine) RecordPeakByName(ns, name string, cpuMilli, memBytes int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.podByName == nil {
-		e.podByName = make(map[string]int32, len(e.index))
-		for _, idx := range e.index {
-			m := &e.meta[idx]
-			if e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod {
-				e.podByName[e.nsNames[m.nsID]+"\x00"+m.name] = idx
-			}
-		}
+	if !e.peakIndexActive.Load() {
+		e.initPodNameIndex()
 	}
-	i, ok := e.podByName[ns+"\x00"+name]
-	if !ok {
+	nsID, ok := e.lookupNSID(ns)
+	if !ok || nsID == 0 {
 		return
 	}
-	e.recordPeakLocked(i, cpuMilli, memBytes)
-}
-
-func (e *Engine) recordPeakLocked(i int32, cpuMilli, memBytes int64) {
-	if e.peaks == nil {
-		e.peaks = make(map[int32]peakSample)
+	e.podNameMu.RLock()
+	uidKey, found := e.podNameIdx[podNameKey{nsID: nsID, name: name}]
+	e.podNameMu.RUnlock()
+	if !found {
+		return
 	}
-	p := e.peaks[i]
-	if cpuMilli > p.cpuMilli {
-		p.cpuMilli = cpuMilli
-	}
-	if memBytes > p.memBytes {
-		p.memBytes = memBytes
-	}
-	if p.samples < math.MaxInt32 {
-		p.samples++
-	}
-	e.peaks[i] = p
-}
-
-// NamespaceSlotStats returns total active slots and the maximum share held by any single Namespace
-// without allocating, using the incrementally maintained nsCounts map.
-func (e *Engine) NamespaceSlotStats() (total int, topRatio float64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	total = len(e.index)
-	if total == 0 {
-		return 0, 0
-	}
-	var maxNS int32
-	for _, c := range e.nsCounts {
-		if c > maxNS {
-			maxNS = c
+	st := e.stripeFor(uidKey)
+	st.mu.Lock()
+	if i, ok := st.index[uidKey]; ok {
+		if st.peaks == nil {
+			st.peaks = make(map[int32]peakSample)
 		}
+		p := st.peaks[i]
+		if cpuMilli > p.cpuMilli {
+			p.cpuMilli = cpuMilli
+		}
+		if memBytes > p.memBytes {
+			p.memBytes = memBytes
+		}
+		if p.samples < math.MaxInt32 {
+			p.samples++
+		}
+		st.peaks[i] = p
 	}
-	return total, float64(maxNS) / float64(total)
+	st.mu.Unlock()
 }
 
-// UIDs returns the tracked UIDs of one kind (all kinds when kind is empty).
+func (e *Engine) initPodNameIndex() {
+	type entry struct {
+		k   podNameKey
+		uid UIDKey
+	}
+	var all []entry
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.RLock()
+		for i := range st.meta {
+			m := &st.meta[i]
+			if e.typeOf(m.typ).kind == meteringv1alpha1.MeteredKindPod {
+				all = append(all, entry{k: podNameKey{nsID: m.nsID, name: m.name}, uid: m.uidKey})
+			}
+		}
+		st.mu.RUnlock()
+	}
+	e.podNameMu.Lock()
+	if e.podNameIdx == nil {
+		e.podNameIdx = make(map[podNameKey]UIDKey, len(all))
+		for _, item := range all {
+			e.podNameIdx[item.k] = item.uid
+		}
+		e.peakIndexActive.Store(true)
+	}
+	e.podNameMu.Unlock()
+}
+
+// UIDs returns the tracked resource IDs of one kind (all kinds when kind is empty).
 func (e *Engine) UIDs(kind meteringv1alpha1.MeteredResourceKind) []ResourceID {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	capHint := len(e.index)
-	if kind != "" {
-		capHint = int(e.kindCounts[kindOrd(kind)])
-	}
-	out := make([]ResourceID, 0, capHint)
-	for _, i := range e.index {
-		if kind == "" || e.types[e.meta[i].typ].kind == kind {
-			out = append(out, e.id(i))
+	var out []ResourceID
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.RLock()
+		for i := range st.meta {
+			if kind == "" || e.typeOf(st.meta[i].typ).kind == kind {
+				out = append(out, e.idOf(st, int32(i)))
+			}
 		}
+		st.mu.RUnlock()
 	}
 	return out
 }
 
 // CollectWorkloadTotals lazily computes real-time cumulative resource-seconds per workload at
-// wall-clock second now by summing atomically folded sealed windows and every live slot's
-// current integral (Acc + runningRate * max(0, now - Mark)) without mutating slot state.
+// wall-clock second now by summing folded sealed windows and every live slot's current integral
+// using stripe read locks without mutating slot state or blocking other stripes.
 func (e *Engine) CollectWorkloadTotals(now int64) (samples []WorkloadSeriesSample, overflows uint64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	acc := make(map[WorkloadSeriesKey]*WorkloadTotals, len(e.sealedWorkloads)+min(len(e.index), 256))
+	e.sealedMu.RLock()
+	acc := make(map[WorkloadSeriesKey]*WorkloadTotals, len(e.sealedWorkloads)+64)
 	for k, v := range e.sealedWorkloads {
 		cp := *v
-		cp.Ext = maps.Clone(v.Ext)
+		if len(v.Ext) > 0 {
+			cp.Ext = maps.Clone(v.Ext)
+		}
 		acc[k] = &cp
 	}
-	for idx := range e.slots {
-		s := &e.slots[idx]
-		if s.Flags&flagUsed == 0 {
-			continue
-		}
-		var dt int64
-		if s.Flags&flagRunning != 0 && !e.paused && now > s.mark() {
-			dt = now - s.mark()
-		}
-		u := s.Acc
-		if dt > 0 {
-			u.addScaled(s.Rate, dt)
-		}
-		ext := e.getExt(int32(idx))
-		if u.IsZero() && len(ext) == 0 {
-			continue
-		}
-		k := e.slotWorkloadKeyLocked(int32(idx))
-		dst, ok := acc[k]
-		if !ok {
-			if len(acc) >= maxEngineWorkloadSeries {
-				k = WorkloadSeriesKey{
-					Namespace:    k.Namespace,
-					WorkloadKind: overflowSeriesLabel,
-					WorkloadName: overflowSeriesLabel,
+	overflows = e.workloadOverflw
+	e.sealedMu.RUnlock()
+
+	paused := e.paused.Load()
+	for s := range e.stripes {
+		st := &e.stripes[s]
+		st.mu.RLock()
+		for idx := range st.slots {
+			sl := &st.slots[idx]
+			var dt int64
+			if sl.Flags&flagRunning != 0 && !paused && now > sl.mark() {
+				dt = now - sl.mark()
+			}
+			u := sl.Acc
+			if dt > 0 {
+				u.addScaled(sl.Rate, dt)
+			}
+			ext := st.getExtLocked(int32(idx))
+			if u.IsZero() && len(ext) == 0 {
+				continue
+			}
+			k := e.slotWorkloadKeyLocked(st, int32(idx))
+			dst, ok := acc[k]
+			if !ok {
+				if len(acc) >= maxEngineWorkloadSeries {
+					k = WorkloadSeriesKey{
+						Namespace:    overflowSeriesLabel,
+						WorkloadKind: overflowSeriesLabel,
+						WorkloadName: overflowSeriesLabel,
+					}
+					dst = acc[k]
 				}
-				dst = acc[k]
-			}
-			if dst == nil {
-				dst = &WorkloadTotals{}
-				acc[k] = dst
-			}
-		}
-		isSnap := e.types[e.meta[idx].typ].kind == meteringv1alpha1.MeteredKindVolumeSnapshot
-		addVecToWorkloadTotals(dst, u, isSnap)
-		for j := range ext {
-			val := ext[j].Acc
-			if dt > 0 && ext[j].Rate > 0 {
-				val = satAdd(val, satMul(ext[j].Rate, dt))
-			}
-			if val > 0 {
-				if dst.Ext == nil {
-					dst.Ext = make(map[string]int64, len(ext))
+				if dst == nil {
+					dst = &WorkloadTotals{}
+					acc[k] = dst
 				}
-				dst.Ext[ext[j].Name] = satAdd(dst.Ext[ext[j].Name], val)
+			}
+			isSnap := e.typeOf(st.meta[idx].typ).kind == meteringv1alpha1.MeteredKindVolumeSnapshot
+			addVecToWorkloadTotals(dst, u, isSnap)
+			for j := range ext {
+				val := ext[j].Acc
+				if dt > 0 && ext[j].Rate > 0 {
+					val = satAdd(val, satMul(ext[j].Rate, dt))
+				}
+				if val > 0 {
+					if dst.Ext == nil {
+						dst.Ext = make(map[string]int64, len(ext))
+					}
+					dst.Ext[ext[j].Name] = satAdd(dst.Ext[ext[j].Name], val)
+				}
 			}
 		}
+		st.mu.RUnlock()
 	}
 	out := make([]WorkloadSeriesSample, 0, len(acc))
 	for k, v := range acc {
 		out = append(out, WorkloadSeriesSample{Key: k, Totals: *v})
 	}
-	return out, e.workloadOverflw
+	return out, overflows
 }
 
-func (e *Engine) slotWorkloadKeyLocked(i int32) WorkloadSeriesKey {
-	m := &e.meta[i]
-	ns := e.nsNames[m.nsID]
-	kind := string(e.types[m.typ].kind)
+func (e *Engine) slotWorkloadKeyLocked(st *engineStripe, i int32) WorkloadSeriesKey {
+	m := &st.meta[i]
+	ns := e.nsName(m.nsID)
+	kind := string(e.typeOf(m.typ).kind)
 	wk, wn := kind, standaloneWorkloadName
 	if m.Attr != nil && m.Attr.Workload.Name != "" {
 		w := m.Attr.Workload
-		uid := e.uidOf(m)
-		isSelf := (w.UID != "" && w.UID == uid) || (w.UID == "" && w.Kind == kind && w.Name == m.name)
+		isSelf := false
+		if w.Kind == kind && w.Name == m.name {
+			if w.UID == "" {
+				isSelf = true
+			} else if wKey, _ := ParseUIDKey(w.UID); wKey == m.uidKey {
+				isSelf = true
+			}
+		}
 		if !isSelf {
 			wk, wn = w.Kind, w.Name
 		}
@@ -902,19 +1206,22 @@ func (e *Engine) slotWorkloadKeyLocked(i int32) WorkloadSeriesKey {
 	return WorkloadSeriesKey{Namespace: ns, WorkloadKind: wk, WorkloadName: wn}
 }
 
-func (e *Engine) foldSealedWorkloadLocked(i int32) {
-	s := &e.slots[i]
-	ext := e.getExt(i)
-	if s.Acc.IsZero() && len(ext) == 0 {
+func (e *Engine) foldSealedWorkloadLocked(st *engineStripe, i int32) {
+	sl := &st.slots[i]
+	ext := st.getExtLocked(i)
+	if sl.Acc.IsZero() && len(ext) == 0 {
 		return
 	}
-	k := e.slotWorkloadKeyLocked(i)
+	k := e.slotWorkloadKeyLocked(st, i)
+	isSnap := e.typeOf(st.meta[i].typ).kind == meteringv1alpha1.MeteredKindVolumeSnapshot
+
+	e.sealedMu.Lock()
 	dst, ok := e.sealedWorkloads[k]
 	if !ok {
 		if len(e.sealedWorkloads) >= maxEngineWorkloadSeries {
 			e.workloadOverflw++
 			k = WorkloadSeriesKey{
-				Namespace:    k.Namespace,
+				Namespace:    overflowSeriesLabel,
 				WorkloadKind: overflowSeriesLabel,
 				WorkloadName: overflowSeriesLabel,
 			}
@@ -925,8 +1232,7 @@ func (e *Engine) foldSealedWorkloadLocked(i int32) {
 			e.sealedWorkloads[k] = dst
 		}
 	}
-	isSnap := e.types[e.meta[i].typ].kind == meteringv1alpha1.MeteredKindVolumeSnapshot
-	addVecToWorkloadTotals(dst, s.Acc, isSnap)
+	addVecToWorkloadTotals(dst, sl.Acc, isSnap)
 	for j := range ext {
 		if ext[j].Acc > 0 {
 			if dst.Ext == nil {
@@ -935,6 +1241,7 @@ func (e *Engine) foldSealedWorkloadLocked(i int32) {
 			dst.Ext[ext[j].Name] = satAdd(dst.Ext[ext[j].Name], ext[j].Acc)
 		}
 	}
+	e.sealedMu.Unlock()
 }
 
 func addVecToWorkloadTotals(dst *WorkloadTotals, u Vec, isSnapshot bool) {
@@ -948,45 +1255,78 @@ func addVecToWorkloadTotals(dst *WorkloadTotals, u Vec, isSnapshot bool) {
 	}
 }
 
-func (e *Engine) alloc() int32 {
-	if n := len(e.free); n > 0 {
-		i := e.free[n-1]
-		e.free = e.free[:n-1]
-		return i
-	}
-	e.slots = append(e.slots, Slot{})
-	e.meta = append(e.meta, slotMeta{})
-	return int32(len(e.slots) - 1)
+func (st *engineStripe) allocLocked() int32 {
+	st.slots = append(st.slots, Slot{})
+	st.meta = append(st.meta, slotMeta{})
+	return int32(len(st.slots) - 1)
 }
 
-func (e *Engine) release(i int32) {
-	m := &e.meta[i]
-	hadSlot := m.uidKey != (UIDKey{}) || m.rawUID != "" || m.nsID != 0
-	if hadSlot {
-		e.kindCounts[kindOrd(e.types[m.typ].kind)]--
-	}
+func (e *Engine) releaseLocked(st *engineStripe, i int32) {
+	m := &st.meta[i]
+	kind := e.typeOf(m.typ).kind
+	st.kindCounts[kindOrd(kind)]--
 	if m.nsID != 0 {
-		ns := e.nsNames[m.nsID]
-		if e.nsCounts[ns]--; e.nsCounts[ns] <= 0 {
-			delete(e.nsCounts, ns)
+		if st.nsCounts[m.nsID]--; st.nsCounts[m.nsID] <= 0 {
+			delete(st.nsCounts, m.nsID)
+		}
+		e.releaseNS(m.nsID)
+	}
+	if e.peakIndexActive.Load() && kind == meteringv1alpha1.MeteredKindPod {
+		e.removePodNameIdx(podNameKey{nsID: m.nsID, name: m.name}, m.uidKey)
+	}
+	delete(st.index, m.uidKey)
+	if st.ext != nil {
+		delete(st.ext, i)
+	}
+	if st.peaks != nil {
+		delete(st.peaks, i)
+	}
+	if st.rawUIDs != nil {
+		delete(st.rawUIDs, i)
+	}
+
+	last := int32(len(st.slots) - 1)
+	if i < last {
+		st.slots[i] = st.slots[last]
+		st.meta[i] = st.meta[last]
+		st.index[st.meta[i].uidKey] = i
+		if st.slots[i].Flags&flagExt != 0 && st.ext != nil {
+			st.ext[i] = st.ext[last]
+			delete(st.ext, last)
+		}
+		if st.peaks != nil {
+			if p, ok := st.peaks[last]; ok {
+				st.peaks[i] = p
+				delete(st.peaks, last)
+			}
+		}
+		if !st.meta[i].canonicalUID && st.rawUIDs != nil {
+			if raw, ok := st.rawUIDs[last]; ok {
+				st.rawUIDs[i] = raw
+				delete(st.rawUIDs, last)
+			}
 		}
 	}
-	if e.podByName != nil && hadSlot && e.types[m.typ].kind == meteringv1alpha1.MeteredKindPod {
-		delete(e.podByName, e.nsNames[m.nsID]+"\x00"+m.name)
+	st.slots[last] = Slot{}
+	st.meta[last] = slotMeta{}
+	st.slots = st.slots[:last]
+	st.meta = st.meta[:last]
+
+	// Reclaim high-water memory once active occupancy drops below 25%.
+	if cap(st.slots) > 256 && len(st.slots) < cap(st.slots)/4 {
+		newCap := max(len(st.slots)*2, 64)
+		ns := make([]Slot, len(st.slots), newCap)
+		copy(ns, st.slots)
+		st.slots = ns
+		nm := make([]slotMeta, len(st.meta), newCap)
+		copy(nm, st.meta)
+		st.meta = nm
 	}
-	delete(e.index, m.uidKey)
-	delete(e.ext, i)
-	if e.peaks != nil {
-		delete(e.peaks, i)
-	}
-	e.slots[i] = Slot{}
-	e.meta[i] = slotMeta{}
-	e.free = append(e.free, i)
 }
 
-// settle integrates slot i up to t, which must not cross the current window end.
-func (e *Engine) settle(i int32, t int64) {
-	s := &e.slots[i]
+// settleLocked integrates slot i up to t, which must not cross the current window end.
+func (st *engineStripe) settleLocked(i int32, t int64) {
+	s := &st.slots[i]
 	curMark := s.mark()
 	if t <= curMark {
 		return
@@ -998,7 +1338,7 @@ func (e *Engine) settle(i int32, t int64) {
 		}
 		s.Active += int32(dt)
 		s.Acc.addScaled(s.Rate, dt)
-		ext := e.getExt(i)
+		ext := st.getExtLocked(i)
 		for k := range ext {
 			ext[k].Acc = satAdd(ext[k].Acc, satMul(ext[k].Rate, dt))
 		}
@@ -1006,29 +1346,35 @@ func (e *Engine) settle(i int32, t int64) {
 	s.setMark(t)
 }
 
-// advance integrates slot i up to t, sealing each window boundary crossed on the way.
-func (e *Engine) advance(i int32, t int64, dst []Sealed) []Sealed {
-	s := &e.slots[i]
+// advanceLocked integrates slot i up to t, sealing each window boundary crossed on the way.
+func (e *Engine) advanceLocked(st *engineStripe, i int32, t int64, dst []Sealed) []Sealed {
+	s := &st.slots[i]
 	for {
 		b := s.WinStart + e.step
 		if t < b {
-			e.settle(i, t)
+			st.settleLocked(i, t)
 			return dst
 		}
-		e.settle(i, b)
+		st.settleLocked(i, b)
 		if s.Active > 0 || s.Flags&flagPersisted != 0 {
-			dst = append(dst, e.snapshot(i, true, false))
+			dst = append(dst, e.snapshotLocked(st, i, true, false))
 		}
 		if s.Active > 0 {
-			e.foldSealedWorkloadLocked(i)
+			e.foldSealedWorkloadLocked(st, i)
 		}
 		s.WinStart, s.MarkOff, s.Acc, s.Active, s.First = b, 0, Vec{}, 0, -1
-		if e.peaks != nil {
-			delete(e.peaks, i)
+		if st.peaks != nil {
+			delete(st.peaks, i)
 		}
-		ext := e.getExt(i)
-		for k := range ext {
-			ext[k].Acc = 0
+		if ext := st.getExtLocked(i); len(ext) > 0 {
+			kept := ext[:0]
+			for k := range ext {
+				if ext[k].Rate > 0 {
+					ext[k].Acc = 0
+					kept = append(kept, ext[k])
+				}
+			}
+			st.setExtLocked(i, kept)
 		}
 		s.Flags &^= flagPersisted | flagDirty
 		if s.Flags&flagRunning == 0 && t >= b+e.step {
@@ -1039,40 +1385,52 @@ func (e *Engine) advance(i int32, t int64, dst []Sealed) []Sealed {
 	}
 }
 
-// finish integrates slot i up to end, seals its final partial window and releases it.
-func (e *Engine) finish(i int32, end int64, dst []Sealed) []Sealed {
-	s := &e.slots[i]
+// finishLocked integrates slot i up to end, seals its final partial window and releases it.
+func (e *Engine) finishLocked(st *engineStripe, i int32, end int64, dst []Sealed, recordFinished bool) []Sealed {
+	s := &st.slots[i]
+	uidKey := st.meta[i].uidKey
 	end = max(end, s.mark())
-	dst = e.advance(i, end, dst)
+	dst = e.advanceLocked(st, i, end, dst)
 	s.Flags &^= flagRunning
 	if s.Active > 0 || s.Flags&flagPersisted != 0 {
-		dst = append(dst, e.snapshot(i, true, true))
+		dst = append(dst, e.snapshotLocked(st, i, true, true))
 	}
 	if s.Active > 0 {
-		e.foldSealedWorkloadLocked(i)
+		e.foldSealedWorkloadLocked(st, i)
 	}
-	e.release(i)
+	e.releaseLocked(st, i)
+	if recordFinished {
+		st.markFinishedLocked(uidKey, end)
+	}
 	return dst
 }
 
-func (e *Engine) snapshot(i int32, final, ended bool) Sealed {
-	s := &e.slots[i]
+func (e *Engine) snapshotLocked(st *engineStripe, i int32, final, ended bool) Sealed {
+	s := &st.slots[i]
 	curMark := s.mark()
 	out := Sealed{
-		ID: e.id(i), Attr: e.meta[i].Attr,
-		WindowStart: s.WinStart, WindowEnd: s.WinStart + e.step,
-		First: s.WinStart + int64(s.First), Last: curMark, Active: int64(s.Active),
-		Ended: ended, Final: final, Usage: s.Acc, Rate: s.Rate,
+		ID:          e.idOf(st, i),
+		Attr:        st.meta[i].Attr,
+		WindowStart: s.WinStart,
+		WindowEnd:   s.WinStart + e.step,
+		First:       s.WinStart + int64(s.First),
+		Last:        curMark,
+		Active:      int64(s.Active),
+		Ended:       ended,
+		Final:       final,
+		Persisted:   s.Flags&flagPersisted != 0,
+		Usage:       s.Acc,
+		Rate:        s.Rate,
 	}
-	if e.peaks != nil {
-		if p, ok := e.peaks[i]; ok {
+	if st.peaks != nil {
+		if p, ok := st.peaks[i]; ok {
 			out.PeakCPU, out.PeakMem, out.PeakSamples = p.cpuMilli, p.memBytes, p.samples
 		}
 	}
 	if s.First < 0 {
 		out.First = min(curMark, out.WindowEnd)
 	}
-	if ext := e.getExt(i); len(ext) > 0 {
+	if ext := st.getExtLocked(i); len(ext) > 0 {
 		out.Ext = append([]ExtEntry(nil), ext...)
 	}
 	return out
@@ -1113,52 +1471,61 @@ func RatesFor(kind meteringv1alpha1.MeteredResourceKind, reqs corev1.ResourceLis
 	return v, ext
 }
 
+// extRatesEqual compares sorted extended rate slices in O(E) without nested loops.
 func extRatesEqual(cur, want []ExtEntry) bool {
-	n := 0
-	for _, c := range cur {
-		if c.Rate != 0 {
-			n++
+	ci, wi := 0, 0
+	for ci < len(cur) && wi < len(want) {
+		if cur[ci].Rate == 0 {
+			ci++
+			continue
 		}
-	}
-	if n != len(want) {
-		return false
-	}
-	for _, w := range want {
-		found := false
-		for _, c := range cur {
-			if c.Name == w.Name {
-				found = c.Rate == w.Rate
-				break
-			}
-		}
-		if !found {
+		if cur[ci].Name != want[wi].Name || cur[ci].Rate != want[wi].Rate {
 			return false
 		}
+		ci++
+		wi++
 	}
-	return true
+	for ci < len(cur) {
+		if cur[ci].Rate != 0 {
+			return false
+		}
+		ci++
+	}
+	return wi == len(want)
 }
 
-// mergeExtRates applies new rates while keeping accumulators of resources that disappeared.
+// mergeExtRates applies new sorted rates while keeping accumulators of resources that disappeared,
+// preserving sorted Name order for O(E) comparisons.
 func mergeExtRates(cur, want []ExtEntry) []ExtEntry {
 	out := make([]ExtEntry, 0, len(cur)+len(want))
-	for _, c := range cur {
-		if c.Acc > 0 {
+	ci, wi := 0, 0
+	for ci < len(cur) && wi < len(want) {
+		cmpName := strings.Compare(cur[ci].Name, want[wi].Name)
+		switch {
+		case cmpName < 0:
+			if cur[ci].Acc > 0 {
+				c := cur[ci]
+				c.Rate = 0
+				out = append(out, c)
+			}
+			ci++
+		case cmpName > 0:
+			out = append(out, want[wi])
+			wi++
+		default:
+			out = append(out, ExtEntry{Name: want[wi].Name, Rate: want[wi].Rate, Acc: cur[ci].Acc})
+			ci++
+			wi++
+		}
+	}
+	for ; ci < len(cur); ci++ {
+		if cur[ci].Acc > 0 {
+			c := cur[ci]
 			c.Rate = 0
 			out = append(out, c)
 		}
 	}
-	for _, w := range want {
-		found := false
-		for k := range out {
-			if out[k].Name == w.Name {
-				out[k].Rate, found = w.Rate, true
-				break
-			}
-		}
-		if !found {
-			out = append(out, w)
-		}
-	}
+	out = append(out, want[wi:]...)
 	if len(out) == 0 {
 		return nil
 	}
@@ -1209,7 +1576,7 @@ func (s *Sealed) Requests() corev1.ResourceList {
 	return out
 }
 
-// SealedFromStatus rebuilds an open checkpoint from a persisted ResourceUsage.
+// SealedFromStatus rebuilds an open checkpoint from a persisted ResourceUsage, including observed peaks.
 func SealedFromStatus(u *meteringv1alpha1.ResourceUsage, attr *Attribution) Sealed {
 	kind := meteringv1alpha1.MeteredResourceKind(u.Spec.ResourceRef.Kind)
 	rate, ext := RatesFor(kind, u.Status.Requests)
@@ -1226,8 +1593,11 @@ func SealedFromStatus(u *meteringv1alpha1.ResourceUsage, attr *Attribution) Seal
 		Usage: Vec{
 			CPU: u.Status.Usage.CPUMilliCoreSeconds, Mem: u.Status.Usage.MemoryByteSeconds,
 			Eph:     u.Status.Usage.EphemeralStorageByteSeconds,
-			Storage: u.Status.Usage.StorageByteSeconds + u.Status.Usage.SnapshotStorageByteSeconds,
+			Storage: satAdd(u.Status.Usage.StorageByteSeconds, u.Status.Usage.SnapshotStorageByteSeconds),
 		},
+	}
+	if p := u.Status.ObservedPeak; p != nil && p.SampleCount > 0 {
+		cp.PeakCPU, cp.PeakMem, cp.PeakSamples = p.CPUMillicores, p.MemoryBytes, p.SampleCount
 	}
 	cp.First, cp.Last = cp.WindowStart, cp.WindowStart
 	if ar := u.Status.ActiveRange; ar != nil {
@@ -1241,6 +1611,9 @@ func SealedFromStatus(u *meteringv1alpha1.ResourceUsage, attr *Attribution) Seal
 		if v > 0 && !extHas(cp.Ext, name) {
 			cp.Ext = append(cp.Ext, ExtEntry{Name: name, Acc: v})
 		}
+	}
+	if len(cp.Ext) > 1 {
+		slices.SortFunc(cp.Ext, func(a, b ExtEntry) int { return strings.Compare(a.Name, b.Name) })
 	}
 	return cp
 }

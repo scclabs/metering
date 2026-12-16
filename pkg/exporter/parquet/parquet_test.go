@@ -29,6 +29,7 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 )
 
 func TestParquetEncodeStreamAndFileSink(t *testing.T) {
@@ -77,6 +78,9 @@ func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 			t.Fatalf("unexpected row metadata: %+v", rows[0])
 		}
 	}
+	if err := ValidateCompression("brotli"); err == nil {
+		t.Fatalf("expected invalid parquet compression to fail validation")
+	}
 
 	// Verify empty StreamWriter produces a valid 0-row Parquet file with intact schema footer.
 	var emptyBuf bytes.Buffer
@@ -90,7 +94,7 @@ func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 
 	// Verify FileSink delivers batched Parquet files via registered plugin.
 	tmp := t.TempDir()
-	sinks, err := exporter.BuildSinksFromExportSpec(context.Background(), &meteringv1alpha1.ExportSpec{
+	built, err := sinks.BuildSinksFromExportSpec(context.Background(), "m1", &meteringv1alpha1.ExportSpec{
 		Sinks: []meteringv1alpha1.NamedExportSinkSpec{{
 			Name: "local-lake",
 			File: &meteringv1alpha1.FileSinkSpec{
@@ -98,13 +102,13 @@ func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 				Compression: meteringv1alpha1.ExportCompressionZstd,
 			},
 		}},
-	}, nil, exporter.Policy{FileRoot: tmp})
-	if err != nil || len(sinks) != 1 {
+	}, nil, nil, sinks.Policy{FileRoot: tmp})
+	if err != nil || len(built) != 1 {
 		t.Fatalf("BuildSinksFromExportSpec: %v", err)
 	}
 	rec2 := rec
 	rec2.UID, rec2.Name = "uid-2", "rec-2"
-	if err := sinks[0].Export(context.Background(), []exporter.ExportRecord{rec, rec2}); err != nil {
+	if err := built[0].Export(context.Background(), []exporter.ExportRecord{rec, rec2}); err != nil {
 		t.Fatalf("FileSink.Export(parquet): %v", err)
 	}
 	var parquetFiles []string
