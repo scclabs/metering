@@ -3097,7 +3097,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
-        image: ghcr.io/scclabs/metering:0.7.0
+        image: ghcr.io/scclabs/metering:0.8.0
         livenessProbe:
           httpGet:
             path: /healthz
