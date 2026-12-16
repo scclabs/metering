@@ -87,24 +87,28 @@ spec:
                       schedulerName, serviceAccountName, topologyZone, topologyRegion, instanceType, arch, draDeviceClasses).
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   keyAliases:
                     additionalProperties:
                       type: string
                     description: KeyAliases renames extracted dimension keys (map[sourceKey]targetKey)
                       before storing in status.dimensions.
+                    maxProperties: 64
                     type: object
                   namespaceAnnotations:
                     description: NamespaceAnnotations lists annotation keys copied
                       from the tenant Namespace.
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   namespaceLabels:
                     description: NamespaceLabels lists label keys copied from the
                       tenant Namespace.
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   nodeLabels:
                     description: |-
@@ -112,12 +116,14 @@ spec:
                       (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   resourceAnnotations:
                     description: ResourceAnnotations lists annotation keys copied
                       from the metered resource.
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   resourceLabels:
                     description: |-
@@ -125,18 +131,21 @@ spec:
                       (overrides NamespaceLabels on key collision).
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   workloadAnnotations:
                     description: WorkloadAnnotations lists annotation keys copied
                       from the resolved root workload object.
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                   workloadLabels:
                     description: WorkloadLabels lists label keys copied from the resolved
                       root workload object.
                     items:
                       type: string
+                    maxItems: 64
                     type: array
                 type: object
               dryRun:
@@ -169,8 +178,9 @@ spec:
                     properties:
                       compression:
                         default: none
-                        description: Compression selects optional payload compression
-                          (none, gzip, zstd, snappy).
+                        description: |-
+                          Compression selects optional payload compression (none, gzip, zstd, snappy;
+                          zstd and snappy are supported only with format: parquet).
                         enum:
                         - none
                         - gzip
@@ -183,6 +193,10 @@ spec:
                         maxLength: 512
                         minLength: 1
                         type: string
+                        x-kubernetes-validations:
+                        - message: directory must be a relative path without '..'
+                          rule: '!self.startsWith(''/'') && !self.split(''/'').exists(p,
+                            p == ''..'')'
                       format:
                         default: json
                         description: Format selects the payload serialization format
@@ -197,6 +211,11 @@ spec:
                     required:
                     - directory
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'zstd and snappy compression on file sink require format:
+                        parquet'
+                      rule: '!has(self.compression) || self.compression in [''none'',
+                        ''gzip''] || (has(self.format) && self.format == ''parquet'')'
                   includeSummaries:
                     description: IncludeSummaries exports ResourceUsageSummary records
                       in addition to ResourceUsage records when true.
@@ -213,6 +232,19 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                      caSecretRef:
+                        description: |-
+                          CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       compression:
                         default: snappy
                         description: Compression selects Kafka batch compression (none,
@@ -252,8 +284,9 @@ spec:
                         - SCRAM-SHA-512
                         type: string
                       secretRef:
-                        description: SecretRef references a Secret (in the controller
-                          Namespace) providing saslUsername and saslPassword.
+                        description: |-
+                          SecretRef references an Opaque Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing saslUsername and saslPassword.
                         properties:
                           name:
                             description: Name of the Secret in the controller Namespace.
@@ -264,12 +297,30 @@ spec:
                         - name
                         type: object
                       timeout:
-                        description: Timeout overrides the Kafka produce timeout.
+                        description: Timeout overrides the Kafka produce timeout (must
+                          be > 0s and <= 5m).
                         type: string
+                        x-kubernetes-validations:
+                        - message: timeout must be greater than 0s and at most 5m
+                          rule: duration(self) > duration('0s') && duration(self)
+                            <= duration('5m')
                       tls:
                         description: TLS enables TLS transport encryption to Kafka
                           brokers.
                         type: boolean
+                      tlsSecretRef:
+                        description: |-
+                          TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       topic:
                         description: Topic is the target Kafka topic receiving serialized
                           metering records.
@@ -285,6 +336,19 @@ spec:
                       OTLP configures an OpenTelemetry OTLP/HTTP logs export sink.
                       Deprecated: prefer spec.export.sinks[].
                     properties:
+                      caSecretRef:
+                        description: |-
+                          CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       compression:
                         default: gzip
                         description: Compression selects HTTP request body compression
@@ -317,21 +381,24 @@ spec:
                         x-kubernetes-validations:
                         - message: headers must not set credential, framing, routing,
                             or cloud metadata headers
-                          rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                          rule: self.all(k, !(k.trim().lowerAscii() in ['authorization',
                             'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                            'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url',
+                            'x-metering-signature', 'x-metering-timestamp', 'forwarded',
+                            'x-real-ip', 'true-client-ip', 'cf-connecting-ip', 'x-original-url',
                             'x-rewrite-url', 'content-length', 'transfer-encoding',
                             'connection', 'upgrade', 'te', 'content-type', 'content-encoding',
-                            'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
-                            && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
-                            && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                            'content-md5', 'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-')
+                            && !k.trim().lowerAscii().startsWith('proxy-') && !k.trim().lowerAscii().startsWith('metadata')
+                            && !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-')
+                            && !k.trim().lowerAscii().startsWith('x-google-') && !k.trim().lowerAscii().startsWith('x-azure-'))
                       insecureSkipVerify:
                         description: InsecureSkipVerify skips TLS certificate verification
                           when true.
                         type: boolean
                       secretRef:
-                        description: SecretRef optionally references a Secret (in
-                          the controller Namespace) providing bearerToken.
+                        description: |-
+                          SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing bearerToken.
                         properties:
                           name:
                             description: Name of the Secret in the controller Namespace.
@@ -342,8 +409,26 @@ spec:
                         - name
                         type: object
                       timeout:
-                        description: Timeout overrides the HTTP request timeout.
+                        description: Timeout overrides the HTTP request timeout (must
+                          be > 0s and <= 5m).
                         type: string
+                        x-kubernetes-validations:
+                        - message: timeout must be greater than 0s and at most 5m
+                          rule: duration(self) > duration('0s') && duration(self)
+                            <= duration('5m')
+                      tlsSecretRef:
+                        description: |-
+                          TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                     required:
                     - endpoint
                     type: object
@@ -359,12 +444,27 @@ spec:
                     properties:
                       bucket:
                         description: Bucket is the destination S3 bucket name.
+                        maxLength: 63
+                        minLength: 1
                         type: string
+                      caSecretRef:
+                        description: |-
+                          CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       compression:
                         default: none
                         description: |-
-                          Compression selects the object payload compression (none or gzip; defaults to none).
-                          gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+                          Compression selects the object payload compression (none, gzip, zstd, or snappy;
+                          zstd and snappy are supported only with format: parquet).
                         enum:
                         - none
                         - gzip
@@ -374,11 +474,16 @@ spec:
                       endpoint:
                         description: Endpoint is the optional custom S3 endpoint URL
                           (for example MinIO or Ceph RGW).
+                        maxLength: 2048
                         type: string
+                        x-kubernetes-validations:
+                        - message: endpoint must use https:// (or explicitly allowed
+                            http://)
+                          rule: self == '' || self.startsWith('https://') || self.startsWith('http://')
                       format:
                         default: json
                         description: Format selects the payload serialization format
-                          (json, cloudevents, or focus).
+                          (json, cloudevents, focus, parquet, or csv).
                         enum:
                         - json
                         - cloudevents
@@ -386,6 +491,10 @@ spec:
                         - parquet
                         - csv
                         type: string
+                      insecureSkipVerify:
+                        description: InsecureSkipVerify skips TLS certificate verification
+                          when true (testing only; prefer caSecretRef).
+                        type: boolean
                       prefix:
                         description: Prefix is an optional key prefix prepended to
                           exported object keys.
@@ -396,8 +505,9 @@ spec:
                         type: string
                       secretRef:
                         description: |-
-                          SecretRef references a Secret (in the controller Namespace) providing the
-                          accessKeyId, secretAccessKey, and optional sessionToken keys.
+                          SecretRef references an Opaque Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing accessKeyId, secretAccessKey,
+                          and optional sessionToken keys. Mutually exclusive with webIdentity.
                         properties:
                           name:
                             description: Name of the Secret in the controller Namespace.
@@ -408,16 +518,81 @@ spec:
                         - name
                         type: object
                       timeout:
-                        description: Timeout overrides the S3 HTTP PUT timeout.
+                        description: Timeout overrides the S3 HTTP PUT timeout (must
+                          be > 0s and <= 5m).
                         type: string
+                        x-kubernetes-validations:
+                        - message: timeout must be greater than 0s and at most 5m
+                          rule: duration(self) > duration('0s') && duration(self)
+                            <= duration('5m')
+                      tlsSecretRef:
+                        description: |-
+                          TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       usePathStyle:
                         description: UsePathStyle enables path-style S3 addressing
                           instead of virtual-hosted-style URLs.
                         type: boolean
+                      webIdentity:
+                        description: |-
+                          WebIdentity configures keyless STS AssumeRoleWithWebIdentity authentication for S3.
+                          Mutually exclusive with secretRef.
+                        properties:
+                          roleARN:
+                            description: RoleARN is the IAM Role ARN to assume via
+                              STS AssumeRoleWithWebIdentity.
+                            maxLength: 2048
+                            minLength: 20
+                            type: string
+                          roleSessionName:
+                            description: RoleSessionName optionally sets the STS session
+                              name (defaults to "metering-exporter").
+                            maxLength: 64
+                            type: string
+                          stsEndpoint:
+                            description: STSEndpoint optionally overrides the STS
+                              endpoint URL (defaults to https://sts.<region>.amazonaws.com).
+                            maxLength: 2048
+                            type: string
+                            x-kubernetes-validations:
+                            - message: stsEndpoint must use https:// (or explicitly
+                                allowed http://)
+                              rule: self == '' || self.startsWith('https://') || self.startsWith('http://')
+                          tokenFile:
+                            description: |-
+                              TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
+                              Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+                            maxLength: 512
+                            type: string
+                            x-kubernetes-validations:
+                            - message: tokenFile must be inside /var/run/secrets/
+                                without '..'
+                              rule: self == '' || (self.startsWith('/var/run/secrets/')
+                                && !self.split('/').exists(p, p == '..'))
+                        required:
+                        - roleARN
+                        type: object
                     required:
                     - bucket
-                    - secretRef
                     type: object
+                    x-kubernetes-validations:
+                    - message: s3 sink must configure exactly one of secretRef or
+                        webIdentity
+                      rule: '(has(self.secretRef) ? 1 : 0) + (has(self.webIdentity)
+                        ? 1 : 0) == 1'
+                    - message: 'zstd and snappy compression on s3 sink require format:
+                        parquet'
+                      rule: '!has(self.compression) || self.compression in [''none'',
+                        ''gzip''] || (has(self.format) && self.format == ''parquet'')'
                   sinks:
                     description: Sinks configures multiple named export sinks with
                       optional per-sink recordType filtering.
@@ -430,8 +605,9 @@ spec:
                           properties:
                             compression:
                               default: none
-                              description: Compression selects optional payload compression
-                                (none, gzip, zstd, snappy).
+                              description: |-
+                                Compression selects optional payload compression (none, gzip, zstd, snappy;
+                                zstd and snappy are supported only with format: parquet).
                               enum:
                               - none
                               - gzip
@@ -445,6 +621,11 @@ spec:
                               maxLength: 512
                               minLength: 1
                               type: string
+                              x-kubernetes-validations:
+                              - message: directory must be a relative path without
+                                  '..'
+                                rule: '!self.startsWith(''/'') && !self.split(''/'').exists(p,
+                                  p == ''..'')'
                             format:
                               default: json
                               description: Format selects the payload serialization
@@ -459,6 +640,11 @@ spec:
                           required:
                           - directory
                           type: object
+                          x-kubernetes-validations:
+                          - message: 'zstd and snappy compression on file sink require
+                              format: parquet'
+                            rule: '!has(self.compression) || self.compression in [''none'',
+                              ''gzip''] || (has(self.format) && self.format == ''parquet'')'
                         kafka:
                           description: Kafka configures a Kafka/Redpanda streaming
                             export sink.
@@ -471,6 +657,20 @@ spec:
                               maxItems: 16
                               minItems: 1
                               type: array
+                            caSecretRef:
+                              description: |-
+                                CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             compression:
                               default: snappy
                               description: Compression selects Kafka batch compression
@@ -511,8 +711,9 @@ spec:
                               - SCRAM-SHA-512
                               type: string
                             secretRef:
-                              description: SecretRef references a Secret (in the controller
-                                Namespace) providing saslUsername and saslPassword.
+                              description: |-
+                                SecretRef references an Opaque Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing saslUsername and saslPassword.
                               properties:
                                 name:
                                   description: Name of the Secret in the controller
@@ -524,12 +725,32 @@ spec:
                               - name
                               type: object
                             timeout:
-                              description: Timeout overrides the Kafka produce timeout.
+                              description: Timeout overrides the Kafka produce timeout
+                                (must be > 0s and <= 5m).
                               type: string
+                              x-kubernetes-validations:
+                              - message: timeout must be greater than 0s and at most
+                                  5m
+                                rule: duration(self) > duration('0s') && duration(self)
+                                  <= duration('5m')
                             tls:
                               description: TLS enables TLS transport encryption to
                                 Kafka brokers.
                               type: boolean
+                            tlsSecretRef:
+                              description: |-
+                                TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             topic:
                               description: Topic is the target Kafka topic receiving
                                 serialized metering records.
@@ -551,6 +772,20 @@ spec:
                           description: OTLP configures an OpenTelemetry OTLP/HTTP
                             logs export sink.
                           properties:
+                            caSecretRef:
+                              description: |-
+                                CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             compression:
                               default: gzip
                               description: Compression selects HTTP request body compression
@@ -583,22 +818,27 @@ spec:
                               x-kubernetes-validations:
                               - message: headers must not set credential, framing,
                                   routing, or cloud metadata headers
-                                rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                                rule: self.all(k, !(k.trim().lowerAscii() in ['authorization',
                                   'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                                  'x-metering-signature', 'forwarded', 'x-real-ip',
+                                  'x-metering-signature', 'x-metering-timestamp',
+                                  'forwarded', 'x-real-ip', 'true-client-ip', 'cf-connecting-ip',
                                   'x-original-url', 'x-rewrite-url', 'content-length',
                                   'transfer-encoding', 'connection', 'upgrade', 'te',
                                   'content-type', 'content-encoding', 'content-md5',
-                                  'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
-                                  && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
-                                  && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                                  'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-')
+                                  && !k.trim().lowerAscii().startsWith('proxy-') &&
+                                  !k.trim().lowerAscii().startsWith('metadata') &&
+                                  !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-')
+                                  && !k.trim().lowerAscii().startsWith('x-google-')
+                                  && !k.trim().lowerAscii().startsWith('x-azure-'))
                             insecureSkipVerify:
                               description: InsecureSkipVerify skips TLS certificate
                                 verification when true.
                               type: boolean
                             secretRef:
-                              description: SecretRef optionally references a Secret
-                                (in the controller Namespace) providing bearerToken.
+                              description: |-
+                                SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing bearerToken.
                               properties:
                                 name:
                                   description: Name of the Secret in the controller
@@ -610,8 +850,28 @@ spec:
                               - name
                               type: object
                             timeout:
-                              description: Timeout overrides the HTTP request timeout.
+                              description: Timeout overrides the HTTP request timeout
+                                (must be > 0s and <= 5m).
                               type: string
+                              x-kubernetes-validations:
+                              - message: timeout must be greater than 0s and at most
+                                  5m
+                                rule: duration(self) > duration('0s') && duration(self)
+                                  <= duration('5m')
+                            tlsSecretRef:
+                              description: |-
+                                TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                           required:
                           - endpoint
                           type: object
@@ -623,18 +883,38 @@ spec:
                             type: string
                           maxItems: 2
                           type: array
+                          x-kubernetes-validations:
+                          - message: recordTypes entries must be ResourceUsage or
+                              ResourceUsageSummary
+                            rule: self.all(r, r in ['ResourceUsage', 'ResourceUsageSummary'])
                         s3:
                           description: S3 configures an S3-compatible object storage
                             export sink.
                           properties:
                             bucket:
                               description: Bucket is the destination S3 bucket name.
+                              maxLength: 63
+                              minLength: 1
                               type: string
+                            caSecretRef:
+                              description: |-
+                                CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             compression:
                               default: none
                               description: |-
-                                Compression selects the object payload compression (none or gzip; defaults to none).
-                                gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+                                Compression selects the object payload compression (none, gzip, zstd, or snappy;
+                                zstd and snappy are supported only with format: parquet).
                               enum:
                               - none
                               - gzip
@@ -644,11 +924,17 @@ spec:
                             endpoint:
                               description: Endpoint is the optional custom S3 endpoint
                                 URL (for example MinIO or Ceph RGW).
+                              maxLength: 2048
                               type: string
+                              x-kubernetes-validations:
+                              - message: endpoint must use https:// (or explicitly
+                                  allowed http://)
+                                rule: self == '' || self.startsWith('https://') ||
+                                  self.startsWith('http://')
                             format:
                               default: json
                               description: Format selects the payload serialization
-                                format (json, cloudevents, or focus).
+                                format (json, cloudevents, focus, parquet, or csv).
                               enum:
                               - json
                               - cloudevents
@@ -656,6 +942,10 @@ spec:
                               - parquet
                               - csv
                               type: string
+                            insecureSkipVerify:
+                              description: InsecureSkipVerify skips TLS certificate
+                                verification when true (testing only; prefer caSecretRef).
+                              type: boolean
                             prefix:
                               description: Prefix is an optional key prefix prepended
                                 to exported object keys.
@@ -666,8 +956,9 @@ spec:
                               type: string
                             secretRef:
                               description: |-
-                                SecretRef references a Secret (in the controller Namespace) providing the
-                                accessKeyId, secretAccessKey, and optional sessionToken keys.
+                                SecretRef references an Opaque Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing accessKeyId, secretAccessKey,
+                                and optional sessionToken keys. Mutually exclusive with webIdentity.
                               properties:
                                 name:
                                   description: Name of the Secret in the controller
@@ -679,19 +970,101 @@ spec:
                               - name
                               type: object
                             timeout:
-                              description: Timeout overrides the S3 HTTP PUT timeout.
+                              description: Timeout overrides the S3 HTTP PUT timeout
+                                (must be > 0s and <= 5m).
                               type: string
+                              x-kubernetes-validations:
+                              - message: timeout must be greater than 0s and at most
+                                  5m
+                                rule: duration(self) > duration('0s') && duration(self)
+                                  <= duration('5m')
+                            tlsSecretRef:
+                              description: |-
+                                TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             usePathStyle:
                               description: UsePathStyle enables path-style S3 addressing
                                 instead of virtual-hosted-style URLs.
                               type: boolean
+                            webIdentity:
+                              description: |-
+                                WebIdentity configures keyless STS AssumeRoleWithWebIdentity authentication for S3.
+                                Mutually exclusive with secretRef.
+                              properties:
+                                roleARN:
+                                  description: RoleARN is the IAM Role ARN to assume
+                                    via STS AssumeRoleWithWebIdentity.
+                                  maxLength: 2048
+                                  minLength: 20
+                                  type: string
+                                roleSessionName:
+                                  description: RoleSessionName optionally sets the
+                                    STS session name (defaults to "metering-exporter").
+                                  maxLength: 64
+                                  type: string
+                                stsEndpoint:
+                                  description: STSEndpoint optionally overrides the
+                                    STS endpoint URL (defaults to https://sts.<region>.amazonaws.com).
+                                  maxLength: 2048
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: stsEndpoint must use https:// (or explicitly
+                                      allowed http://)
+                                    rule: self == '' || self.startsWith('https://')
+                                      || self.startsWith('http://')
+                                tokenFile:
+                                  description: |-
+                                    TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
+                                    Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+                                  maxLength: 512
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: tokenFile must be inside /var/run/secrets/
+                                      without '..'
+                                    rule: self == '' || (self.startsWith('/var/run/secrets/')
+                                      && !self.split('/').exists(p, p == '..'))
+                              required:
+                              - roleARN
+                              type: object
                           required:
                           - bucket
-                          - secretRef
                           type: object
+                          x-kubernetes-validations:
+                          - message: s3 sink must configure exactly one of secretRef
+                              or webIdentity
+                            rule: '(has(self.secretRef) ? 1 : 0) + (has(self.webIdentity)
+                              ? 1 : 0) == 1'
+                          - message: 'zstd and snappy compression on s3 sink require
+                              format: parquet'
+                            rule: '!has(self.compression) || self.compression in [''none'',
+                              ''gzip''] || (has(self.format) && self.format == ''parquet'')'
                         webhook:
                           description: Webhook configures an HTTP webhook export sink.
                           properties:
+                            caSecretRef:
+                              description: |-
+                                CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             format:
                               default: json
                               description: Format selects the payload serialization
@@ -713,30 +1086,39 @@ spec:
                               description: |-
                                 Headers specifies additional static, non-sensitive HTTP headers sent with each request.
                                 Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
-                                Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
-                                Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
+                                Cookie, Set-Cookie, Host, Forwarded, X-Real-IP, True-Client-IP, CF-Connecting-IP,
+                                X-Original-URL, X-Rewrite-URL, X-Forwarded-*, Proxy-*, Metadata*, X-Amz-*, X-Aws-*,
+                                X-Google-*, X-Azure-*, Content-Length, Content-Type, Content-Encoding, Content-MD5,
+                                Accept-Encoding, Transfer-Encoding, Connection, Upgrade, TE, X-Metering-Signature,
+                                X-Metering-Timestamp) are rejected.
                               maxProperties: 32
                               type: object
                               x-kubernetes-validations:
                               - message: headers must not set credential, framing,
                                   routing, or cloud metadata headers
-                                rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                                rule: self.all(k, !(k.trim().lowerAscii() in ['authorization',
                                   'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                                  'x-metering-signature', 'forwarded', 'x-real-ip',
+                                  'x-metering-signature', 'x-metering-timestamp',
+                                  'forwarded', 'x-real-ip', 'true-client-ip', 'cf-connecting-ip',
                                   'x-original-url', 'x-rewrite-url', 'content-length',
                                   'transfer-encoding', 'connection', 'upgrade', 'te',
                                   'content-type', 'content-encoding', 'content-md5',
-                                  'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
-                                  && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
-                                  && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                                  'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-')
+                                  && !k.trim().lowerAscii().startsWith('proxy-') &&
+                                  !k.trim().lowerAscii().startsWith('metadata') &&
+                                  !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-')
+                                  && !k.trim().lowerAscii().startsWith('x-google-')
+                                  && !k.trim().lowerAscii().startsWith('x-azure-'))
                             insecureSkipVerify:
                               description: InsecureSkipVerify skips TLS certificate
                                 verification when true.
                               type: boolean
                             secretRef:
                               description: |-
-                                SecretRef optionally references a Secret (in the controller Namespace) providing
-                                the bearerToken and/or hmacSecret keys.
+                                SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing bearerToken and/or hmacSecret keys.
+                                When hmacSecret is set, requests include X-Metering-Timestamp (Unix seconds) and
+                                X-Metering-Signature: sha256=<hex(HMAC-SHA256(hmacSecret, "<timestamp>.<raw-body>"))>.
                               properties:
                                 name:
                                   description: Name of the Secret in the controller
@@ -748,8 +1130,28 @@ spec:
                               - name
                               type: object
                             timeout:
-                              description: Timeout overrides the HTTP request timeout.
+                              description: Timeout overrides the HTTP request timeout
+                                (must be > 0s and <= 5m).
                               type: string
+                              x-kubernetes-validations:
+                              - message: timeout must be greater than 0s and at most
+                                  5m
+                                rule: duration(self) > duration('0s') && duration(self)
+                                  <= duration('5m')
+                            tlsSecretRef:
+                              description: |-
+                                TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                                metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                              properties:
+                                name:
+                                  description: Name of the Secret in the controller
+                                    Namespace.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
                             url:
                               description: |-
                                 URL is the target HTTPS endpoint receiving exported records. Plain http:// URLs are
@@ -779,6 +1181,19 @@ spec:
                       Webhook configures an HTTP webhook export sink.
                       Deprecated: prefer spec.export.sinks[].
                     properties:
+                      caSecretRef:
+                        description: |-
+                          CASecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       format:
                         default: json
                         description: Format selects the payload serialization format
@@ -799,29 +1214,36 @@ spec:
                         description: |-
                           Headers specifies additional static, non-sensitive HTTP headers sent with each request.
                           Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
-                          Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
-                          Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
+                          Cookie, Set-Cookie, Host, Forwarded, X-Real-IP, True-Client-IP, CF-Connecting-IP,
+                          X-Original-URL, X-Rewrite-URL, X-Forwarded-*, Proxy-*, Metadata*, X-Amz-*, X-Aws-*,
+                          X-Google-*, X-Azure-*, Content-Length, Content-Type, Content-Encoding, Content-MD5,
+                          Accept-Encoding, Transfer-Encoding, Connection, Upgrade, TE, X-Metering-Signature,
+                          X-Metering-Timestamp) are rejected.
                         maxProperties: 32
                         type: object
                         x-kubernetes-validations:
                         - message: headers must not set credential, framing, routing,
                             or cloud metadata headers
-                          rule: self.all(k, !(k.lowerAscii() in ['authorization',
+                          rule: self.all(k, !(k.trim().lowerAscii() in ['authorization',
                             'proxy-authorization', 'cookie', 'set-cookie', 'host',
-                            'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url',
+                            'x-metering-signature', 'x-metering-timestamp', 'forwarded',
+                            'x-real-ip', 'true-client-ip', 'cf-connecting-ip', 'x-original-url',
                             'x-rewrite-url', 'content-length', 'transfer-encoding',
                             'connection', 'upgrade', 'te', 'content-type', 'content-encoding',
-                            'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-')
-                            && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-')
-                            && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))
+                            'content-md5', 'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-')
+                            && !k.trim().lowerAscii().startsWith('proxy-') && !k.trim().lowerAscii().startsWith('metadata')
+                            && !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-')
+                            && !k.trim().lowerAscii().startsWith('x-google-') && !k.trim().lowerAscii().startsWith('x-azure-'))
                       insecureSkipVerify:
                         description: InsecureSkipVerify skips TLS certificate verification
                           when true.
                         type: boolean
                       secretRef:
                         description: |-
-                          SecretRef optionally references a Secret (in the controller Namespace) providing
-                          the bearerToken and/or hmacSecret keys.
+                          SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing bearerToken and/or hmacSecret keys.
+                          When hmacSecret is set, requests include X-Metering-Timestamp (Unix seconds) and
+                          X-Metering-Signature: sha256=<hex(HMAC-SHA256(hmacSecret, "<timestamp>.<raw-body>"))>.
                         properties:
                           name:
                             description: Name of the Secret in the controller Namespace.
@@ -832,8 +1254,26 @@ spec:
                         - name
                         type: object
                       timeout:
-                        description: Timeout overrides the HTTP request timeout.
+                        description: Timeout overrides the HTTP request timeout (must
+                          be > 0s and <= 5m).
                         type: string
+                        x-kubernetes-validations:
+                        - message: timeout must be greater than 0s and at most 5m
+                          rule: duration(self) > duration('0s') && duration(self)
+                            <= duration('5m')
+                      tlsSecretRef:
+                        description: |-
+                          TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+                          metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+                        properties:
+                          name:
+                            description: Name of the Secret in the controller Namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       url:
                         description: |-
                           URL is the target HTTPS endpoint receiving exported records. Plain http:// URLs are
@@ -1047,9 +1487,11 @@ spec:
                       the ResourceMeter windowDuration and between 1m and 720h.
                     type: string
                     x-kubernetes-validations:
-                    - message: rollup.windowDuration must be between 1m and 720h
+                    - message: rollup.windowDuration must be whole seconds between
+                        1m and 720h
                       rule: duration(self) >= duration('1m') && duration(self) <=
-                        duration('720h')
+                        duration('720h') && duration(self).getMilliseconds() % 1000
+                        == 0
                 type: object
               selector:
                 description: Selector defines which tenant namespaces and workload
@@ -1190,8 +1632,9 @@ spec:
                   24h evenly so bucket boundaries are globally aligned to UTC midnight.
                 type: string
                 x-kubernetes-validations:
-                - message: windowDuration must be between 1m and 24h
+                - message: windowDuration must be whole seconds between 1m and 24h
                   rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
+                    && duration(self).getMilliseconds() % 1000 == 0
                 - message: windowDuration must evenly divide 24h
                   rule: duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds()
                     == 0
@@ -1648,7 +2091,7 @@ spec:
                 type: string
               exportedSinks:
                 description: |-
-                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  ExportedSinks lists the sink names (webhook, s3, file, otlp, kafka, or named sinks[]) that already acknowledged this record.
                   Retries only target sinks missing from this list.
                 items:
                   type: string
@@ -1743,6 +2186,9 @@ spec:
                     type: integer
                 type: object
                 x-kubernetes-validations:
+                - message: extendedSeconds values must be non-negative
+                  rule: '!has(self.extendedSeconds) || self.extendedSeconds.all(k,
+                    self.extendedSeconds[k] >= 0)'
                 - message: usage quantities are monotonic and cannot decrease
                   rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
                     : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
@@ -1766,11 +2212,18 @@ spec:
             - message: windowClosed cannot be reverted from true to false
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
                 && self.windowClosed)'
-            - message: usage and activeSeconds are immutable once the window is closed
+            - message: usage, activeSeconds, dimensions, requests, activeRange, and
+                observedPeak are immutable once the window is closed
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
                 == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
-                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
-                ? oldSelf.activeSeconds : 0))'
+                && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0)) && (has(self.dimensions) == has(oldSelf.dimensions))
+                && (!has(self.dimensions) || self.dimensions == oldSelf.dimensions)
+                && (has(self.requests) == has(oldSelf.requests)) && (!has(self.requests)
+                || self.requests == oldSelf.requests) && (has(self.activeRange) ==
+                has(oldSelf.activeRange)) && (!has(self.activeRange) || self.activeRange
+                == oldSelf.activeRange) && (has(self.observedPeak) == has(oldSelf.observedPeak))
+                && (!has(self.observedPeak) || self.observedPeak == oldSelf.observedPeak)'
             - message: activeSeconds cannot decrease
               rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
                 ? oldSelf.activeSeconds : 0)'
@@ -2029,7 +2482,7 @@ spec:
                 type: string
               exportedSinks:
                 description: |-
-                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  ExportedSinks lists the sink names (webhook, s3, file, otlp, kafka, or named sinks[]) that already acknowledged this record.
                   Retries only target sinks missing from this list.
                 items:
                   type: string
@@ -2102,6 +2555,9 @@ spec:
                     type: integer
                 type: object
                 x-kubernetes-validations:
+                - message: extendedSeconds values must be non-negative
+                  rule: '!has(self.extendedSeconds) || self.extendedSeconds.all(k,
+                    self.extendedSeconds[k] >= 0)'
                 - message: usage quantities are monotonic and cannot decrease
                   rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
                     : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
@@ -2125,11 +2581,13 @@ spec:
             - message: windowClosed cannot be reverted from true to false
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
                 && self.windowClosed)'
-            - message: usage and activeSeconds are immutable once the window is closed
+            - message: usage, activeSeconds, and recordCount are immutable once the
+                window is closed
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
                 == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
-                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
-                ? oldSelf.activeSeconds : 0))'
+                && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0)) && ((has(self.recordCount) ? self.recordCount
+                : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0))'
             - message: activeSeconds and recordCount cannot decrease
               rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
                 ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount
@@ -2623,8 +3081,11 @@ spec:
         - --kube-api-qps=50
         - --kube-api-burst=100
         - --gc-interval=15m
+        - --max-summary-groups-per-ns=500
         - --export-batch-size=5000
         - --export-flush-interval=2s
+        - --zap-log-level=info
+        - --zap-encoder=json
         command:
         - /manager
         env:
@@ -2636,7 +3097,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
-        image: controller:latest
+        image: ghcr.io/scclabs/metering:0.7.0
         livenessProbe:
           httpGet:
             path: /healthz
@@ -2669,6 +3130,7 @@ spec:
           capabilities:
             drop:
             - ALL
+          privileged: false
           readOnlyRootFilesystem: true
           runAsNonRoot: true
           seccompProfile:
@@ -2679,7 +3141,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: metering-controller-manager
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 45
       volumes: []
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -2688,8 +3150,37 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
     app.kubernetes.io/name: metering
+  name: metering-protect-node-tenant-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      operations:
+      - UPDATE
+      resources:
+      - nodes
+  validations:
+  - expression: '!(has(request.userInfo.groups) && ''system:nodes'' in request.userInfo.groups)
+      || ((has(oldObject.metadata.labels) && ''metering.scclabs.dev/tenant-namespace''
+      in oldObject.metadata.labels ? oldObject.metadata.labels[''metering.scclabs.dev/tenant-namespace'']
+      : '''') == (has(object.metadata.labels) && ''metering.scclabs.dev/tenant-namespace''
+      in object.metadata.labels ? object.metadata.labels[''metering.scclabs.dev/tenant-namespace'']
+      : ''''))'
+    message: Kubelets (system:nodes) may not modify the metering.scclabs.dev/tenant-namespace
+      label on Nodes.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: metering
   name: metering-protect-usage-records
-  namespace: metering-system
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -2723,8 +3214,19 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
     app.kubernetes.io/name: metering
+  name: metering-protect-node-tenant-label-binding
+spec:
+  policyName: metering-protect-node-tenant-label
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: metering
   name: metering-protect-usage-records-binding
-  namespace: metering-system
 spec:
   policyName: metering-protect-usage-records
   validationActions:

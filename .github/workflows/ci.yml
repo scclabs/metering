@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify, Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.3.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+
+      - name: Verify code / docs / CRD / Chart consistency
+        run: make verify-consistency
+
+      - name: Lint Go code
+        run: make lint
+
+      - name: Lint and template Helm chart
+        run: |
+          make helm-lint
+          make helm-template > /dev/null
+          helm template metering charts/metering --namespace metering-system \
+            --set sharding.shards=3 \
+            --set manager.export.spillover.enabled=true \
+            --set manager.export.spillover.persistence.enabled=true \
+            --set manager.export.fileRoot.enabled=true \
+            --set manager.export.fileRoot.persistence.enabled=true \
+            --set prometheus.enabled=true \
+            --set prometheus.rules.enabled=true \
+            --set networkPolicy.enabled=true > /dev/null
+
+      - name: Run unit and envtest suite with race detector
+        run: |
+          make setup-envtest
+          KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir "$(pwd)/bin" -p path)" \
+            go test -race -count=1 ./api/... ./pkg/... ./internal/...
+          go test -race -tags noparquet -count=1 ./pkg/cli/...
+
+      - name: Build manager and CLI binaries (standard and minimal)
+        run: |
+          make build build-cli build-cli-minimal
+          ls -lh bin/manager bin/kubectl-metering bin/kubectl-metering-minimal

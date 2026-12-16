@@ -17,35 +17,27 @@ limitations under the License.
 package exporter
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"bytes"
 	"encoding/json"
 	"math"
-	"net/http"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
 const (
-	testClusterName   = "prod-cluster"
-	testNamespace     = "team-a"
-	testMeterRef      = "cluster-meter"
-	testKindPod       = "Pod"
-	testKindDeploy    = "Deployment"
-	testAppsV1        = "apps/v1"
-	testCoreV1        = "v1"
-	testPodName       = "trainer-0"
-	testDeployName    = "llm-trainer"
-	testGPUKey        = "nvidia.com/gpu"
-	testRDMAKey       = "rdma/hca"
-	testBucket        = "metering-archive"
-	testAccessKey     = "AKIAIOSFODNN7EXAMPLE"
-	testSecretKey     = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	testHourPartition = "2026120710"
-	testEscapeRel     = "../escape"
+	testClusterName = "prod-cluster"
+	testNamespace   = "team-a"
+	testMeterRef    = "cluster-meter"
+	testKindPod     = "Pod"
+	testKindDeploy  = "Deployment"
+	testAppsV1      = "apps/v1"
+	testCoreV1      = "v1"
+	testPodName     = "trainer-0"
+	testDeployName  = "llm-trainer"
+	testGPUKey      = "nvidia.com/gpu"
+	testRDMAKey     = "rdma/hca"
 )
 
 func sampleUsageRecord() ExportRecord {
@@ -61,16 +53,10 @@ func sampleUsageRecord() ExportRecord {
 		ClusterName: testClusterName,
 		MeterRef:    testMeterRef,
 		ResourceRef: ObjectReference{
-			APIVersion: testCoreV1,
-			Kind:       testKindPod,
-			Name:       testPodName,
-			UID:        "uid-pod-001",
+			APIVersion: testCoreV1, Kind: testKindPod, Name: testPodName, UID: "uid-pod-001",
 		},
 		WorkloadRef: ObjectReference{
-			APIVersion: testAppsV1,
-			Kind:       testKindDeploy,
-			Name:       testDeployName,
-			UID:        "uid-deploy-001",
+			APIVersion: testAppsV1, Kind: testKindDeploy, Name: testDeployName, UID: "uid-deploy-001",
 		},
 		OwnerChain: []ObjectReference{
 			{APIVersion: testAppsV1, Kind: "ReplicaSet", Name: "llm-trainer-7f8d9", UID: "uid-rs-001"},
@@ -94,10 +80,7 @@ func sampleUsageRecord() ExportRecord {
 				"zero/res":  0,
 			},
 		},
-		Dimensions: map[string]string{
-			"org":  "ai-lab",
-			"tier": "gpu",
-		},
+		Dimensions: map[string]string{"org": "ai-lab", "tier": "gpu"},
 		ExportedAt: wEnd.Add(5 * time.Second),
 	}
 }
@@ -131,7 +114,7 @@ func assertNoPricingKeys(t *testing.T, rawJSON []byte) {
 	walk(decoded)
 }
 
-func TestFormatRecordAndBatchAllFormats(t *testing.T) {
+func TestFormatRecordAndJSONLAllFormats(t *testing.T) {
 	rec := sampleUsageRecord()
 
 	rawJSON, ct, err := FormatRecord(FormatJSON, rec)
@@ -150,20 +133,18 @@ func TestFormatRecordAndBatchAllFormats(t *testing.T) {
 	}
 	assertNoPricingKeys(t, rawJSON)
 
-	// Default empty format resolves to FormatJSON.
 	if _, ctEmpty, err := FormatRecord("", rec); err != nil || ctEmpty != ContentTypeJSON {
 		t.Fatalf("FormatRecord(\"\") = (%q, %v), want %q", ctEmpty, err, ContentTypeJSON)
 	}
-
-	// Unsupported format fails cleanly.
 	if _, _, err := FormatRecord("csv", rec); err == nil {
-		t.Fatal("expected error for unsupported format")
+		t.Fatal("expected error for FormatRecord(csv)")
 	}
-	if _, _, err := FormatBatch("avro", []ExportRecord{rec}); err == nil {
-		t.Fatal("expected error for unsupported batch format")
+	for _, bad := range []string{"avro", FormatCSV, FormatParquet} {
+		if _, err := FormatJSONL(bad, []ExportRecord{rec}); err == nil {
+			t.Fatalf("expected FormatJSONL(%q) to return error", bad)
+		}
 	}
 
-	// CloudEvents formatting for both ResourceUsage and ResourceUsageSummary.
 	summaryRec := rec
 	summaryRec.RecordType = RecordTypeSummary
 	summaryRec.ResourceRef = ObjectReference{}
@@ -189,7 +170,7 @@ func TestFormatRecordAndBatchAllFormats(t *testing.T) {
 			if err := json.Unmarshal(rawCE, &evt); err != nil {
 				t.Fatalf("unmarshal cloudevent: %v", err)
 			}
-			if evt.SpecVersion != cloudEventSpecVersion || evt.Type != tc.wantType {
+			if evt.SpecVersion != CloudEventSpecVersion || evt.Type != tc.wantType {
 				t.Fatalf("unexpected cloudevent header: %+v", evt)
 			}
 			wantSource := "urn:k8s:cluster:" + testClusterName + "/" + testNamespace
@@ -200,16 +181,6 @@ func TestFormatRecordAndBatchAllFormats(t *testing.T) {
 				t.Errorf("evt.ID = %q, want %q", evt.ID, tc.input.UID)
 			}
 		})
-	}
-
-	// Batch formatting returns JSON arrays.
-	batchCE, ceBatchCT, err := FormatBatch(FormatCloudEvents, []ExportRecord{rec, summaryRec})
-	if err != nil || ceBatchCT != ContentTypeCloudEventsBatch {
-		t.Fatalf("FormatBatch(cloudevents) = (%q, %v)", ceBatchCT, err)
-	}
-	var events []CloudEvent
-	if err := json.Unmarshal(batchCE, &events); err != nil || len(events) != 2 {
-		t.Fatalf("expected 2 cloudevents in batch, got len=%d err=%v", len(events), err)
 	}
 }
 
@@ -228,11 +199,9 @@ func TestFormatFOCUSObjectiveUsageOnly(t *testing.T) {
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		t.Fatalf("unmarshal focus rows: %v", err)
 	}
-	// Expect 7 rows: cpu, memory, ephemeral-storage, storage, snapshot-storage, nvidia.com/gpu, rdma/hca.
 	if len(rows) != 7 {
 		t.Fatalf("len(rows) = %d, want 7: %+v", len(rows), rows)
 	}
-
 	byType := make(map[string]FOCUSRow, len(rows))
 	for _, r := range rows {
 		byType[r.ResourceType] = r
@@ -244,121 +213,133 @@ func TestFormatFOCUSObjectiveUsageOnly(t *testing.T) {
 			t.Errorf("unexpected x_ metadata on row %+v", r)
 		}
 	}
-
 	assertFloatEqual := func(name string, got, want float64) {
 		t.Helper()
 		if math.Abs(got-want) > 1e-9 {
 			t.Errorf("%s ConsumedQuantity = %v, want %v", name, got, want)
 		}
 	}
-
-	cpuRow := byType["Pod/cpu"]
-	assertFloatEqual("cpu", cpuRow.ConsumedQuantity, 1.0)
-	if cpuRow.ConsumedUnit != focusUnitCoreHours {
-		t.Errorf("cpu unit = %q, want %q", cpuRow.ConsumedUnit, focusUnitCoreHours)
-	}
-
-	memRow := byType["Pod/memory"]
-	assertFloatEqual("memory", memRow.ConsumedQuantity, 2.0)
-	if memRow.ConsumedUnit != focusUnitGiBHours {
-		t.Errorf("memory unit = %q, want %q", memRow.ConsumedUnit, focusUnitGiBHours)
-	}
-
+	assertFloatEqual("cpu", byType["Pod/cpu"].ConsumedQuantity, 1.0)
+	assertFloatEqual("memory", byType["Pod/memory"].ConsumedQuantity, 2.0)
 	assertFloatEqual("ephemeral-storage", byType["Pod/ephemeral-storage"].ConsumedQuantity, 0.5)
 	assertFloatEqual("storage", byType["Pod/storage"].ConsumedQuantity, 10.0)
 	assertFloatEqual("snapshot-storage", byType["Pod/snapshot-storage"].ConsumedQuantity, 5.0)
-
-	gpuRow := byType["Pod/"+testGPUKey]
-	assertFloatEqual(testGPUKey, gpuRow.ConsumedQuantity, 2.0)
-	if gpuRow.ConsumedUnit != focusUnitHours {
-		t.Errorf("gpu unit = %q, want %q", gpuRow.ConsumedUnit, focusUnitHours)
-	}
+	assertFloatEqual(testGPUKey, byType["Pod/"+testGPUKey].ConsumedQuantity, 2.0)
 	assertFloatEqual(testRDMAKey, byType["Pod/"+testRDMAKey].ConsumedQuantity, 1.0)
 
-	// Zero usage record emits empty JSON array rather than null.
 	emptyRec := ExportRecord{Name: "empty-rec", Namespace: testNamespace, MeterRef: testMeterRef}
 	emptyRaw, _, err := FormatRecord(FormatFOCUS, emptyRec)
+	if err != nil || string(emptyRaw) != "[]" {
+		t.Fatalf("empty focus payload = (%q, %v), want []", string(emptyRaw), err)
+	}
+}
+
+func TestAppendJSONMatchesStdlibAndIncludesObservedPeak(t *testing.T) {
+	rec := sampleUsageRecord()
+	rec.Name = "m1-pod-train-\"quote\"\n\\<>&"
+	rec.Dimensions = map[string]string{"team": "ml-\"core\"\t1", "zone": "az-1"}
+	rec.ObservedPeak = &ObservedPeakUsage{CPUMillicores: 1850, MemoryBytes: 3 * (1 << 30), SampleCount: 60}
+
+	gotBytes := rec.AppendJSON(nil)
+	stdBytes, err := json.Marshal(rec)
 	if err != nil {
-		t.Fatalf("FormatRecord(focus empty): %v", err)
+		t.Fatalf("stdlib marshal: %v", err)
 	}
-	if string(emptyRaw) != "[]" {
-		t.Errorf("empty focus payload = %q, want []", string(emptyRaw))
+	var gotMap, stdMap map[string]any
+	if err := json.Unmarshal(gotBytes, &gotMap); err != nil {
+		t.Fatalf("unmarshal AppendJSON: %v", err)
+	}
+	if err := json.Unmarshal(stdBytes, &stdMap); err != nil {
+		t.Fatalf("unmarshal stdlib: %v", err)
+	}
+	if !reflect.DeepEqual(gotMap, stdMap) {
+		t.Fatalf("AppendJSON semantic mismatch:\ngot:  %s\nwant: %s", string(gotBytes), string(stdBytes))
+	}
+	for _, fmtName := range []string{FormatJSON, FormatCloudEvents, FormatFOCUS} {
+		payload, err := FormatJSONL(fmtName, []ExportRecord{rec})
+		if err != nil {
+			t.Fatalf("FormatJSONL(%s): %v", fmtName, err)
+		}
+		for line := range bytes.SplitSeq(bytes.TrimSpace(payload), []byte{'\n'}) {
+			var m map[string]any
+			if err := json.Unmarshal(line, &m); err != nil {
+				t.Fatalf("FormatJSONL(%s) invalid JSON %q: %v", fmtName, string(line), err)
+			}
+		}
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+func TestCSVFormulaInjectionProtectionAndRFC3339Schema(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	rec := ExportRecord{
+		RecordType:  RecordTypeUsage,
+		Name:        "=cmd|' /C calc'!A0",
+		UID:         "uid-csv-1",
+		MeterRef:    "+meter",
+		Namespace:   "@tenant",
+		WindowStart: t0,
+		WindowEnd:   t0.Add(time.Hour),
+		Usage:       UsageQuantities{CPUMilliCoreSeconds: 3600},
+		Dimensions:  map[string]string{"note": "\t=1+1", "leading_ws": "  -danger"},
+	}
+	raw, err := EncodeCSV([]ExportRecord{rec})
+	if err != nil {
+		t.Fatalf("EncodeCSV: %v", err)
+	}
+	csvStr := string(raw)
+	for _, unsafe := range []string{",=cmd", ",+meter", ",@tenant", "\"\t=1+1\"", ",  -danger"} {
+		if strings.Contains(csvStr, unsafe) {
+			t.Fatalf("EncodeCSV did not escape formula trigger %q in:\n%s", unsafe, csvStr)
+		}
+	}
+	if !strings.Contains(csvStr, "'=cmd") || !strings.Contains(csvStr, "'+meter") {
+		t.Fatalf("expected apostrophe-prefixed cells in:\n%s", csvStr)
+	}
+	if !strings.Contains(csvStr, "2026-05-01T10:00:00Z,2026-05-01T11:00:00Z") {
+		t.Fatalf("expected RFC3339 timestamps in unified CSV schema, got:\n%s", csvStr)
+	}
 
-func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return fn(req)
+	// VULN-05: Unicode spaces (NBSP), vertical tab, form feed, and UTF-8 BOM before formula trigger.
+	for _, nasty := range []string{"\u00a0=1+1", "\ufeff=cmd", "\v+1", "\f-1", "\ufeff\u00a0@SUM(A1)"} {
+		escaped := EscapeCSVCell(nasty)
+		if !strings.HasPrefix(escaped, "'") {
+			t.Fatalf("EscapeCSVCell(%q) = %q, want leading single quote", nasty, escaped)
+		}
+	}
 }
 
-func verifySigV4Request(
-	t *testing.T,
-	req *http.Request,
-	body []byte,
-	wantAccessKey, secretKey, wantRegion string,
-) {
-	t.Helper()
+func TestManifestAccumulatorOrderIndependentAndSaturationCount(t *testing.T) {
+	r1 := sampleUsageRecord()
+	r1.UID, r1.Name = "u1", "rec-1"
+	r2 := sampleUsageRecord()
+	r2.UID, r2.Name = "u2", "rec-2"
+	r2.Usage.CPUMilliCoreSeconds = math.MaxInt64
 
-	auth := req.Header.Get(headerAuthorization)
-	rest, ok := strings.CutPrefix(auth, sigV4Algorithm+" ")
-	if !ok {
-		t.Fatalf("Authorization missing %s prefix: %q", sigV4Algorithm, auth)
-	}
+	ws, we := r1.WindowStart, r1.WindowEnd
+	now := we.Add(time.Second)
 
-	parts := strings.Split(rest, ", ")
-	if len(parts) != 3 {
-		t.Fatalf("malformed Authorization header: %q", auth)
-	}
-	credVal, okCred := strings.CutPrefix(parts[0], "Credential=")
-	signedVal, okSigned := strings.CutPrefix(parts[1], "SignedHeaders=")
-	sigVal, okSig := strings.CutPrefix(parts[2], "Signature=")
-	if !okCred || !okSigned || !okSig {
-		t.Fatalf("malformed Authorization parts: %v", parts)
-	}
+	accA := NewManifestAccumulator(ws, we)
+	accA.Add(r1)
+	accA.Add(r2)
+	accA.Add(r1) // duplicate must be ignored
+	mA := accA.Build("prod-east", "cluster-meter", 0, 2, now)
 
-	amzDate := req.Header.Get(headerAmzDate)
-	if len(amzDate) != 16 {
-		t.Fatalf("invalid X-Amz-Date: %q", amzDate)
-	}
-	dateStamp := amzDate[:8]
-	scope := dateStamp + "/" + wantRegion + "/" + s3ServiceName + "/" + sigV4Terminator
-	wantCred := wantAccessKey + "/" + scope
-	if credVal != wantCred {
-		t.Fatalf("Credential = %q, want %q", credVal, wantCred)
-	}
+	accB := NewManifestAccumulator(ws, we)
+	accB.Add(r2)
+	accB.Add(r1)
+	mB := accB.Build("prod-east", "cluster-meter", 0, 2, now)
 
-	sum := sha256.Sum256(body)
-	wantHash := hex.EncodeToString(sum[:])
-	if gotHash := req.Header.Get(headerAmzContentSHA256); gotHash != wantHash {
-		t.Fatalf("X-Amz-Content-Sha256 = %q, want %q", gotHash, wantHash)
+	if mA.RecordCount != 2 || mB.RecordCount != 2 {
+		t.Fatalf("RecordCount = (%d, %d), want (2, 2)", mA.RecordCount, mB.RecordCount)
 	}
-
-	signedList := strings.Split(signedVal, ";")
-	for _, required := range []string{headerHostLower, "x-amz-content-sha256", "x-amz-date"} {
-		if !slices.Contains(signedList, required) {
-			t.Fatalf("SignedHeaders %q missing required header %q", signedVal, required)
-		}
+	if mA.SaturatedCount != 1 || mB.SaturatedCount != 1 {
+		t.Fatalf("SaturatedCount = (%d, %d), want (1, 1)", mA.SaturatedCount, mB.SaturatedCount)
 	}
-
-	filteredHeaders := make(http.Header, len(signedList))
-	for k, vals := range req.Header {
-		if slices.Contains(signedList, strings.ToLower(k)) {
-			filteredHeaders[k] = vals
-		}
+	if len(mA.BatchHashes) != 1 || !strings.HasPrefix(mA.BatchHashes[0], "sha256:") ||
+		mA.BatchHashes[0] != mB.BatchHashes[0] {
+		t.Fatalf("order-independent BatchHashes mismatch: %v vs %v", mA.BatchHashes, mB.BatchHashes)
 	}
-	filteredReq := req.Clone(context.Background())
-	filteredReq.Header = filteredHeaders
-
-	canonicalReq, canonicalSignedHeaders := buildCanonicalRequest(filteredReq, req.Host, wantHash)
-	if signedVal != canonicalSignedHeaders {
-		t.Fatalf("SignedHeaders = %q, want %q", signedVal, canonicalSignedHeaders)
-	}
-	cHash := sha256.Sum256([]byte(canonicalReq))
-	sts := sigV4Algorithm + "\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(cHash[:])
-	signingKey := deriveSigV4Key(secretKey, dateStamp, wantRegion, s3ServiceName)
-	wantSig := hex.EncodeToString(hmacSHA256(signingKey, []byte(sts)))
-	if sigVal != wantSig {
-		t.Fatalf("SigV4 signature = %q, want %q", sigVal, wantSig)
+	if mA.Totals["cpu"] != math.MaxInt64 {
+		t.Fatalf("expected saturated cpu total, got %d", mA.Totals["cpu"])
 	}
 }

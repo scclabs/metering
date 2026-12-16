@@ -58,15 +58,60 @@ type Row struct {
 
 // BuildRows converts one ExportRecord into columnar Parquet rows.
 func BuildRows(rec exporter.ExportRecord) []Row {
-	flat := exporter.BuildFlattenedRows(rec)
-	if len(flat) == 0 {
+	var stack [8]exporter.UsageMetricEntry
+	return appendRows(nil, rec, stack[:0], nil)
+}
+
+func appendRows(dst []Row, rec exporter.ExportRecord, entries []exporter.UsageMetricEntry, dimsScratch []byte) []Row {
+	entries = exporter.AppendUsageEntries(entries[:0], rec)
+	if len(entries) == 0 {
+		return dst
+	}
+	dimsJSON := "{}"
+	if len(rec.Dimensions) > 0 {
+		dimsScratch = exporter.AppendStringMapJSON(dimsScratch[:0], rec.Dimensions)
+		dimsJSON = string(dimsScratch)
+	}
+	wsMS := rec.WindowStart.UTC().UnixMilli()
+	weMS := rec.WindowEnd.UTC().UnixMilli()
+	var expMS int64
+	if !rec.ExportedAt.IsZero() {
+		expMS = rec.ExportedAt.UTC().UnixMilli()
+	}
+	cluster := exporter.EffectiveClusterName(rec)
+	for _, e := range entries {
+		dst = append(dst, Row{
+			RecordType:      rec.RecordType,
+			RecordUID:       rec.UID,
+			ClusterName:     cluster,
+			MeterRef:        rec.MeterRef,
+			Namespace:       rec.Namespace,
+			RecordName:      rec.Name,
+			WindowStartMS:   wsMS,
+			WindowEndMS:     weMS,
+			ResourceKind:    rec.ResourceRef.Kind,
+			ResourceName:    rec.ResourceRef.Name,
+			WorkloadKind:    rec.WorkloadRef.Kind,
+			WorkloadName:    rec.WorkloadRef.Name,
+			ResourceNameKey: e.Name,
+			Unit:            e.Unit,
+			QuantitySeconds: e.Qty,
+			ActiveSeconds:   rec.ActiveSeconds,
+			DimensionsJSON:  dimsJSON,
+			ExportedAtMS:    expMS,
+		})
+	}
+	return dst
+}
+
+// ValidateCompression verifies that compression is a supported Parquet codec name.
+func ValidateCompression(compression string) error {
+	switch strings.ToLower(strings.TrimSpace(compression)) {
+	case "", "zstd", "snappy", "gzip", "none":
 		return nil
+	default:
+		return fmt.Errorf("unsupported parquet compression %q (expected zstd, snappy, gzip, or none)", compression)
 	}
-	out := make([]Row, len(flat))
-	for i := range flat {
-		out[i] = Row(flat[i])
-	}
-	return out
 }
 
 func codecFor(compression string) compress.Codec {
@@ -82,31 +127,33 @@ func codecFor(compression string) compress.Codec {
 	}
 }
 
-const defaultRowGroupSize = 2048
+const defaultRowGroupSize = 16384
 
 // StreamWriter writes ExportRecords incrementally to an io.Writer in bounded RowGroups
 // so large exports (millions of records) run in O(1) memory without buffering all records.
 type StreamWriter struct {
-	w       *parquetgo.GenericWriter[Row]
-	buf     []Row
-	written bool
+	w           *parquetgo.GenericWriter[Row]
+	buf         []Row
+	entries     []exporter.UsageMetricEntry
+	dimsScratch []byte
 }
 
 // NewStreamWriter creates a streaming Parquet writer using the given compression codec.
 func NewStreamWriter(w io.Writer, compression string) *StreamWriter {
 	return &StreamWriter{
-		w:   parquetgo.NewGenericWriter[Row](w, parquetgo.Compression(codecFor(compression))),
-		buf: make([]Row, 0, defaultRowGroupSize),
+		w:       parquetgo.NewGenericWriter[Row](w, parquetgo.Compression(codecFor(compression))),
+		buf:     make([]Row, 0, defaultRowGroupSize),
+		entries: make([]exporter.UsageMetricEntry, 0, 8),
 	}
 }
 
-// WriteRecord flattens rec into Parquet rows and flushes a RowGroup once the buffer is full.
+// WriteRecord flattens rec directly into the row group buffer and flushes when full.
 func (p *StreamWriter) WriteRecord(rec exporter.ExportRecord) error {
-	rows := BuildRows(rec)
-	if len(rows) == 0 {
+	before := len(p.buf)
+	p.buf = appendRows(p.buf, rec, p.entries, p.dimsScratch)
+	if len(p.buf) == before {
 		return nil
 	}
-	p.buf = append(p.buf, rows...)
 	if len(p.buf) >= defaultRowGroupSize {
 		return p.flushGroup()
 	}
@@ -123,7 +170,6 @@ func (p *StreamWriter) flushGroup() error {
 	if err := p.w.Flush(); err != nil {
 		return fmt.Errorf("flush parquet row group: %w", err)
 	}
-	p.written = true
 	p.buf = p.buf[:0]
 	return nil
 }
@@ -137,22 +183,27 @@ func (p *StreamWriter) Close() error {
 	return p.w.Close()
 }
 
-// Encode serializes ExportRecords into a Parquet file buffer using the chosen compression codec.
+// Encode serializes ExportRecords into a Parquet file buffer in bounded row groups.
 func Encode(recs []exporter.ExportRecord, compression string) ([]byte, error) {
-	rows := make([]Row, 0, len(recs)*2)
-	for _, rec := range recs {
-		rows = append(rows, BuildRows(rec)...)
-	}
-	if len(rows) == 0 {
-		return nil, nil
+	if err := ValidateCompression(compression); err != nil {
+		return nil, err
 	}
 	var buf bytes.Buffer
-	w := parquetgo.NewGenericWriter[Row](&buf, parquetgo.Compression(codecFor(compression)))
-	if _, err := w.Write(rows); err != nil {
-		_ = w.Close()
-		return nil, fmt.Errorf("write parquet rows: %w", err)
+	sw := NewStreamWriter(&buf, compression)
+	var rowsWritten bool
+	for i := range recs {
+		before := len(sw.buf)
+		if err := sw.WriteRecord(recs[i]); err != nil {
+			return nil, err
+		}
+		if len(sw.buf) != before {
+			rowsWritten = true
+		}
 	}
-	if err := w.Close(); err != nil {
+	if !rowsWritten {
+		return nil, nil
+	}
+	if err := sw.Close(); err != nil {
 		return nil, fmt.Errorf("close parquet writer: %w", err)
 	}
 	return buf.Bytes(), nil

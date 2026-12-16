@@ -125,7 +125,7 @@
       },
       "targets": [
         {
-          "expr": "sum(metering_tracked_resources)",
+          "expr": "sum(metering_tracked_resources{cluster=~\"$cluster\",meter=~\"$meter\"})",
           "legendFormat": "Tracked Resources",
           "refId": "A"
         }
@@ -183,7 +183,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(metering_windows_sealed_total[1h]))",
+          "expr": "sum(increase(metering_windows_sealed_total{cluster=~\"$cluster\",meter=~\"$meter\"}[1h]))",
           "legendFormat": "sealed",
           "refId": "A"
         }
@@ -245,7 +245,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(metering_export_dropped_total[1h]))",
+          "expr": "sum(increase(metering_export_dropped_total{meter=~\"$meter\"}[1h]))",
           "legendFormat": "dropped",
           "refId": "A"
         },
@@ -301,7 +301,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (rate(metering_usage_cpu_millicore_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval])) / 1000",
+          "expr": "sum by (namespace) (rate(metering_usage_cpu_millicore_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval])) / 1000",
           "legendFormat": "{{namespace}}",
           "refId": "A"
         }
@@ -348,7 +348,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (rate(metering_usage_memory_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum by (namespace) (rate(metering_usage_memory_byte_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}}",
           "refId": "A"
         }
@@ -395,7 +395,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace, resource) (rate(metering_usage_extended_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum by (namespace, resource) (rate(metering_usage_extended_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}} / {{resource}}",
           "refId": "A"
         }
@@ -442,7 +442,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (rate(metering_usage_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum by (namespace) (rate(metering_usage_storage_byte_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}} / pvc",
           "refId": "A"
         },
@@ -451,7 +451,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (rate(metering_usage_ephemeral_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum by (namespace) (rate(metering_usage_ephemeral_storage_byte_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}} / ephemeral",
           "refId": "B"
         },
@@ -460,7 +460,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (rate(metering_usage_snapshot_storage_byte_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum by (namespace) (rate(metering_usage_snapshot_storage_byte_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "{{namespace}} / snapshot",
           "refId": "C"
         }
@@ -504,7 +504,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (namespace, workload_kind, workload_name) (increase(metering_usage_cpu_millicore_seconds_total{meter=~\"$meter\",namespace=~\"$namespace\"}[$__range])) / 3600000)",
+          "expr": "topk(10, sum by (namespace, workload_kind, workload_name) (increase(metering_usage_cpu_millicore_seconds_total{cluster=~\"$cluster\",meter=~\"$meter\",namespace=~\"$namespace\"}[$__range])) / 3600000)",
           "legendFormat": "{{namespace}}/{{workload_kind}}/{{workload_name}}",
           "refId": "A"
         }
@@ -551,7 +551,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (meter) (rate(metering_windows_sealed_total[$__rate_interval]))",
+          "expr": "sum by (meter) (rate(metering_windows_sealed_total{cluster=~\"$cluster\",meter=~\"$meter\"}[$__rate_interval]))",
           "legendFormat": "sealed {{meter}}",
           "refId": "A"
         },
@@ -603,7 +603,7 @@
       },
       "targets": [
         {
-          "expr": "metering_tracked_resources",
+          "expr": "metering_tracked_resources{cluster=~\"$cluster\",meter=~\"$meter\"}",
           "legendFormat": "{{resource_kind}} {{meter}}",
           "refId": "A"
         }
@@ -646,7 +646,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (sink, result) (rate(metering_export_total[$__rate_interval]))",
+          "expr": "sum by (sink, result) (rate(metering_export_total{cluster=~\"$cluster\",meter=~\"$meter\"}[$__rate_interval]))",
           "legendFormat": "{{sink}} ({{result}})",
           "refId": "A"
         }
@@ -750,7 +750,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(metering_engine_seal_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(metering_engine_seal_duration_seconds_bucket{meter=~\"$meter\"}[$__rate_interval])))",
           "legendFormat": "seal p95",
           "refId": "B"
         }
@@ -770,9 +770,26 @@
             "fillOpacity": 10,
             "lineWidth": 2
           },
-          "unit": "ops"
+          "unit": "short"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dropped/s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ops"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -806,7 +823,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(metering_export_dropped_total[$__rate_interval]))",
+          "expr": "sum(rate(metering_export_dropped_total{meter=~\"$meter\"}[$__rate_interval]))",
           "legendFormat": "dropped/s",
           "refId": "B"
         }
@@ -860,6 +877,282 @@
       ],
       "title": "Controller Reconcile Errors",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "bytes"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spill dropped"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(metering_export_spill_bytes)",
+          "legendFormat": "spill bytes",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(metering_export_spill_dropped_total[$__rate_interval]))",
+          "legendFormat": "spill dropped",
+          "refId": "B"
+        }
+      ],
+      "title": "Export Spillover WAL Size & Drops",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^top-ns ratio.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "metering_shard_active_slots{cluster=~\"$cluster\",meter=~\"$meter\"}",
+          "legendFormat": "slots shard-{{shard}} ({{meter}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "metering_shard_top_namespace_ratio{cluster=~\"$cluster\",meter=~\"$meter\"}",
+          "legendFormat": "top-ns ratio shard-{{shard}} ({{meter}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Shard Active Slots & Top-Namespace Skew",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 60
+      },
+      "id": 19,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "metering_shard_seal_lag_seconds{cluster=~\"$cluster\",meter=~\"$meter\"}",
+          "legendFormat": "lag shard-{{shard}} ({{meter}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Shard Seal Lag",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 60
+      },
+      "id": 20,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (sink, result) (increase(metering_window_manifests_total{cluster=~\"$cluster\",meter=~\"$meter\"}[$__rate_interval]))",
+          "legendFormat": "manifest {{sink}} ({{result}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (type) (increase(metering_metric_cardinality_overflow_total[$__rate_interval]))",
+          "legendFormat": "metric overflow ({{type}})",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (meter) (increase(metering_rollup_cardinality_overflow_total{cluster=~\"$cluster\",meter=~\"$meter\"}[$__rate_interval]))",
+          "legendFormat": "rollup overflow ({{meter}})",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (resource_kind) (increase(metering_deleted_buffer_evictions_total[$__rate_interval]))",
+          "legendFormat": "deleted eviction ({{resource_kind}})",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (meter, resource_kind) (increase(metering_dryrun_estimated_records_total{cluster=~\"$cluster\",meter=~\"$meter\"}[$__rate_interval]))",
+          "legendFormat": "dryrun {{meter}} ({{resource_kind}})",
+          "refId": "E"
+        }
+      ],
+      "title": "Manifests, Overflows, Evictions & DryRun",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",
@@ -881,6 +1174,25 @@
         "query": "prometheus",
         "refresh": 1,
         "type": "datasource"
+      },
+      {
+        "current": {},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(metering_usage_cpu_millicore_seconds_total, cluster)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Cluster",
+        "multi": true,
+        "name": "cluster",
+        "query": {
+          "query": "label_values(metering_usage_cpu_millicore_seconds_total, cluster)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "type": "query"
       },
       {
         "current": {},

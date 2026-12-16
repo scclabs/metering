@@ -183,6 +183,37 @@ func TestExportSpecHelpers(t *testing.T) {
 	if got := fileOnly.EffectiveExportMaxHoldPeriod(); got != 6*time.Hour {
 		t.Fatalf("fileOnly EffectiveExportMaxHoldPeriod() = %v, want 6h", got)
 	}
+	if fileOnly.ExportsSummaries() {
+		t.Fatalf("fileOnly ExportsSummaries() = true, want false when includeSummaries is false")
+	}
+	fileWithSummaries := &ExportSpec{
+		File:             &FileSinkSpec{Directory: "out"},
+		IncludeSummaries: true,
+	}
+	if !fileWithSummaries.ExportsSummaries() {
+		t.Fatalf("fileWithSummaries ExportsSummaries() = false, want true")
+	}
+
+	const recTypeUsage = "ResourceUsage"
+	usageOnly := &ExportSpec{
+		Sinks: []NamedExportSinkSpec{{
+			Name:        "usage-sink",
+			RecordTypes: []string{recTypeUsage},
+			Webhook:     &WebhookSinkSpec{URL: "https://example.invalid/usage"},
+		}},
+	}
+	if usageOnly.ExportsSummaries() {
+		t.Fatalf("usageOnly ExportsSummaries() = true, want false")
+	}
+	summaryEnabled := &ExportSpec{
+		Sinks: []NamedExportSinkSpec{
+			{Name: "u", RecordTypes: []string{recTypeUsage}, Webhook: &WebhookSinkSpec{URL: "https://example.invalid/u"}},
+			{Name: "s", RecordTypes: []string{"ResourceUsageSummary"}, Webhook: &WebhookSinkSpec{URL: "https://example.invalid/s"}},
+		},
+	}
+	if !summaryEnabled.ExportsSummaries() {
+		t.Fatalf("summaryEnabled ExportsSummaries() = false, want true")
+	}
 }
 
 func TestRollupSpecHelpers(t *testing.T) {

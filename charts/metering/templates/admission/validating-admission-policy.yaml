@@ -7,6 +7,7 @@
 {{- end }}
 {{- $exemptGroups := $ap.exemptGroups | default list }}
 {{- $policyName := include "metering.resourceName" (dict "suffix" "protect-usage-records" "context" $) }}
+{{- $nodePolicyName := include "metering.resourceName" (dict "suffix" "protect-node-tenant-label" "context" $) }}
 {{- $celExpr := printf "(has(request.userInfo.username) && request.userInfo.username in %s)" ($allowedUsers | toJson) }}
 {{- if $exemptGroups }}
 {{- $celExpr = printf "%s || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in %s))" $celExpr ($exemptGroups | toJson) }}
@@ -16,10 +17,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
   name: {{ $policyName }}
 spec:
   failurePolicy: {{ $ap.failurePolicy | default "Fail" }}
@@ -48,10 +46,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "metering.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "metering.labels" . | nindent 4 }}
   name: {{ include "metering.resourceName" (dict "suffix" "protect-usage-records-binding" "context" $) }}
 spec:
   policyName: {{ $policyName }}
@@ -63,5 +58,42 @@ spec:
   matchResources:
     namespaceSelector:
       {{- toYaml . | nindent 6 }}
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+  name: {{ $nodePolicyName }}
+spec:
+  failurePolicy: {{ $ap.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      operations:
+      - UPDATE
+      resources:
+      - nodes
+  validations:
+  - expression: |-
+      !(has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups) || ((has(oldObject.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in oldObject.metadata.labels ? oldObject.metadata.labels['metering.scclabs.dev/tenant-namespace'] : '') == (has(object.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in object.metadata.labels ? object.metadata.labels['metering.scclabs.dev/tenant-namespace'] : ''))
+    message: "Kubelets (system:nodes) may not modify the metering.scclabs.dev/tenant-namespace label on Nodes."
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
+  name: {{ include "metering.resourceName" (dict "suffix" "protect-node-tenant-label-binding" "context" $) }}
+spec:
+  policyName: {{ $nodePolicyName }}
+  validationActions:
+  {{- range ($ap.validationActions | default (list "Deny")) }}
+  - {{ . }}
   {{- end }}
 {{- end }}

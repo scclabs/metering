@@ -1,4 +1,9 @@
-# Export sinks read credentials from Secrets in the controller namespace (metering-system) only.
+# Export sinks read credentials and custom CA/mTLS bundles from Secrets in the controller
+# namespace (metering-system) only. Every referenced Secret MUST carry the explicit opt-in label:
+#   metering.scclabs.dev/export-secret: "true"
+# and may optionally restrict usage via annotations:
+#   metering.scclabs.dev/allowed-meters: "cluster-export-rollup"
+#   metering.scclabs.dev/allowed-hosts: "metering-collector.example.org,s3.us-east-1.amazonaws.com"
 apiVersion: metering.scclabs.dev/v1alpha1
 kind: ResourceMeter
 metadata:
@@ -38,6 +43,7 @@ spec:
           secretRef:
             name: metering-s3-credentials   # keys: accessKeyId, secretAccessKey, [sessionToken]
           timeout: 30s
+    emitWindowManifest: true
     requireExportBeforeDelete: true
     exportMaxHoldPeriod: 24h
     includeSummaries: true

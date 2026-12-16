@@ -44,6 +44,8 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	exporterk8s "github.com/scclabs/metering/pkg/exporter/k8s"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 	"github.com/scclabs/metering/pkg/metering"
 )
 
@@ -83,7 +85,7 @@ func newHarness() *harness {
 	return &harness{clk: clk, base: base, opts: Options{
 		Clock: clk.Now, DisableTimer: true, Workers: 2, ExportFlushInterval: 50 * time.Millisecond,
 		GCInterval: time.Hour, CheckpointInterval: time.Hour, ControllerNamespace: "metering-system",
-		ExportPolicy: exporter.Policy{AllowInsecureHTTP: true, AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}},
+		ExportPolicy: sinks.Policy{AllowInsecureHTTP: true, AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}},
 	}}
 }
 
@@ -437,8 +439,8 @@ var _ = Describe("Metering runtime", func() {
 			Spec: meteringv1alpha1.ResourceUsageSpec{ResourceRef: ref, WorkloadRef: ref,
 				WindowStart: metav1.NewTime(h.base), WindowEnd: metav1.NewTime(h.base.Add(time.Minute))},
 			Status: meteringv1alpha1.ResourceUsageStatus{ActiveSeconds: 45}}
-		s.addPendingWithCap("dup", metering.NewRollupContribution(meter, dup), meter.Name, 500)
-		Expect(h.rt.foldRollup(ctx, s, h.clk.Now())).To(Succeed())
+		s.addPendingWithCap("dup", metering.NewRollupContributionWithShard(meter, dup, ""), meter.Name, 500)
+		Expect(h.rt.foldRollup(ctx, s, h.clk.Now(), false)).To(Succeed())
 		Expect(summary().Status.ActiveSeconds).To(Equal(int64(45)))
 
 		h.at(125)
@@ -491,7 +493,7 @@ var _ = Describe("Metering runtime", func() {
 				return nil
 			}
 			return u.Status.ExportedSinks
-		}, 10*time.Second).Should(Equal([]string{exporter.SinkWebhook}))
+		}, 10*time.Second).Should(Equal([]string{sinks.SinkWebhook}))
 		Eventually(received("stream-meter"), 10*time.Second).Should(Equal(1))
 		Expect(received("export-meter")()).To(Equal(1))
 		Expect(usages(nsS, "stream-meter")).To(BeEmpty())
@@ -629,7 +631,7 @@ var _ = Describe("Metering runtime", func() {
 		}, true)
 		Expect(apimetaCondition(rec, meteringv1alpha1.ConditionExported)).To(Equal(meteringv1alpha1.ReasonExportPending))
 
-		h.rt.enqueueExport(exportItem{meter: "drain-meter", rec: exporter.FromResourceUsage(rec, "c1")})
+		h.rt.enqueueExport(exportItem{meter: "drain-meter", rec: exporterk8s.FromResourceUsage(rec, "c1")})
 		h.shutdown()
 
 		mu.Lock()
@@ -673,7 +675,7 @@ var _ = Describe("Roadmap features integration (DryRun, Named Sinks, WindowManif
 		defer srv.Close()
 
 		h := newHarness()
-		h.opts.ExportPolicy = exporter.Policy{
+		h.opts.ExportPolicy = sinks.Policy{
 			AllowInsecureHTTP: true,
 			AllowCIDRs:        []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 		}
@@ -722,7 +724,7 @@ var _ = Describe("Roadmap features integration (DryRun, Named Sinks, WindowManif
 		defer srv.Close()
 
 		h := newHarness()
-		h.opts.ExportPolicy = exporter.Policy{
+		h.opts.ExportPolicy = sinks.Policy{
 			AllowInsecureHTTP: true,
 			AllowCIDRs:        []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 		}

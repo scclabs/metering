@@ -14,6 +14,8 @@ metadata:
     metering.scclabs.dev/window-start: "202612061000"
     metering.scclabs.dev/window-end: "202612061100"
     metering.scclabs.dev/window-closed: "true"
+    metering.scclabs.dev/shard: "0"
+    metering.scclabs.dev/exported: "true"
 spec:
   meterRef: cluster-default
   resourceRef:

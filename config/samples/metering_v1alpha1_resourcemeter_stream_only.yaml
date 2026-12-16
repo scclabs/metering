@@ -1,0 +1,83 @@
+# High-scale StreamOnly mode: zero ResourceUsage / ResourceUsageSummary CRs written to etcd.
+# Sealed windows stream directly to multiple named sinks (S3 Parquet with STS WebIdentity,
+# OTLP/HTTP Logs, and Kafka) with per-window reconciliation manifests.
+#
+# All Secrets referenced by secretRef / caSecretRef / tlsSecretRef live in the controller
+# namespace (metering-system) and MUST carry label `metering.scclabs.dev/export-secret: "true"`.
+# Set `spec.dryRun: true` when validating selectors/dimensions before enabling export delivery.
+apiVersion: metering.scclabs.dev/v1alpha1
+kind: ResourceMeter
+metadata:
+  labels:
+    app.kubernetes.io/name: metering
+    app.kubernetes.io/managed-by: kustomize
+  name: cluster-stream-only
+spec:
+  windowDuration: 1h
+  ledgerMode: StreamOnly
+  dryRun: false
+  dimensions:
+    namespaceLabels:
+      - team
+      - department
+    builtinFields:
+      - nodeName
+      - topologyZone
+      - instanceType
+      - draDeviceClasses
+  export:
+    emitWindowManifest: true
+    sinks:
+      - name: lake-parquet
+        s3:
+          endpoint: https://s3.us-east-1.amazonaws.com
+          region: us-east-1
+          bucket: cluster-metering-lake
+          prefix: metering/parquet
+          format: parquet
+          compression: zstd
+          webIdentity:
+            roleARN: arn:aws:iam::123456789012:role/metering-s3-writer
+            tokenFile: /var/run/secrets/eks.amazonaws.com/serviceaccount/token
+            roleSessionName: metering-controller
+          timeout: 30s
+      - name: otel-logs
+        otlp:
+          endpoint: https://otel-collector.observability.svc:4318/v1/logs
+          headers:
+            X-Metering-Env: production
+          secretRef:
+            name: metering-otlp-token
+          caSecretRef:
+            name: metering-internal-ca
+          timeout: 15s
+      - name: kafka-stream
+        kafka:
+          brokers:
+            - kafka-0.kafka.svc:9092
+            - kafka-1.kafka.svc:9092
+          topic: k8s.metering.usage
+          format: json
+          compression: zstd
+          tlsEnabled: true
+          caSecretRef:
+            name: metering-internal-ca
+          saslMechanism: SCRAM-SHA-256
+          secretRef:
+            name: metering-kafka-creds
+          timeout: 15s
+---
+# Example Secret template in metering-system showing the required opt-in label and scoping annotations.
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: metering-otlp-token
+#   namespace: metering-system
+#   labels:
+#     metering.scclabs.dev/export-secret: "true"
+#   annotations:
+#     metering.scclabs.dev/allowed-meters: "cluster-stream-only"
+#     metering.scclabs.dev/allowed-hosts: "otel-collector.observability.svc"
+# type: Opaque
+# stringData:
+#   bearerToken: "<replace-me>"

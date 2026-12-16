@@ -1,9 +1,14 @@
 ## Append samples of your project ##
+# Only the default cluster-wide ResourceMeter is enabled in kustomization.yaml so
+# `kubectl apply -k config/samples` does not install overlapping ResourceMeters.
+# Apply the other specialized samples individually as needed.
 resources:
 - metering_v1alpha1_resourcemeter.yaml
-- metering_v1alpha1_resourcemeter_pods.yaml
-- metering_v1alpha1_resourcemeter_pvcs.yaml
-- metering_v1alpha1_resourcemeter_export_rollup.yaml
-- metering_v1alpha1_resourcemeter_summary_only.yaml
-- metering_v1alpha1_resourcemeter_modern.yaml
+# Optional specialized samples (apply individually instead of alongside the default meter):
+# - metering_v1alpha1_resourcemeter_pods.yaml
+# - metering_v1alpha1_resourcemeter_pvcs.yaml
+# - metering_v1alpha1_resourcemeter_export_rollup.yaml
+# - metering_v1alpha1_resourcemeter_summary_only.yaml
+# - metering_v1alpha1_resourcemeter_stream_only.yaml
+# - metering_v1alpha1_resourcemeter_modern.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

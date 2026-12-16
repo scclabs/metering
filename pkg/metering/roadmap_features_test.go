@@ -134,8 +134,8 @@ func TestRollupGroupByDimensionsAndOverflow(t *testing.T) {
 		}
 	}
 
-	cA100 := NewRollupContribution(meter, mkUsage("u1", "a100"))
-	cH100 := NewRollupContribution(meter, mkUsage("u2", "h100"))
+	cA100 := NewRollupContributionWithShard(meter, mkUsage("u1", "a100"), "")
+	cH100 := NewRollupContributionWithShard(meter, mkUsage("u2", "h100"), "")
 	if cA100.Summary == cH100.Summary {
 		t.Fatalf("expected distinct summaries for distinct groupByDimensions values, both got %s", cA100.Summary)
 	}
@@ -210,9 +210,9 @@ func TestEngineObservedPeakAndShardStats(t *testing.T) {
 		t.Fatalf("NamespaceSlotStats = (%d, %.3f), want (3, 0.667)", total, topRatio)
 	}
 
-	eng.RecordPeak("p1", 500, 1024)
-	eng.RecordPeak("p1", 1200, 512)
-	eng.RecordPeak("p1", 800, 2048)
+	eng.RecordPeakByName("ns-big", "p1", 500, 1024)
+	eng.RecordPeakByName("ns-big", "p1", 1200, 512)
+	eng.RecordPeakByName("ns-big", "p1", 800, 2048)
 
 	seals := eng.Advance(t0.Add(time.Hour).Unix(), nil)
 	var p1Sealed *Sealed

@@ -302,7 +302,7 @@ spec:
                 type: string
               exportedSinks:
                 description: |-
-                  ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+                  ExportedSinks lists the sink names (webhook, s3, file, otlp, kafka, or named sinks[]) that already acknowledged this record.
                   Retries only target sinks missing from this list.
                 items:
                   type: string
@@ -397,6 +397,9 @@ spec:
                     type: integer
                 type: object
                 x-kubernetes-validations:
+                - message: extendedSeconds values must be non-negative
+                  rule: '!has(self.extendedSeconds) || self.extendedSeconds.all(k,
+                    self.extendedSeconds[k] >= 0)'
                 - message: usage quantities are monotonic and cannot decrease
                   rule: '(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds
                     : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds
@@ -420,11 +423,18 @@ spec:
             - message: windowClosed cannot be reverted from true to false
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
                 && self.windowClosed)'
-            - message: usage and activeSeconds are immutable once the window is closed
+            - message: usage, activeSeconds, dimensions, requests, activeRange, and
+                observedPeak are immutable once the window is closed
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
                 == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
-                && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
-                ? oldSelf.activeSeconds : 0))'
+                && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
+                ? oldSelf.activeSeconds : 0)) && (has(self.dimensions) == has(oldSelf.dimensions))
+                && (!has(self.dimensions) || self.dimensions == oldSelf.dimensions)
+                && (has(self.requests) == has(oldSelf.requests)) && (!has(self.requests)
+                || self.requests == oldSelf.requests) && (has(self.activeRange) ==
+                has(oldSelf.activeRange)) && (!has(self.activeRange) || self.activeRange
+                == oldSelf.activeRange) && (has(self.observedPeak) == has(oldSelf.observedPeak))
+                && (!has(self.observedPeak) || self.observedPeak == oldSelf.observedPeak)'
             - message: activeSeconds cannot decrease
               rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
                 ? oldSelf.activeSeconds : 0)'

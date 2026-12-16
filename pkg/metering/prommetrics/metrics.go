@@ -305,18 +305,28 @@ type MeterEngineView struct {
 // UsageCollector lazily computes real-time metering_usage_*_seconds_total series on Prometheus scrape
 // directly from active slot watermarks and atomically folded sealed windows (zero background polling).
 type UsageCollector struct {
-	mu               sync.Mutex
-	provider         func() []MeterEngineView
-	trackedExtNames  map[string]struct{}
-	reportedOverflow map[string]uint64
+	mu                 sync.Mutex
+	provider           func() []MeterEngineView
+	trackedExtByMeter  map[string]map[string]struct{}
+	overflowExtByMeter map[string]map[string]struct{}
+	reportedOverflow   map[string]uint64
 }
 
 // NewUsageCollector constructs a lazy real-time usage collector.
 func NewUsageCollector() *UsageCollector {
 	return &UsageCollector{
-		trackedExtNames:  make(map[string]struct{}),
-		reportedOverflow: make(map[string]uint64),
+		trackedExtByMeter:  make(map[string]map[string]struct{}),
+		overflowExtByMeter: make(map[string]map[string]struct{}),
+		reportedOverflow:   make(map[string]uint64),
 	}
+}
+
+type sanitizedSeriesKey struct {
+	cluster string
+	meter   string
+	ns      string
+	wk      string
+	wn      string
 }
 
 // SetProvider wires the active engine snapshot provider from the controller runtime.
@@ -337,6 +347,8 @@ func (c *UsageCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 // Collect implements prometheus.Collector.
+// Samples are aggregated by post-sanitization label tuple across all views so label collisions
+// (e.g. "_standalone" vs "standalone" or >63-char prefix matches) can never cause HTTP 500 scrape failures (VULN-02).
 func (c *UsageCollector) Collect(ch chan<- prometheus.Metric) {
 	c.mu.Lock()
 	provider := c.provider
@@ -345,6 +357,7 @@ func (c *UsageCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 	views := provider()
+	merged := make(map[sanitizedSeriesKey]*metering.WorkloadTotals, len(views)*16)
 	for _, v := range views {
 		if v.Engine == nil {
 			continue
@@ -362,67 +375,101 @@ func (c *UsageCollector) Collect(ch chan<- prometheus.Metric) {
 
 		for i := range samples {
 			s := &samples[i]
-			ns := metering.SanitizeLabelValue(s.Key.Namespace)
-			wk := metering.SanitizeLabelValue(s.Key.WorkloadKind)
-			wn := metering.SanitizeLabelValue(s.Key.WorkloadName)
+			sk := sanitizedSeriesKey{
+				cluster: cluster,
+				meter:   meter,
+				ns:      metering.SanitizeLabelValue(s.Key.Namespace),
+				wk:      metering.SanitizeLabelValue(s.Key.WorkloadKind),
+				wn:      metering.SanitizeLabelValue(s.Key.WorkloadName),
+			}
+			dst := merged[sk]
+			if dst == nil {
+				dst = &metering.WorkloadTotals{}
+				merged[sk] = dst
+			}
 			t := &s.Totals
-			if t.CPU > 0 {
-				ch <- prometheus.MustNewConstMetric(
-					descUsageCPU, prometheus.CounterValue, float64(t.CPU), cluster, meter, ns, wk, wn,
-				)
-			}
-			if t.Mem > 0 {
-				ch <- prometheus.MustNewConstMetric(
-					descUsageMemory, prometheus.CounterValue, float64(t.Mem), cluster, meter, ns, wk, wn,
-				)
-			}
-			if t.Eph > 0 {
-				ch <- prometheus.MustNewConstMetric(
-					descUsageEphemeral, prometheus.CounterValue, float64(t.Eph), cluster, meter, ns, wk, wn,
-				)
-			}
-			if t.Storage > 0 {
-				ch <- prometheus.MustNewConstMetric(
-					descUsageStorage, prometheus.CounterValue, float64(t.Storage), cluster, meter, ns, wk, wn,
-				)
-			}
-			if t.SnapshotStorage > 0 {
-				ch <- prometheus.MustNewConstMetric(
-					descUsageSnapshot, prometheus.CounterValue, float64(t.SnapshotStorage), cluster, meter, ns, wk, wn,
-				)
-			}
-			if len(t.Ext) > 0 {
-				byLabel := make(map[string]int64, len(t.Ext))
-				for extName, sec := range t.Ext {
-					if sec > 0 {
-						lbl := c.boundExtendedLabel(extName)
-						byLabel[lbl] = metering.SatAddInt64(byLabel[lbl], sec)
-					}
+			dst.CPU = metering.SatAddInt64(dst.CPU, t.CPU)
+			dst.Mem = metering.SatAddInt64(dst.Mem, t.Mem)
+			dst.Eph = metering.SatAddInt64(dst.Eph, t.Eph)
+			dst.Storage = metering.SatAddInt64(dst.Storage, t.Storage)
+			dst.SnapshotStorage = metering.SatAddInt64(dst.SnapshotStorage, t.SnapshotStorage)
+			for extName, sec := range t.Ext {
+				if sec <= 0 {
+					continue
 				}
-				for lbl, sec := range byLabel {
-					ch <- prometheus.MustNewConstMetric(
-						descUsageExtended, prometheus.CounterValue, float64(sec), cluster, meter, ns, wk, wn, lbl,
-					)
+				lbl := c.boundExtendedLabel(meter, extName)
+				if dst.Ext == nil {
+					dst.Ext = make(map[string]int64, len(t.Ext))
 				}
+				dst.Ext[lbl] = metering.SatAddInt64(dst.Ext[lbl], sec)
+			}
+		}
+	}
+
+	for sk, t := range merged {
+		if t.CPU > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				descUsageCPU, prometheus.CounterValue, float64(t.CPU), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn,
+			)
+		}
+		if t.Mem > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				descUsageMemory, prometheus.CounterValue, float64(t.Mem), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn,
+			)
+		}
+		if t.Eph > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				descUsageEphemeral, prometheus.CounterValue, float64(t.Eph), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn,
+			)
+		}
+		if t.Storage > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				descUsageStorage, prometheus.CounterValue, float64(t.Storage), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn,
+			)
+		}
+		if t.SnapshotStorage > 0 {
+			ch <- prometheus.MustNewConstMetric(
+				descUsageSnapshot, prometheus.CounterValue, float64(t.SnapshotStorage), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn,
+			)
+		}
+		for lbl, sec := range t.Ext {
+			if sec > 0 {
+				ch <- prometheus.MustNewConstMetric(
+					descUsageExtended, prometheus.CounterValue, float64(sec), sk.cluster, sk.meter, sk.ns, sk.wk, sk.wn, lbl,
+				)
 			}
 		}
 	}
 }
 
-func (c *UsageCollector) boundExtendedLabel(extName string) string {
+func (c *UsageCollector) boundExtendedLabel(meter, extName string) string {
 	san := metering.SanitizeLabelValue(extName)
 	c.mu.Lock()
-	if _, ok := c.trackedExtNames[san]; ok {
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	tracked := c.trackedExtByMeter[meter]
+	if tracked == nil {
+		tracked = make(map[string]struct{})
+		c.trackedExtByMeter[meter] = tracked
+	}
+	if _, ok := tracked[san]; ok {
 		return san
 	}
-	if len(c.trackedExtNames) < maxExtendedResourceKeys {
-		c.trackedExtNames[san] = struct{}{}
-		c.mu.Unlock()
+	if len(tracked) < maxExtendedResourceKeys {
+		tracked[san] = struct{}{}
 		return san
 	}
-	c.mu.Unlock()
-	MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
+	// Count each newly overflowed extended resource key once rather than inflating on every scrape (VULN-04).
+	ov := c.overflowExtByMeter[meter]
+	if ov == nil {
+		ov = make(map[string]struct{})
+		c.overflowExtByMeter[meter] = ov
+	}
+	if _, seen := ov[san]; !seen {
+		if len(ov) < 1024 {
+			ov[san] = struct{}{}
+		}
+		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
+	}
 	return overflowExtendedLabel
 }
 
@@ -526,6 +573,38 @@ func RecordRollupSummary(cluster, meter string) {
 	RollupSummariesTotal.WithLabelValues(sanitizeClusterLabel(cluster), metering.SanitizeLabelValue(meter)).Inc()
 }
 
+// RecordRollupCardinalityOverflow increments RollupCardinalityOverflowTotal with sanitized labels.
+func RecordRollupCardinalityOverflow(cluster, meter string) {
+	RollupCardinalityOverflowTotal.WithLabelValues(
+		sanitizeClusterLabel(cluster), metering.SanitizeLabelValue(meter),
+	).Inc()
+}
+
+// RecordDryRunEstimated increments DryRunEstimatedRecordsTotal with sanitized labels.
+func RecordDryRunEstimated(cluster, meter, kind string) {
+	DryRunEstimatedRecordsTotal.WithLabelValues(
+		sanitizeClusterLabel(cluster), metering.SanitizeLabelValue(meter), metering.SanitizeLabelValue(kind),
+	).Inc()
+}
+
+// RecordWindowManifest increments WindowManifestsTotal with sanitized labels.
+func RecordWindowManifest(cluster, meter, sink, result string) {
+	WindowManifestsTotal.WithLabelValues(
+		sanitizeClusterLabel(cluster),
+		metering.SanitizeLabelValue(meter),
+		metering.SanitizeLabelValue(sink),
+		metering.SanitizeLabelValue(result),
+	).Inc()
+}
+
+// SetShardStats updates shard slot, skew, and seal-lag gauges using sanitized cluster and meter labels.
+func SetShardStats(cluster, meter, shard string, activeSlots int, topRatio, sealLagSeconds float64) {
+	c, m, s := sanitizeClusterLabel(cluster), metering.SanitizeLabelValue(meter), metering.SanitizeLabelValue(shard)
+	ShardActiveSlotsGauge.WithLabelValues(c, m, s).Set(float64(activeSlots))
+	ShardTopNamespaceRatioGauge.WithLabelValues(c, m, s).Set(topRatio)
+	ShardSealLagSecondsGauge.WithLabelValues(c, m, s).Set(sealLagSeconds)
+}
+
 // DeleteMeterMetrics removes every per-meter series of a paused or deleted meter (BUG-08).
 func DeleteMeterMetrics(meter string) {
 	san := metering.SanitizeLabelValue(meter)
@@ -544,6 +623,8 @@ func DeleteMeterMetrics(meter string) {
 	ShardSealLagSecondsGauge.DeletePartialMatch(m)
 	DefaultUsageCollector.mu.Lock()
 	delete(DefaultUsageCollector.reportedOverflow, san)
+	delete(DefaultUsageCollector.trackedExtByMeter, san)
+	delete(DefaultUsageCollector.overflowExtByMeter, san)
 	DefaultUsageCollector.mu.Unlock()
 }
 

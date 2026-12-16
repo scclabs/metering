@@ -75,6 +75,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{/*
 Selector labels of the manager Pods.
+Keep immutable across upgrades (do NOT add app.kubernetes.io/instance here) so in-place
+helm upgrade of existing Deployment/StatefulSet releases succeeds without selector conflict.
 */}}
 {{- define "metering.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "metering.name" . }}

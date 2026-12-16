@@ -27,12 +27,13 @@ import (
 	"strings"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -44,9 +45,9 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/internal/controller"
-	"github.com/scclabs/metering/pkg/exporter"
 	_ "github.com/scclabs/metering/pkg/exporter/kafka"
 	_ "github.com/scclabs/metering/pkg/exporter/parquet"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 	"github.com/scclabs/metering/pkg/metering"
 	// +kubebuilder:scaffold:imports
 )
@@ -57,7 +58,10 @@ var (
 )
 
 func init() {
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	// Register only the schemes actually used by the manager (avoids linking ~30 unused k8s API groups).
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(coordinationv1.AddToScheme(scheme))
+	utilruntime.Must(eventsv1.AddToScheme(scheme))
 	utilruntime.Must(meteringv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
@@ -170,7 +174,7 @@ func run(f *flags) error {
 	if f.shardIndex >= f.shardTotal {
 		return fmt.Errorf("--shard-index %d out of range for --shard-total %d", f.shardIndex, f.shardTotal)
 	}
-	cidrs, err := exporter.ParseCIDRList(f.exportAllowCIDRs)
+	cidrs, err := sinks.ParseCIDRList(f.exportAllowCIDRs)
 	if err != nil {
 		return fmt.Errorf("--export-allow-cidrs: %w", err)
 	}
@@ -226,12 +230,13 @@ func run(f *flags) error {
 		&corev1.Service{}:               {Transform: metering.CompactServiceForCache, UnsafeDisableDeepCopy: new(true)},
 		&corev1.ResourceQuota{}:         {Transform: metering.CompactResourceQuotaForCache, UnsafeDisableDeepCopy: new(true)},
 	}
-	if volumeSnapshotsServed(restConfig) {
+	vsServed, gwServed := discoverOptionalAPIs(restConfig)
+	if vsServed {
 		vs := &unstructured.Unstructured{}
 		vs.SetGroupVersionKind(metering.VolumeSnapshotGVK)
 		byObject[vs] = cache.ByObject{Transform: metering.CompactVolumeSnapshotForCache}
 	}
-	if gatewaysServed(restConfig) {
+	if gwServed {
 		gw := &unstructured.Unstructured{}
 		gw.SetGroupVersionKind(metering.GatewayGVK)
 		byObject[gw] = cache.ByObject{Transform: metering.CompactGatewayForCache}
@@ -247,9 +252,10 @@ func run(f *flags) error {
 		LeaderElectionReleaseOnCancel: true,
 		Cache:                         cache.Options{DefaultTransform: metering.StripMetadataForCache, ByObject: byObject},
 		Client: client.Options{Cache: &client.CacheOptions{
-			// Ledger objects and Secrets are never cached: they are read page-wise or on demand.
+			// Ledger objects, Leases, and Secrets are never cached: they are read page-wise or on demand.
 			DisableFor: []client.Object{
-				&meteringv1alpha1.ResourceUsage{}, &meteringv1alpha1.ResourceUsageSummary{}, &corev1.Secret{},
+				&meteringv1alpha1.ResourceUsage{}, &meteringv1alpha1.ResourceUsageSummary{},
+				&corev1.Secret{}, &coordinationv1.Lease{},
 			},
 			Unstructured: true,
 		}},
@@ -262,7 +268,7 @@ func run(f *flags) error {
 		ClusterName: f.clusterName, Workers: f.workers,
 		ShardIndex: f.shardIndex, ShardTotal: f.shardTotal,
 		SubshardNamespaces: f.subshardNamespaces, ControllerNamespace: controllerNS,
-		ExportPolicy: exporter.Policy{AllowInsecureHTTP: f.exportAllowHTTP, AllowCIDRs: cidrs,
+		ExportPolicy: sinks.Policy{AllowInsecureHTTP: f.exportAllowHTTP, AllowCIDRs: cidrs,
 			FileRoot: strings.TrimSpace(f.exportFileRoot)},
 		ExportBatchSize: f.exportBatchSize, ExportFlushInterval: f.exportFlushInterval,
 		ExportSpillDir: strings.TrimSpace(f.exportSpillDir), ExportSpillMaxBytes: f.exportSpillMaxBytes,
@@ -270,6 +276,8 @@ func run(f *flags) error {
 		EnablePeakUsageObservation: f.enablePeakUsageObservation,
 		PeakSampleInterval:         f.peakSampleInterval,
 		GCInterval:                 f.gcInterval,
+		VSEnabled:                  &vsServed,
+		GWEnabled:                  &gwServed,
 	})
 	if err := m.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up controllers: %w", err)
@@ -287,7 +295,7 @@ func run(f *flags) error {
 }
 
 // loadAnnotationWhitelist projects only the annotation keys referenced by existing meters into the
-// informer caches. Meters referencing new keys later trigger a graceful restart.
+// informer caches. New annotation keys added later are hot-widened in-place by reconcileMeter.
 func loadAnnotationWhitelist(ctx context.Context, cfg *rest.Config) {
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
@@ -304,38 +312,30 @@ func loadAnnotationWhitelist(ctx context.Context, cfg *rest.Config) {
 	setupLog.Info("Annotation cache projection configured", "keys", len(keys))
 }
 
-func volumeSnapshotsServed(cfg *rest.Config) bool {
+func discoverOptionalAPIs(cfg *rest.Config) (vsServed, gwServed bool) {
 	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
+		return false, false
+	}
+	hasKind := func(gv, kind string) bool {
+		resList, err := dc.ServerResourcesForGroupVersion(gv)
+		if err != nil || resList == nil {
+			return false
+		}
+		for i := range resList.APIResources {
+			if res := &resList.APIResources[i]; res.Kind == kind && !strings.Contains(res.Name, "/") {
+				return true
+			}
+		}
 		return false
 	}
-	resList, err := dc.ServerResourcesForGroupVersion(metering.VolumeSnapshotAPIVersion)
-	if err != nil || resList == nil {
+	vsServed = hasKind(metering.VolumeSnapshotAPIVersion, "VolumeSnapshot")
+	if !vsServed {
 		setupLog.Info("VolumeSnapshot API not served; VolumeSnapshot metering disabled")
-		return false
 	}
-	for i := range resList.APIResources {
-		if res := &resList.APIResources[i]; res.Kind == "VolumeSnapshot" && !strings.Contains(res.Name, "/") {
-			return true
-		}
-	}
-	return false
-}
-
-func gatewaysServed(cfg *rest.Config) bool {
-	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
-	if err != nil {
-		return false
-	}
-	resList, err := dc.ServerResourcesForGroupVersion(metering.GatewayAPIVersion)
-	if err != nil || resList == nil {
+	gwServed = hasKind(metering.GatewayAPIVersion, "Gateway")
+	if !gwServed {
 		setupLog.Info("Gateway API not served; Gateway metering disabled")
-		return false
 	}
-	for i := range resList.APIResources {
-		if res := &resList.APIResources[i]; res.Kind == "Gateway" && !strings.Contains(res.Name, "/") {
-			return true
-		}
-	}
-	return false
+	return vsServed, gwServed
 }

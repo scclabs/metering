@@ -16,7 +16,7 @@ helm install metering oci://ghcr.io/scclabs/charts/metering \
 helm install metering ./charts/metering --namespace metering-system --create-namespace
 ```
 
-> 建议使用 `metering-system` 作为发布 Namespace：它属于内置受保护 Namespace，且导出 Sink 的凭据 Secret 只能放在控制器所在 Namespace。
+> 建议使用 `metering-system` 作为发布 Namespace：它属于内置受保护 Namespace，且导出 Sink 的凭据与 TLS Secret 只能放在控制器所在 Namespace 并携带标签 `metering.scclabs.dev/export-secret: "true"`。
 
 验证安装：
 
@@ -36,12 +36,12 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 
 - Namespace `ns` 归属分片 `fnv1a64(ns) % shards`，同一租户的全部资源始终由同一分片计量；对于单 Namespace 承载数十万 Pod 的超大租户，可通过 `sharding.subshardNamespaces`（`--subshard-namespaces`，支持逗号分隔列表或 `"*"`）启用对象级子分片（`fnv1a64(ns/kind/name) % shards`），将该租户资源跨全部分片均匀打散；
 - `Node` 按其 `tenantNamespaceLabel` 指向的 Namespace 归属分片；
-- 每个分片使用独立的选主租约 `metering.scclabs.dev-shard-<i>`，并在 `ResourceMeter.status.shards[]` 中维护各自的 `settledWindowEnd` 与统计；
-- 调整分片数时，各分片在停机前先刷写检查点再释放租约，新拓扑从 `settledWindowEnd` 接续，不重复也不遗漏。
+- 每个分片使用独立的选主租约 `metering.scclabs.dev-shard-<i>`（并把高频 `settledWindowEnd` 水位线写入该专属 Lease 注解，避免多分片同时更新 `ResourceMeter.status` 产生 409 冲突）；
+- 调整分片数时，各分片在停机前先刷写检查点与待发导出（或落盘溢出 WAL）再释放租约，新拓扑从 `settledWindowEnd` 接续；缩容后的孤立高分片账本由 `shard=0` 自动接管 GC。
 
 ## Helm Chart 参数（`charts/metering/values.yaml`）
 
-下表与 `values.yaml` 一一对应（由 `make verify-consistency` 校验）。
+下表与 `values.yaml` 一一对应（由 `make verify-consistency` 双向校验键与默认值）。
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
@@ -66,10 +66,15 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `manager.export.allowCIDRs` | `[]` | `--export-allow-cidrs`，SSRF 防护下显式放行的私网网段（如集群内 MinIO） |
 | `manager.export.batchSize` | `5000` | `--export-batch-size`，单个导出微批的最大记录数 |
 | `manager.export.flushInterval` | `2s` | `--export-flush-interval`，未满批次的最长刷出延迟 |
-| `manager.export.spillover.enabled` | `false` | 启用本地导出溢出 WAL（`--export-spill-dir` / `--export-spill-max-bytes`） |
+| `manager.export.spillover.enabled` | `false` | 启用本地导出溢出 WAL（`--export-spill-dir` / `--export-spill-max-bytes`，两阶段 `PeekOldest`/`Ack`） |
 | `manager.export.spillover.path` | `/var/lib/metering/spill` | 溢出 WAL 容器挂载目录 |
 | `manager.export.spillover.maxBytes` | `1073741824` | 溢出 WAL 最大磁盘字节数（默认 1GiB） |
-| `manager.export.spillover.sizeLimit` | `1Gi` | 溢出 WAL `emptyDir` 容量上限 |
+| `manager.export.spillover.sizeLimit` | `1Gi` | 未启用持久化时溢出 WAL `emptyDir` 容量上限 |
+| `manager.export.spillover.persistence.enabled` | `false` | 使用 PVC 持久化溢出 WAL（Deployment 创建 `<release>-spill` PVC；分片 StatefulSet 使用 `volumeClaimTemplates`），防止 Pod 重启丢失 `StreamOnly` 溢出数据 |
+| `manager.export.spillover.persistence.existingClaim` | `""` | 溢出 WAL 使用已有 PVC |
+| `manager.export.spillover.persistence.storageClassName` | `""` | 溢出 WAL 存储类 |
+| `manager.export.spillover.persistence.accessModes` | `[ReadWriteOnce]` | 溢出 WAL 访问模式 |
+| `manager.export.spillover.persistence.size` | `2Gi` | 溢出 WAL PVC 容量 |
 | `manager.export.fileRoot.enabled` | `false` | 启用 File Sink 沙箱根目录（`--export-file-root`）；关闭时所有 File Sink 被拒绝 |
 | `manager.export.fileRoot.path` | `/var/lib/metering/export` | 导出卷在容器内的挂载路径（即 `--export-file-root`） |
 | `manager.export.fileRoot.emptyDir.sizeLimit` | `1Gi` | 未启用持久化时使用的 `emptyDir` 容量上限 |
@@ -84,7 +89,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `manager.extraEnv` | `[]` | 额外环境变量（`POD_NAMESPACE`、`POD_NAME` 始终注入） |
 | `manager.healthProbe.port` | `8081` | `/healthz`、`/readyz` 端口 |
 | `manager.podSecurityContext` | `runAsNonRoot: true`，`seccompProfile: RuntimeDefault` | Pod 安全上下文（`runAsNonRoot` 强制为 `true`） |
-| `manager.securityContext` | `seccompProfile: RuntimeDefault` | 容器安全上下文；合并到不可移除基线之上：`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`runAsNonRoot: true`、`capabilities.drop: [ALL]` |
+| `manager.securityContext` | `seccompProfile: RuntimeDefault` | 容器安全上下文；合并到不可移除基线之上：`privileged: false`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`runAsNonRoot: true`、`capabilities.drop: [ALL]`（并清除 `capabilities.add`） |
 | `manager.resources` | requests `10m`/`64Mi`，limits `500m`/`256Mi` | 资源配额 |
 | `manager.affinity` | `{}` | 亲和性 |
 | `manager.nodeSelector` | `{}` | 节点选择器 |
@@ -92,7 +97,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `manager.strategy` | `{}` | Deployment 更新策略（分片 StatefulSet 忽略） |
 | `manager.priorityClassName` | `""` | 优先级类 |
 | `manager.topologySpreadConstraints` | `[]` | 拓扑分布约束 |
-| `manager.terminationGracePeriodSeconds` | `30` | 优雅停机时长，需覆盖停机前的检查点刷写 |
+| `manager.terminationGracePeriodSeconds` | `45` | 优雅停机时长，需覆盖检查点刷写（12s）、导出排空/溢出落盘（10s）与 Sink 关闭 |
 | `manager.labels` | `{}` | Deployment / StatefulSet 额外标签 |
 | `manager.annotations` | `{}` | Deployment / StatefulSet 额外注解 |
 | `manager.pod.labels` | `{}` | Pod 额外标签 |
@@ -120,7 +125,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `metrics.port` | `8443` | 指标端口（容器端口名 `https`/`http`） |
 | `metrics.secure` | `true` | HTTPS + TokenReview/SubjectAccessReview 鉴权；`false` 为纯 HTTP |
 | `metrics.tls.existingSecret` | `""` | 已有 `kubernetes.io/tls` Secret（`tls.crt`/`tls.key`），挂载为指标服务证书并传入 `--metrics-cert-path`；为空时使用 controller-runtime 自签证书 |
-| `metrics.tls.caCertKey` | `ca.crt` | `existingSecret` 中供 ServiceMonitor 校验服务端的 CA 键；无 `existingSecret` 时 ServiceMonitor 使用 `insecureSkipVerify` |
+| `metrics.tls.caCertKey` | `ca.crt` | `existingSecret` 中供 ServiceMonitor 校验服务端的 CA 键；无 `existingSecret` 时 ServiceMonitor 使用 `insecureSkipVerify`（安装时 `NOTES.txt` 会打印安全提示） |
 | `prometheus.enabled` | `false` | 创建 `ServiceMonitor`（Bearer Token + CA，不使用客户端私钥） |
 | `prometheus.labels` | `{}` | ServiceMonitor 标签 |
 | `prometheus.annotations` | `{}` | ServiceMonitor 注解 |
@@ -133,31 +138,31 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 | `podDisruptionBudget.minAvailable` | `1` | 最少可用 |
 | `podDisruptionBudget.maxUnavailable` | `null` | 设置后优先于 `minAvailable` |
 | `podDisruptionBudget.unhealthyPodEvictionPolicy` | `""` | `IfHealthyBudget` 或 `AlwaysAllow`（空为集群默认） |
-| `admissionPolicy.enabled` | `true` | 部署保护账本的 `ValidatingAdmissionPolicy` 与 Binding（K8s 1.30+） |
+| `admissionPolicy.enabled` | `true` | 部署保护账本与 Node 租户标签的 `ValidatingAdmissionPolicy` 与 Binding（K8s 1.30+） |
 | `admissionPolicy.failurePolicy` | `Fail` | 失败策略 |
 | `admissionPolicy.validationActions` | `[Deny]` | 校验动作 |
 | `admissionPolicy.exemptUsers` | `[]` | 豁免用户 |
 | `admissionPolicy.exemptGroups` | `[system:masters]` | 豁免用户组 |
-| `admissionPolicy.namespaceSelector` | `{}` | 限定 Binding 生效的 Namespace |
+| `admissionPolicy.namespaceSelector` | `{}` | 限定账本防篡改 Binding 生效的 Namespace |
 | `grafana.dashboard.enabled` | `false` | 创建 Grafana Dashboard ConfigMap（内容同 `examples/dashboards/metering-overview.json`） |
 | `grafana.dashboard.namespace` | `""` | ConfigMap 所在 Namespace |
 | `grafana.dashboard.labels` | `{}` | Sidecar 发现标签，如 `{grafana_dashboard: "1"}`；默认不设置 |
 | `grafana.dashboard.annotations` | `{}` | ConfigMap 注解 |
 | `networkPolicy.enabled` | `false` | 创建入口与出口 NetworkPolicy |
 | `networkPolicy.metrics.namespaceSelector` | `matchLabels: {metrics: enabled}` | 允许抓取指标的来源 Namespace |
-| `networkPolicy.apiServer.cidrs` | `[]` | API Server 地址段；为空时允许访问任意目的地的 `ports`（建议生产环境显式填写 `kubernetes` Endpoints IP 以严格锁死出口） |
+| `networkPolicy.apiServer.cidrs` | `[]` | API Server 地址段；为空时允许访问任意目的地的 `ports`（安装时 `NOTES.txt` 会打印安全提示） |
 | `networkPolicy.apiServer.ports` | `[443, 6443]` | API Server 端口 |
 | `networkPolicy.egress.dns` | kube-system / `k8s-app: kube-dns` | DNS 出口（53 UDP/TCP）的 `namespaceSelector` 与 `podSelector` |
-| `networkPolicy.egress.extraRules` | `[]` | 导出目的地（Webhook / S3）的额外出口规则 |
+| `networkPolicy.egress.extraRules` | `[]` | 导出目的地（Webhook / S3 / OTLP / Kafka）的额外出口规则 |
 
 已移除的参数：`rbac.namespaced`（控制器始终使用 ClusterRole + 发布 Namespace 内的 Secret Role）、`certManager.*`（改用 `metrics.tls.existingSecret`）。
 
 ## Kustomize / 清单部署
 
-[`dist/install.yaml`](../dist/install.yaml) 由 `config/default` 生成，包含 CRD、RBAC（ClusterRole + `metering-system` 内的 Secret Role）、控制器 Deployment、指标 Service 与 `ValidatingAdmissionPolicy`：
+[`dist/install.yaml`](../dist/install.yaml) 由 `config/default` 生成，包含 CRD、RBAC（ClusterRole + `metering-system` 内的 Secret Role）、控制器 Deployment（指向发布镜像而非 `controller:latest`）、指标 Service 与集群级 `ValidatingAdmissionPolicy`（不包含错误 `namespace` 字段）：
 
 ```bash
-make build-installer IMG=ghcr.io/scclabs/metering:latest
+make build-installer IMG=ghcr.io/scclabs/metering:0.7.0
 kubectl apply -f dist/install.yaml
 ```
 
@@ -165,8 +170,10 @@ kubectl apply -f dist/install.yaml
 
 ```bash
 make install
-make deploy IMG=ghcr.io/scclabs/metering:latest
+make deploy IMG=ghcr.io/scclabs/metering:0.7.0
 ```
+
+> **Kustomize 与 Helm 的 RBAC 差异说明**：Helm Chart 默认仅开启核心计量权限，将 `rbac.features.snapshots`/`gatewayApi`/`podMetrics` 与辅助 ClusterRole（`rbac.helpers.enabled`）默认设为 `false`；Kustomize 的 `config/rbac/role.yaml` 包含全部内置控制器 RBAC 规则（用于生成与按需裁剪 Chart 模板），生产环境优先推荐通过 Helm `rbac.features.*` 按需裁剪最小权限。
 
 可选组件在 [`config/default/kustomization.yaml`](../config/default/kustomization.yaml) 中取消注释启用：`../prometheus`（ServiceMonitor）、`../network-policy`（入口与出口 NetworkPolicy）以及 `metrics_tls_patch.yaml`（从 Secret `metrics-server-cert` 挂载指标证书）。
 
@@ -213,32 +220,36 @@ make deploy IMG=ghcr.io/scclabs/metering:latest
 
 ## 安全模型
 
-- **最小权限 RBAC**：ClusterRole 仅包含资源只读（get/list/watch）、账本读写与事件写入；不包含 `secrets`。Secret 读取由发布 Namespace 内的 `Role`（仅 `get`）授予，Sink 凭据因此只能来自控制器 Namespace，且仅接受 `Opaque` 类型 Secret（拒绝 `kubernetes.io/tls`、`kubernetes.io/service-account-token` 等系统凭据）。可选计量类型的读权限可通过 `rbac.features.*` 裁剪；`VolumeSnapshot` 与 `Gateway` 权限默认关闭。
-- **Secret 非缓存读取**：控制器对 `Secret`、`ResourceUsage`、`ResourceUsageSummary` 禁用 Informer 缓存，Secret 以 30s TTL 的进程内缓存按需读取，不 Watch 全集群 Secret。
-- **出口 SSRF 防护**：Webhook / S3 / OTLP / Kafka Sink 默认强制 TLS/HTTPS（未开启 `--export-allow-insecure-http` 时同时拒绝明文 HTTP 与明文 Kafka）；拨号时校验解析出的实际 IP 并为每个 Kafka Broker 动态绑定 SNI，拒绝回环、链路本地（云元数据）、私网、CGNAT 与保留网段，可通过 `--export-allow-cidrs` 显式放行；Webhook / OTLP 请求头受 CRD CEL 与运行时一致黑名单约束。
-- **File Sink 与溢出 WAL 沙箱**：File Sink 仅在设置 `--export-file-root` 时可用，所有路径经 `os.Root` 解析，拒绝绝对路径、`..` 与越界符号链接，且错误消息脱敏宿主机路径；溢出 WAL 拒绝符号链接目录并以 `0700`/`0600` 最小权限落盘；所有 CSV 输出（CLI 与导出 Sink）统一防御公式注入（`SEC-01`）。
-- **账本防篡改**：CRD CEL 保证账本 `spec` 不可变、`status` 单调且封账后冻结；默认开启的 `ValidatingAdmissionPolicy` 仅允许控制器 ServiceAccount 与豁免主体写入或删除账本。
-- **容器加固**：非 root、只读根文件系统、禁止提权、丢弃全部 capabilities，且无法通过 values 关闭。
-- **NetworkPolicy**：启用后入口仅允许被选中 Namespace 抓取指标；出口仅允许 DNS、API Server 与 `networkPolicy.egress.extraRules` 中声明的导出目的地。
+- **最小权限 RBAC 与显式 Secret 授权**：ClusterRole 仅包含资源只读（get/list/watch）、账本读写与事件写入；绝不包含 `secrets`。Secret 读取由发布 Namespace 内的 `Role`（仅 `get`）授予，且所有导出凭据/CA/mTLS Secret **必须**显式打标 `metering.scclabs.dev/export-secret: "true"`（可选 `metering.scclabs.dev/allowed-meters` / `allowed-hosts` 注解防 Confused-Deputy），凭据仅接受 `Opaque`（CA/mTLS 接受 `Opaque` 或 `kubernetes.io/tls`）。**注意**：拥有 `ResourceMeter` 写权限等价于可引用带授权标签的导出凭据，请仅授予平台管理员。
+- **Secret 非缓存与动态轮转**：控制器对 `Secret`、`ResourceUsage`、`ResourceUsageSummary` 禁用 Informer 缓存；Secret 以 30s TTL（`singleflight` 去重）在导出热路径动态解析，支持无重启密钥轮换与 S3 STS 无静态密钥认证（`webIdentity`）。
+- **自定义 CA / mTLS 与出口 SSRF 防护**：Webhook / S3 / OTLP / Kafka Sink 均支持 `caSecretRef` 私有 CA 与 `tlsSecretRef` 双向 TLS；未开启 `--export-allow-insecure-http` 时同时拒绝明文 HTTP 与明文 Kafka；拨号时校验解析出的实际 IP 并为每个 Kafka Broker 动态绑定 SNI，拒绝回环、链路本地（云元数据）、私网、CGNAT 与保留网段，可通过 `--export-allow-cidrs` 显式放行；Webhook HMAC 签名绑定 `X-Metering-Timestamp` 防重放；Webhook / OTLP 请求头受 CRD CEL、运行时与文档三端一致黑名单约束。
+- **File Sink 与两阶段溢出 WAL 沙箱**：File Sink 仅在设置 `--export-file-root` 时可用，所有路径经 `os.Root` 解析，拒绝绝对路径、`..` 与越界符号链接，且错误消息脱敏宿主机路径；溢出 WAL 拒绝符号链接目录并以 `0700`/`0600` 最小权限落盘，采用 `PeekOldest`/`Ack` 两阶段确认与持久化 `Done` 状态；所有 CSV 输出（CLI 与导出 Sink）统一防御公式注入（含 Unicode 空白与 UTF-8 BOM）。
+- **跨作用域隔离与账本防篡改**：`WorkloadResolver` 强制校验属主与被计量资源同 Namespace，拒绝集群级对象注入租户维度；CRD CEL 保证账本 `spec` 不可变、`status` 单调且封账后全字段冻结；默认开启的两条 `ValidatingAdmissionPolicy` 保护账本不可篡改，并阻止 `system:nodes` 修改节点 `metering.scclabs.dev/tenant-namespace` 标签。
+- **容器加固**：`privileged: false`、非 root、只读根文件系统、禁止提权、清除 `capabilities.add` 并丢弃全部 capabilities，且无法通过 values 关闭。
+- **NetworkPolicy**：启用后入口仅允许被选中 Namespace 抓取指标；出口仅允许 DNS、API Server 与 `networkPolicy.egress.extraRules` 中声明的导出目的地（`apiServer.cidrs` 为空时 `NOTES.txt` 会提示安全告警）。
 - **指标端点**：默认 HTTPS + TokenReview/SubjectAccessReview；ServiceMonitor 使用 ServiceAccount Bearer Token 与 CA 校验，不分发客户端私钥。
 
 ## `kubectl-metering` CLI
 
-`kubectl-metering` 是面向租户自助查询与平台批量导出的 `kubectl` 插件，仅依赖 `client-go` REST 分页接口。
+`kubectl-metering` 是面向租户自助查询、批量导出与平台运维审计的 `kubectl` 插件，基于 `client-go` REST 分页接口、纯标准库 `pkg/exporter` 与 `pkg/metering` 构建（不链接 `controller-runtime`、`prometheus`、`franz-go` 或服务端 Sink），支持常规版（内置 Apache Parquet 流式导出）与极简版（`-tags noparquet` 剔除 Parquet 依赖）：
 
 ```bash
+# 标准版（含 Parquet 导出）
 make build-cli
 install -m 0755 bin/kubectl-metering /usr/local/bin/kubectl-metering
+
+# 极简版（-tags noparquet，无第三方压缩/Parquet 依赖）
+make build-cli-minimal
 ```
 
-全局参数：`--kubeconfig`、`--context`。
+全局参数（可放在子命令之前或之后）：`--kubeconfig`、`--context`。
 
-通用筛选参数（`query`/`summary` 与 `export` 共用）：
+通用筛选参数（`query`/`summary`、`export` 与 `audit` 共用）：
 
 - `-n` / `--namespace`、`-A` / `--all-namespaces`
 - `--meter`：按策略筛选
 - `--workload`：按根负载筛选（`<name>` 或 `<kind>/<name>`）
-- `--kind`：资源类型（`Pod`、`pvc`、`vs`、`svc`、`gw`、`node`、`quota` 等别名）
+- `--kind`：资源类型（全子命令统一支持 `Pod`/`po`、`pvc`、`vs`、`svc`、`gw`、`node`/`no`、`quota`/`rq` 等全部 7 类资源别名）
 - `--cluster`：按来源集群筛选
 - `--from` / `--to`：窗口重叠范围（RFC3339、`now` 或相对时长 `1h`、`24h`、`7d`、`2w`）
 - `--source`：`usage`（默认，`ResourceUsage`）或 `summary`（`ResourceUsageSummary`）
@@ -249,12 +260,20 @@ install -m 0755 bin/kubectl-metering /usr/local/bin/kubectl-metering
 kubectl metering query -A --from 24h
 kubectl metering summary -A --source summary --closed-only --group-by dimension:team,kind
 
-# 导出（--format json|jsonl|cloudevents|focus|parquet|csv；parquet 支持 --compression zstd|snappy|gzip|none）
+# 流式导出：
+#   --format json|jsonl|cloudevents|focus|parquet|csv|csv-wide
+#   其中 csv 为与 S3/File Sink 完全同构的 18 列无损展开长表（RFC3339 + 整数 quantity_seconds）；
+#   csv-wide 为与 "query -o csv" 对齐的人类可读宽表（Core·h / GiB·h）；
+#   parquet 支持 --compression zstd|snappy|gzip|none
 kubectl metering export -A --from 7d --closed-only --format jsonl > usage.jsonl
 kubectl metering export -A --from 7d --closed-only --format parquet --compression zstd > usage.parquet
-kubectl metering export -n team-a --source summary --format csv > team-a.csv
+kubectl metering export -n team-a --format csv > team-a-lossless.csv
+kubectl metering export -n team-a --source summary --format csv-wide > team-a-wide.csv
 
-# 运维诊断与审计（status / explain / audit）
+# 运维诊断与审计（status / explain / audit）：
+#   status --check-export 使用 PartialObjectMetadataList 统计 Usage + Summary 导出积压
+#   explain 完整解析 WorkloadResolver 溯源、DRA ResourceClaim、loadBalancerClass 与 Node 租户归属
+#   audit 校验窗口缺口、跨时长策略重叠、导出积压与 int64 饱和（支持 --max-tracked-resources）
 kubectl metering status --check-export
 kubectl metering explain pod/train-0 -n team-a
 kubectl metering audit -A --from 24h
@@ -262,7 +281,7 @@ kubectl metering audit -A --from 24h
 
 ## Prometheus 指标
 
-启用 `metrics.enabled=true` 后，`/metrics` 暴露以下指标。用量指标直接由内存计量引擎在抓取时推算，无需等待封账；独立 Pod 归并为 `workload_kind="Pod", workload_name="_standalone"` 以控制基数。
+启用 `metrics.enabled=true` 后，`/metrics` 暴露以下指标。用量指标直接由 32 分桶内存计量引擎在抓取时惰性推算并按脱敏后的标签键饱和聚合，无需等待封账；无属主的独立资源统一归并为 `workload_name="_standalone"` 以控制基数，扩展资源基数上限（32 键）按 Meter 隔离。
 
 | 指标 | 类型 | 说明 |
 |---|---|---|
@@ -274,7 +293,7 @@ kubectl metering audit -A --from 24h
 | `metering_usage_extended_seconds_total` | Counter | 扩展资源单位·秒（`resource` 标签区分） |
 | `metering_windows_sealed_total` | Counter | 已封账窗口数 |
 | `metering_tracked_resources` | Gauge | 当前被计量的活跃资源数 |
-| `metering_deleted_buffer_evictions_total` | Counter | 删除事件墓碑环形缓冲区满时的淘汰次数（`resource_kind`） |
+| `metering_deleted_buffer_evictions_total` | Counter | 删除事件墓碑缓冲区满时的淘汰次数（`resource_kind`） |
 | `metering_metric_cardinality_overflow_total` | Counter | Prometheus 标签基数达上限折叠至 `_overflow` 的次数（`type`） |
 | `metering_records_expired_total` | Counter | TTL 到期删除的账本数 |
 | `metering_export_total` | Counter | 导出结果计数（`sink`、`result`） |
@@ -287,7 +306,7 @@ kubectl metering audit -A --from 24h
 | `metering_reconcile_duration_seconds` | Histogram | 调谐耗时 |
 | `metering_usage_saturated_total` | Counter | 饱和钳制（防 `int64` 溢出）次数 |
 | `metering_rollup_cardinality_overflow_total` | Counter | Rollup 维度分组超限折叠至 `_overflow` 桶的次数 |
-| `metering_export_spill_dropped_total` | Counter | 本地导出溢出 WAL 达到磁盘上限丢弃的记录/段数 |
+| `metering_export_spill_dropped_total` | Counter | 本地导出溢出 WAL 达到磁盘上限丢弃的记录数 |
 | `metering_export_spill_bytes` | Gauge | 本地导出溢出 WAL 当前占用的磁盘字节数 |
 | `metering_window_manifests_total` | Counter | 窗口封账对账回执（Window Manifest）投递计数（`sink`、`result`） |
 | `metering_dryrun_estimated_records_total` | Counter | `spec.dryRun=true` 策略预演模式估算的封账记录数 |
@@ -295,4 +314,4 @@ kubectl metering audit -A --from 24h
 | `metering_shard_top_namespace_ratio` | Gauge | 本分片最大单个 Namespace 占总槽位比例（0~1） |
 | `metering_shard_seal_lag_seconds` | Gauge | 本分片 `settledWindowEnd` 相对当前 UTC 时间的延迟秒数 |
 
-Chart 的 `PrometheusRule`（`prometheus.rules.enabled=true`）内置告警：`MeteringSealStalled`、`MeteringExportFailures`、`MeteringExportDropped`、`MeteringExportQueueBacklog`、`MeteringUsageSaturated`、`MeteringReconcileErrors`。Grafana 看板见 [`examples/dashboards/metering-overview.json`](../examples/dashboards/metering-overview.json)。
+Chart 的 `PrometheusRule`（`prometheus.rules.enabled=true`）内置 11 条核心运维告警：`MeteringSealStalled`、`MeteringExportFailures`、`MeteringExportDropped`、`MeteringExportQueueBacklog`、`MeteringUsageSaturated`、`MeteringReconcileErrors`、`MeteringExportSpillDropped`、`MeteringShardSealLag`、`MeteringDeletedBufferEvictions`、`MeteringWindowManifestFailures`、`MeteringCardinalityOverflow`。Grafana 看板见 [`examples/dashboards/metering-overview.json`](../examples/dashboards/metering-overview.json)。

@@ -20,7 +20,7 @@ spec:
           usePathStyle: true
           compression: gzip
           secretRef:
-            name: metering-s3-credentials
+            name: metering-s3-credentials   # must be labeled metering.scclabs.dev/export-secret=true in controller NS
     includeSummaries: true
   rollup:
     enabled: true

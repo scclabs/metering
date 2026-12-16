@@ -26,6 +26,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -39,9 +42,7 @@ const (
 	// ContentTypeCSV is the MIME type for CSV payloads.
 	ContentTypeCSV = "text/csv; charset=utf-8"
 
-	parquetExtension = ".parquet"
-	csvExtension     = ".csv"
-	unitByteSeconds  = "byte-seconds"
+	unitByteSeconds = "byte-seconds"
 )
 
 // ParquetEncoderFunc encodes ExportRecords into a Parquet byte slice using compression.
@@ -58,6 +59,14 @@ func RegisterParquetEncoder(fn ParquetEncoderFunc) {
 	parquetEncMu.Lock()
 	parquetEnc = fn
 	parquetEncMu.Unlock()
+}
+
+// HasParquetEncoder reports whether a Parquet encoder plugin has been registered in this binary.
+func HasParquetEncoder() bool {
+	parquetEncMu.RLock()
+	ok := parquetEnc != nil
+	parquetEncMu.RUnlock()
+	return ok
 }
 
 // EncodeParquet serializes ExportRecords via the registered Parquet plugin.
@@ -94,66 +103,77 @@ type FlattenedRow struct {
 	ExportedAtMS    int64
 }
 
-type usageEntry struct {
-	name string
-	unit string
-	qty  int64
+// UsageMetricEntry represents a single non-zero resource quantity inside an ExportRecord.
+type UsageMetricEntry struct {
+	Name string
+	Unit string
+	Qty  int64
+}
+
+// AppendUsageEntries appends all non-zero resource quantities of rec to dst in deterministic order.
+func AppendUsageEntries(dst []UsageMetricEntry, rec ExportRecord) []UsageMetricEntry {
+	if rec.Usage.CPUMilliCoreSeconds > 0 {
+		dst = append(dst, UsageMetricEntry{
+			Name: "cpu", Unit: "millicore-seconds", Qty: rec.Usage.CPUMilliCoreSeconds,
+		})
+	}
+	if rec.Usage.MemoryByteSeconds > 0 {
+		dst = append(dst, UsageMetricEntry{
+			Name: "memory", Unit: unitByteSeconds, Qty: rec.Usage.MemoryByteSeconds,
+		})
+	}
+	if rec.Usage.EphemeralStorageByteSeconds > 0 {
+		dst = append(dst, UsageMetricEntry{
+			Name: "ephemeral-storage", Unit: unitByteSeconds, Qty: rec.Usage.EphemeralStorageByteSeconds,
+		})
+	}
+	if rec.Usage.StorageByteSeconds > 0 {
+		dst = append(dst, UsageMetricEntry{
+			Name: "storage", Unit: unitByteSeconds, Qty: rec.Usage.StorageByteSeconds,
+		})
+	}
+	if rec.Usage.SnapshotStorageByteSeconds > 0 {
+		dst = append(dst, UsageMetricEntry{
+			Name: "snapshot-storage", Unit: unitByteSeconds, Qty: rec.Usage.SnapshotStorageByteSeconds,
+		})
+	}
+	if len(rec.Usage.ExtendedSeconds) > 0 {
+		var stack [8]string
+		keys := stack[:0]
+		for k, q := range rec.Usage.ExtendedSeconds {
+			if q > 0 {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			dst = append(dst, UsageMetricEntry{Name: k, Unit: "unit-seconds", Qty: rec.Usage.ExtendedSeconds[k]})
+		}
+	}
+	return dst
 }
 
 // BuildFlattenedRows flattens one ExportRecord into one FlattenedRow per non-zero resource quantity.
 func BuildFlattenedRows(rec ExportRecord) []FlattenedRow {
-	var entries []usageEntry
-	if rec.Usage.CPUMilliCoreSeconds > 0 {
-		entries = append(entries, usageEntry{
-			name: "cpu", unit: "millicore-seconds", qty: rec.Usage.CPUMilliCoreSeconds,
-		})
-	}
-	if rec.Usage.MemoryByteSeconds > 0 {
-		entries = append(entries, usageEntry{
-			name: "memory", unit: unitByteSeconds, qty: rec.Usage.MemoryByteSeconds,
-		})
-	}
-	if rec.Usage.EphemeralStorageByteSeconds > 0 {
-		entries = append(entries, usageEntry{
-			name: "ephemeral-storage", unit: unitByteSeconds, qty: rec.Usage.EphemeralStorageByteSeconds,
-		})
-	}
-	if rec.Usage.StorageByteSeconds > 0 {
-		entries = append(entries, usageEntry{
-			name: "storage", unit: unitByteSeconds, qty: rec.Usage.StorageByteSeconds,
-		})
-	}
-	if rec.Usage.SnapshotStorageByteSeconds > 0 {
-		entries = append(entries, usageEntry{
-			name: "snapshot-storage", unit: unitByteSeconds, qty: rec.Usage.SnapshotStorageByteSeconds,
-		})
-	}
-	if len(rec.Usage.ExtendedSeconds) > 0 {
-		keys := make([]string, 0, len(rec.Usage.ExtendedSeconds))
-		for k := range rec.Usage.ExtendedSeconds {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			if q := rec.Usage.ExtendedSeconds[k]; q > 0 {
-				entries = append(entries, usageEntry{name: k, unit: "unit-seconds", qty: q})
-			}
-		}
-	}
+	var stack [8]UsageMetricEntry
+	entries := AppendUsageEntries(stack[:0], rec)
 	if len(entries) == 0 {
 		return nil
 	}
 
 	dimsJSON := "{}"
 	if len(rec.Dimensions) > 0 {
-		dimsJSON = string(appendStringMapJSON(nil, rec.Dimensions))
+		dimsJSON = string(AppendStringMapJSON(nil, rec.Dimensions))
 	}
 
 	out := make([]FlattenedRow, 0, len(entries))
 	wsMS := rec.WindowStart.UTC().UnixMilli()
 	weMS := rec.WindowEnd.UTC().UnixMilli()
-	expMS := rec.ExportedAt.UTC().UnixMilli()
-	cluster := effectiveClusterName(rec)
+	var expMS int64
+	if !rec.ExportedAt.IsZero() {
+		expMS = rec.ExportedAt.UTC().UnixMilli()
+	}
+	cluster := EffectiveClusterName(rec)
 	for _, e := range entries {
 		out = append(out, FlattenedRow{
 			RecordType:      rec.RecordType,
@@ -168,9 +188,9 @@ func BuildFlattenedRows(rec ExportRecord) []FlattenedRow {
 			ResourceName:    rec.ResourceRef.Name,
 			WorkloadKind:    rec.WorkloadRef.Kind,
 			WorkloadName:    rec.WorkloadRef.Name,
-			ResourceNameKey: e.name,
-			Unit:            e.unit,
-			QuantitySeconds: e.qty,
+			ResourceNameKey: e.Name,
+			Unit:            e.Unit,
+			QuantitySeconds: e.Qty,
 			ActiveSeconds:   rec.ActiveSeconds,
 			DimensionsJSON:  dimsJSON,
 			ExportedAtMS:    expMS,
@@ -179,19 +199,32 @@ func BuildFlattenedRows(rec ExportRecord) []FlattenedRow {
 	return out
 }
 
-// EscapeCSVCell defends against spreadsheet formula injection (CSV injection / SEC-01) by prefixing
-// a single quote to cells starting with '=', '+', '-', '@', TAB, CR, LF, or leading whitespace
-// followed by a formula trigger character.
+// EscapeCSVCell defends against spreadsheet formula injection (CSV injection / SEC-01 / VULN-05)
+// by prefixing a single quote to cells starting with '=', '+', '-', '@', TAB, CR, LF, or leading
+// ASCII/Unicode whitespace (including \v, \f, NBSP) or UTF-8 BOM (\ufeff) followed by a formula trigger.
 func EscapeCSVCell(s string) string {
 	if s == "" {
 		return s
 	}
-	if strings.ContainsRune("=+-@\t\r\n", rune(s[0])) {
-		return "'" + s
+	b0 := s[0]
+	if b0 < utf8.RuneSelf {
+		switch b0 {
+		case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f':
+			return "'" + s
+		case ' ':
+			// fall through to whitespace scan
+		default:
+			return s
+		}
 	}
-	trimmed := strings.TrimLeft(s, " \t\r\n")
-	if trimmed != "" && strings.ContainsRune("=+-@", rune(trimmed[0])) {
-		return "'" + s
+	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
+		return r == '\ufeff' || unicode.IsSpace(r)
+	})
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
 	}
 	return s
 }
@@ -225,41 +258,129 @@ func (s *SafeCSVWriter) Flush() error {
 	return s.w.Error()
 }
 
-var flattenedCSVHeader = []string{
+// FlattenedCSVHeader lists the canonical 18-column lossless long CSV schema shared by S3/File sinks
+// and `kubectl-metering export --format csv`.
+var FlattenedCSVHeader = []string{
 	"record_type", "record_uid", "cluster_name", "meter_ref", "namespace", "record_name",
 	"window_start", "window_end", "resource_kind", "resource_name", "workload_kind", "workload_name",
 	"resource_name_key", "unit", "quantity_seconds", "active_seconds", "dimensions_json", "exported_at",
 }
 
-// EncodeCSV serializes ExportRecords as RFC 4180 CSV with one flattened usage row per resource
-// and mandatory EscapeCSVCell protection on every field (SEC-01).
-func EncodeCSV(recs []ExportRecord) ([]byte, error) {
-	rows := make([]FlattenedRow, 0, len(recs)*2)
-	for _, rec := range recs {
-		rows = append(rows, BuildFlattenedRows(rec)...)
+// CSVStreamWriter streams ExportRecords row-by-row in the canonical flattened lossless RFC 4180 CSV
+// schema (RFC3339 timestamps, integer quantity_seconds, formula-injection protection) in O(1) memory.
+// Header writing is deferred until the first non-zero row is emitted unless WriteHeader is called explicitly.
+type CSVStreamWriter struct {
+	sw          *SafeCSVWriter
+	headerWrote bool
+	rowsWritten int
+	entries     []UsageMetricEntry
+	dimsScratch []byte
+	row         [18]string
+}
+
+// NewCSVStreamWriter creates a streaming CSV writer over w.
+func NewCSVStreamWriter(w io.Writer) *CSVStreamWriter {
+	return &CSVStreamWriter{
+		sw:      NewSafeCSVWriter(w),
+		entries: make([]UsageMetricEntry, 0, 8),
 	}
-	if len(rows) == 0 {
-		return nil, nil
+}
+
+// WriteHeader explicitly writes the CSV header if it has not been written yet.
+func (c *CSVStreamWriter) WriteHeader() error {
+	if c.headerWrote {
+		return nil
 	}
-	var buf bytes.Buffer
-	w := NewSafeCSVWriter(&buf)
-	if err := w.Write(flattenedCSVHeader); err != nil {
-		return nil, err
+	if err := c.sw.Write(FlattenedCSVHeader); err != nil {
+		return err
 	}
-	for _, r := range rows {
-		line := []string{
-			r.RecordType, r.RecordUID, r.ClusterName, r.MeterRef, r.Namespace, r.RecordName,
-			strconv.FormatInt(r.WindowStartMS, 10), strconv.FormatInt(r.WindowEndMS, 10),
-			r.ResourceKind, r.ResourceName, r.WorkloadKind, r.WorkloadName,
-			r.ResourceNameKey, r.Unit, strconv.FormatInt(r.QuantitySeconds, 10),
-			strconv.FormatInt(r.ActiveSeconds, 10), r.DimensionsJSON, strconv.FormatInt(r.ExportedAtMS, 10),
+	c.headerWrote = true
+	return nil
+}
+
+// WriteRecord flattens rec and writes one CSV row per non-zero resource quantity.
+func (c *CSVStreamWriter) WriteRecord(rec ExportRecord) error {
+	c.entries = AppendUsageEntries(c.entries[:0], rec)
+	if len(c.entries) == 0 {
+		return nil
+	}
+	if !c.headerWrote {
+		if err := c.WriteHeader(); err != nil {
+			return err
 		}
-		if err := w.Write(line); err != nil {
+	}
+	dimsJSON := "{}"
+	if len(rec.Dimensions) > 0 {
+		c.dimsScratch = AppendStringMapJSON(c.dimsScratch[:0], rec.Dimensions)
+		dimsJSON = string(c.dimsScratch)
+	}
+	ws := formatCSVTime(rec.WindowStart)
+	we := formatCSVTime(rec.WindowEnd)
+	exp := formatCSVTime(rec.ExportedAt)
+	cluster := EffectiveClusterName(rec)
+	activeStr := strconv.FormatInt(rec.ActiveSeconds, 10)
+
+	c.row[0] = rec.RecordType
+	c.row[1] = rec.UID
+	c.row[2] = cluster
+	c.row[3] = rec.MeterRef
+	c.row[4] = rec.Namespace
+	c.row[5] = rec.Name
+	c.row[6] = ws
+	c.row[7] = we
+	c.row[8] = rec.ResourceRef.Kind
+	c.row[9] = rec.ResourceRef.Name
+	c.row[10] = rec.WorkloadRef.Kind
+	c.row[11] = rec.WorkloadRef.Name
+	c.row[15] = activeStr
+	c.row[16] = dimsJSON
+	c.row[17] = exp
+
+	for _, e := range c.entries {
+		c.row[12] = e.Name
+		c.row[13] = e.Unit
+		c.row[14] = strconv.FormatInt(e.Qty, 10)
+		if err := c.sw.Write(c.row[:]); err != nil {
+			return err
+		}
+		c.rowsWritten++
+	}
+	return nil
+}
+
+// RowsWritten returns the number of data rows emitted (excluding header).
+func (c *CSVStreamWriter) RowsWritten() int { return c.rowsWritten }
+
+// Flush flushes buffered CSV output.
+func (c *CSVStreamWriter) Flush() error {
+	if err := c.sw.Flush(); err != nil {
+		return fmt.Errorf("flush csv: %w", err)
+	}
+	return nil
+}
+
+func formatCSVTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// EncodeCSV serializes ExportRecords as RFC 4180 CSV in the canonical flattened lossless schema
+// with mandatory EscapeCSVCell protection on every field (SEC-01 / VULN-05).
+func EncodeCSV(recs []ExportRecord) ([]byte, error) {
+	var buf bytes.Buffer
+	sw := NewCSVStreamWriter(&buf)
+	for i := range recs {
+		if err := sw.WriteRecord(recs[i]); err != nil {
 			return nil, err
 		}
 	}
-	if err := w.Flush(); err != nil {
-		return nil, fmt.Errorf("flush csv: %w", err)
+	if sw.RowsWritten() == 0 {
+		return nil, nil
+	}
+	if err := sw.Flush(); err != nil {
+		return nil, err
 	}
 	return buf.Bytes(), nil
 }

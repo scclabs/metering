@@ -30,6 +30,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
@@ -51,6 +52,8 @@ const (
 	flagFrom      = "--from"
 	flagFormat    = "--format"
 	flagGroupBy   = "--group-by"
+	testResData   = "data"
+	testBadYAML   = "yaml"
 )
 
 func TestPaginationStreamsAllPagesWithServerSideSelector(t *testing.T) {
@@ -143,7 +146,7 @@ func TestNamespaceScopingAndClientSideFallback(t *testing.T) {
 
 func storageFixture() usageFixture {
 	return usageFixture{
-		ns: testNSAlpha, name: "dataset", meter: testMeter, kind: testKindPVC, resName: "data",
+		ns: testNSAlpha, name: "dataset", meter: testMeter, kind: testKindPVC, resName: testResData,
 		wlKind: "StatefulSet", wlName: "db", closed: true, active: 7200,
 		usage: meteringv1alpha1.UsageQuantities{
 			CPUMilliCoreSeconds:         7_200_000,
@@ -180,9 +183,9 @@ func TestQueryAndExportCSVShareColumnsAndStorageMath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query csv: %v", err)
 	}
-	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv-wide")
 	if err != nil {
-		t.Fatalf("export csv: %v", err)
+		t.Fatalf("export csv-wide: %v", err)
 	}
 	q, e := readCSV(t, queryOut), readCSV(t, exportOut)
 	if len(q) != 1 || len(e) != 1 {
@@ -200,8 +203,22 @@ func TestQueryAndExportCSVShareColumnsAndStorageMath(t *testing.T) {
 	if _, ok := q[0]["activeHours"]; ok {
 		t.Errorf("activeHours must only appear when grouping by kind")
 	}
-	if e[0]["records"] != "1" || e[0]["resourceName"] != "data" || e[0]["dimensions"] != "{}" {
+	if e[0]["records"] != "1" || e[0]["resourceName"] != testResData || e[0]["dimensions"] != "{}" {
 		t.Errorf("export row = %v", e[0])
+	}
+
+	// Canonical --format csv emits flattened lossless long rows matching S3/File sinks.
+	flatOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	if err != nil {
+		t.Fatalf("export csv (canonical flattened): %v", err)
+	}
+	flat := readCSV(t, flatOut)
+	if len(flat) != 6 {
+		t.Fatalf("expected 6 flattened lossless rows, got %d:\n%s", len(flat), flatOut)
+	}
+	if flat[0]["resource_name_key"] != "cpu" || flat[0]["quantity_seconds"] != "7200000" ||
+		flat[0]["unit"] != "millicore-seconds" || flat[0]["resource_name"] != testResData {
+		t.Errorf("unexpected flattened csv first row: %v", flat[0])
 	}
 
 	tableOut, err := runCLI(t, opts, testCmdQuery, flagGroupBy, "kind")
@@ -272,13 +289,21 @@ func TestCSVFormulaInjectionEscaped(t *testing.T) {
 	evil.wlKind = "@evil"
 	opts := newTestServer(t, &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{evil.build()}})
 
-	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	exportOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv-wide")
 	if err != nil {
-		t.Fatalf("export: %v", err)
+		t.Fatalf("export csv-wide: %v", err)
 	}
 	row := readCSV(t, exportOut)[0]
 	if row["workloadName"] != "'"+evil.wlName || row["workloadKind"] != "'@evil" {
-		t.Fatalf("export csv not escaped: %v", row)
+		t.Fatalf("export csv-wide not escaped: %v", row)
+	}
+	flatOut, err := runCLI(t, opts, testCmdExport, flagFormat, "csv")
+	if err != nil {
+		t.Fatalf("export csv: %v", err)
+	}
+	flatRow := readCSV(t, flatOut)[0]
+	if flatRow["workload_name"] != "'"+evil.wlName || flatRow["workload_kind"] != "'@evil" {
+		t.Fatalf("export csv not escaped: %v", flatRow)
 	}
 	queryOut, err := runCLI(t, opts, testCmdQuery, "-o", "csv")
 	if err != nil {
@@ -486,7 +511,7 @@ func TestFlagParsingAndDispatch(t *testing.T) {
 		{"bogus"},
 		{"help", "bogus"},
 		{testCmdQuery, "-n", testNSAlpha, "-A"},
-		{testCmdQuery, "-o", "yaml"},
+		{testCmdQuery, "-o", testBadYAML},
 		{testCmdQuery, "--source", "pod"},
 		{testCmdQuery, flagGroupBy, "unknown"},
 		{testCmdQuery, flagGroupBy, "dimension:"},
@@ -497,10 +522,52 @@ func TestFlagParsingAndDispatch(t *testing.T) {
 		{testCmdQuery, "stray-arg"},
 		{testCmdExport, flagFormat, "avro"},
 		{testCmdExport, flagFormat},
+		{testCmdExport, "--compression", "lz4"},
+		{"status", "-o", testBadYAML},
+		{"explain", "pod/x", "-o", testBadYAML},
+		{"audit", "-o", testBadYAML},
 	} {
 		if _, err := runCLI(t, opts, args...); err == nil {
 			t.Errorf("args %v: expected error", args)
 		}
+	}
+}
+
+func TestGlobalFlagsBeforeSubcommandAndKindAliases(t *testing.T) {
+	srv := &fakeAPIServer{usages: []meteringv1alpha1.ResourceUsage{
+		usageFixture{ns: testNSAlpha, name: "gw-1", meter: testMeter, kind: "Gateway", resName: "edge"}.build(),
+		usageFixture{ns: testNSAlpha, name: "rq-1", meter: testMeter, kind: "ResourceQuota", resName: "q"}.build(),
+	}}
+	baseOpts := newTestServer(t, srv)
+	var gotKC, gotCtx string
+	origLoad := baseOpts.LoadConfig
+	baseOpts.LoadConfig = func(kc, ctxName string) (*rest.Config, string, error) {
+		gotKC, gotCtx = kc, ctxName
+		return origLoad(kc, ctxName)
+	}
+
+	out, err := runCLI(t, baseOpts, "--kubeconfig", "/tmp/kc.yaml", "--context", "prod-ctx",
+		testCmdExport, "--kind", "gw", "--format", "jsonl")
+	if err != nil {
+		t.Fatalf("export with pre-subcommand globals and --kind gw: %v", err)
+	}
+	if gotKC != "/tmp/kc.yaml" || gotCtx != "prod-ctx" {
+		t.Fatalf("pre-subcommand global flags were lost: kubeconfig=%q context=%q", gotKC, gotCtx)
+	}
+	if !strings.Contains(out, `"name":"gw-1"`) || strings.Contains(out, `"name":"rq-1"`) {
+		t.Fatalf("unexpected --kind gw filter output:\n%s", out)
+	}
+	req := srv.requestLog()[0]
+	if got := req.Query().Get("labelSelector"); !strings.Contains(got, "metering.scclabs.dev/resource-kind=Gateway") {
+		t.Fatalf("expected Gateway server-side labelSelector, got %q", got)
+	}
+
+	out, err = runCLI(t, baseOpts, testCmdExport, "--kind", "rq", "--format", "jsonl")
+	if err != nil {
+		t.Fatalf("export --kind rq: %v", err)
+	}
+	if !strings.Contains(out, `"name":"rq-1"`) || strings.Contains(out, `"name":"gw-1"`) {
+		t.Fatalf("unexpected --kind rq filter output:\n%s", out)
 	}
 }
 

@@ -25,8 +25,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
@@ -149,11 +147,7 @@ func isCleanDNSSegment(s string) bool {
 }
 
 func appendSanitizedPart(b *strings.Builder, s string) {
-	appendSanitizedPartMax(b, s, len(s))
-}
-
-func appendSanitizedPartMax(b *strings.Builder, s string, limit int) {
-	if s == "" || limit <= 0 {
+	if s == "" {
 		return
 	}
 	startLen := b.Len()
@@ -161,9 +155,8 @@ func appendSanitizedPartMax(b *strings.Builder, s string, limit int) {
 		b.WriteByte('-')
 	}
 	before := b.Len()
-	appendSanitizedDNSLimit(b, s, limit)
+	appendSanitizedDNS(b, s)
 	if b.Len() == before && startLen > 0 {
-		// Nothing written; trim trailing '-' by rebuilding only when empty.
 		cur := b.String()
 		b.Reset()
 		b.WriteString(cur[:startLen])
@@ -171,33 +164,26 @@ func appendSanitizedPartMax(b *strings.Builder, s string, limit int) {
 }
 
 func appendSanitizedDNS(b *strings.Builder, s string) {
-	appendSanitizedDNSLimit(b, s, len(s))
-}
-
-func appendSanitizedDNSLimit(b *strings.Builder, s string, limit int) {
-	lastDash := false
+	pendingDash := false
 	written := 0
-	for i := 0; i < len(s) && written < limit; i++ {
+	for i := range len(s) {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
 		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			if pendingDash && written > 0 {
+				b.WriteByte('-')
+				written++
+			}
+			pendingDash = false
 			b.WriteByte(c)
-			lastDash = false
 			written++
 			continue
 		}
-		if !lastDash && written > 0 {
-			b.WriteByte('-')
-			lastDash = true
-			written++
+		if written > 0 {
+			pendingDash = true
 		}
-	}
-	if lastDash {
-		cur := b.String()
-		b.Reset()
-		b.WriteString(strings.TrimRight(cur, "-"))
 	}
 }
 
@@ -273,17 +259,6 @@ func AddUsage(dst *meteringv1alpha1.UsageQuantities, src meteringv1alpha1.UsageQ
 		}
 		dst.ExtendedSeconds[k] = satAdd(dst.ExtendedSeconds[k], v)
 	}
-}
-
-func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(corev1.ResourceList, len(in))
-	for k, v := range in {
-		out[k] = v.DeepCopy()
-	}
-	return out
 }
 
 func isASCIIAlnum(r rune) bool {

@@ -4,21 +4,25 @@
 {{- $export := $mgr.export | default dict }}
 {{- $fileRoot := $export.fileRoot | default dict }}
 {{- $spill := $export.spillover | default dict }}
+{{- $spillPersistence := $spill.persistence | default dict }}
 {{- $peak := $mgr.peakUsageObservation | default dict }}
 {{- $persistence := $fileRoot.persistence | default dict }}
 {{- $kubeAPI := $mgr.kubeAPI | default dict }}
 {{- $log := $mgr.log | default dict }}
 {{- $healthPort := ($mgr.healthProbe | default dict).port | default 8081 }}
 {{- $metricsPort := $metrics.port | default 8443 }}
+{{- $metricsSecure := ne $metrics.secure false }}
 {{- $shards := int (include "metering.shards" .) }}
 {{- $sharded := gt $shards 1 }}
 {{- $subshardNS := (.Values.sharding | default dict).subshardNamespaces | default "" }}
-{{- $mountCerts := and $metrics.enabled $metrics.secure $tls.existingSecret }}
+{{- $mountCerts := and $metrics.enabled $metricsSecure $tls.existingSecret }}
 {{- if or (not (hasKey $mgr "enabled")) ($mgr.enabled) }}
-{{- /* Non-removable container security baseline. mergo ignores `false` overrides, so booleans are set explicitly. */}}
+{{- /* Non-removable container security baseline. mergo ignores `false` overrides, so booleans are set explicitly (AUTH-05). */}}
 {{- $ctx := mustMergeOverwrite (dict) (deepCopy ($mgr.securityContext | default dict)) (dict "runAsNonRoot" true "readOnlyRootFilesystem" true) }}
 {{- $_ := set $ctx "allowPrivilegeEscalation" false }}
+{{- $_ := set $ctx "privileged" false }}
 {{- $caps := deepCopy ($ctx.capabilities | default dict) }}
+{{- $_ := unset $caps "add" }}
 {{- $_ := set $caps "drop" (list "ALL") }}
 {{- $_ := set $ctx "capabilities" $caps }}
 {{- $podCtx := mustMergeOverwrite (dict) (deepCopy ($mgr.podSecurityContext | default dict)) (dict "runAsNonRoot" true) }}
@@ -32,7 +36,13 @@
 {{- end }}
 {{- if $spill.enabled }}
 {{- $mounts = append $mounts (dict "name" "export-spill" "mountPath" $spillPath) }}
+{{- if and $spillPersistence.enabled $spillPersistence.existingClaim }}
+{{- $volumes = append $volumes (dict "name" "export-spill" "persistentVolumeClaim" (dict "claimName" $spillPersistence.existingClaim)) }}
+{{- else if and $spillPersistence.enabled (not $sharded) }}
+{{- $volumes = append $volumes (dict "name" "export-spill" "persistentVolumeClaim" (dict "claimName" (include "metering.resourceName" (dict "suffix" "spill" "context" $)))) }}
+{{- else if not $spillPersistence.enabled }}
 {{- $volumes = append $volumes (dict "name" "export-spill" "emptyDir" (pick $spill "sizeLimit")) }}
+{{- end }}
 {{- end }}
 {{- if $fileRoot.enabled }}
 {{- $mounts = append $mounts (dict "name" "export-data" "mountPath" $exportPath) }}
@@ -126,7 +136,7 @@ spec:
         args:
         {{- if $metrics.enabled }}
         - {{ printf "--metrics-bind-address=:%v" $metricsPort | quote }}
-        - {{ printf "--metrics-secure=%t" (ne $metrics.secure false) | quote }}
+        - {{ printf "--metrics-secure=%t" $metricsSecure | quote }}
         {{- if $mountCerts }}
         - {{ printf "--metrics-cert-path=%s" (include "metering.metricsCertPath" .) | quote }}
         {{- end }}
@@ -204,7 +214,7 @@ spec:
           protocol: TCP
         {{- if $metrics.enabled }}
         - containerPort: {{ $metricsPort }}
-          name: {{ if ne $metrics.secure false }}https{{ else }}http{{ end }}
+          name: {{ if $metricsSecure }}https{{ else }}http{{ end }}
           protocol: TCP
         {{- end }}
         livenessProbe:
@@ -241,8 +251,11 @@ spec:
       {{- else }}
       volumes: []
       {{- end }}
-  {{- if and $sharded $fileRoot.enabled $persistence.enabled (not $persistence.existingClaim) }}
+  {{- $needExportVCT := and $sharded $fileRoot.enabled $persistence.enabled (not $persistence.existingClaim) }}
+  {{- $needSpillVCT := and $sharded $spill.enabled $spillPersistence.enabled (not $spillPersistence.existingClaim) }}
+  {{- if or $needExportVCT $needSpillVCT }}
   volumeClaimTemplates:
+  {{- if $needExportVCT }}
   - metadata:
       name: export-data
     spec:
@@ -254,5 +267,19 @@ spec:
       resources:
         requests:
           storage: {{ $persistence.size | default "10Gi" }}
+  {{- end }}
+  {{- if $needSpillVCT }}
+  - metadata:
+      name: export-spill
+    spec:
+      accessModes:
+        {{- toYaml ($spillPersistence.accessModes | default (list "ReadWriteOnce")) | nindent 8 }}
+      {{- with $spillPersistence.storageClassName }}
+      storageClassName: {{ . | quote }}
+      {{- end }}
+      resources:
+        requests:
+          storage: {{ $spillPersistence.size | default "2Gi" }}
+  {{- end }}
   {{- end }}
 {{- end }}

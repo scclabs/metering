@@ -47,6 +47,14 @@ const (
 	DefaultExportMaxHoldPeriod   = 24 * time.Hour
 	DefaultRollupWindowDuration  = 24 * time.Hour
 	DefaultRollupRetentionPeriod = 720 * time.Hour
+
+	// LabelExportSecret must be set to "true" on any Secret in the controller Namespace
+	// referenced by a ResourceMeter export sink (credential, CA, or mTLS Secret).
+	LabelExportSecret = "metering.scclabs.dev/export-secret"
+	// AnnotationAllowedMeters optionally restricts a Secret to a comma-separated list of ResourceMeter names.
+	AnnotationAllowedMeters = "metering.scclabs.dev/allowed-meters"
+	// AnnotationAllowedHosts optionally restricts a Secret to a comma-separated list of sink hostnames.
+	AnnotationAllowedHosts = "metering.scclabs.dev/allowed-hosts"
 )
 
 // AllMeteredResourceKinds is the canonical list of every MeteredResourceKind supported by the API.
@@ -243,20 +251,36 @@ type WebhookSinkSpec struct {
 
 	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
 	// Credential, framing, routing and cloud-metadata headers (Authorization, Proxy-Authorization,
-	// Cookie, Host, Forwarded, X-Real-IP, X-Forwarded-*, Metadata*, X-Amz-*, X-Aws-*, X-Google-*,
-	// Content-Type, Content-Encoding, Transfer-Encoding, X-Metering-Signature) are rejected.
+	// Cookie, Set-Cookie, Host, Forwarded, X-Real-IP, True-Client-IP, CF-Connecting-IP,
+	// X-Original-URL, X-Rewrite-URL, X-Forwarded-*, Proxy-*, Metadata*, X-Amz-*, X-Aws-*,
+	// X-Google-*, X-Azure-*, Content-Length, Content-Type, Content-Encoding, Content-MD5,
+	// Accept-Encoding, Transfer-Encoding, Connection, Upgrade, TE, X-Metering-Signature,
+	// X-Metering-Timestamp) are rejected.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
-	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-') && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.trim().lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-metering-timestamp', 'forwarded', 'x-real-ip', 'true-client-ip', 'cf-connecting-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-') && !k.trim().lowerAscii().startsWith('proxy-') && !k.trim().lowerAscii().startsWith('metadata') && !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-') && !k.trim().lowerAscii().startsWith('x-google-') && !k.trim().lowerAscii().startsWith('x-azure-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
 	Headers map[string]string `json:"headers,omitempty"`
 
-	// SecretRef optionally references a Secret (in the controller Namespace) providing
-	// the bearerToken and/or hmacSecret keys.
+	// SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing bearerToken and/or hmacSecret keys.
+	// When hmacSecret is set, requests include X-Metering-Timestamp (Unix seconds) and
+	// X-Metering-Signature: sha256=<hex(HMAC-SHA256(hmacSecret, "<timestamp>.<raw-body>"))>.
 	// +optional
 	SecretRef *SecretRef `json:"secretRef,omitempty"`
 
-	// Timeout overrides the HTTP request timeout.
+	// CASecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
 	// +optional
+	CASecretRef *SecretRef `json:"caSecretRef,omitempty"`
+
+	// TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+	// +optional
+	TLSSecretRef *SecretRef `json:"tlsSecretRef,omitempty"`
+
+	// Timeout overrides the HTTP request timeout (must be > 0s and <= 5m).
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('5m')",message="timeout must be greater than 0s and at most 5m"
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 
 	// InsecureSkipVerify skips TLS certificate verification when true.
@@ -264,10 +288,42 @@ type WebhookSinkSpec struct {
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 }
 
+// S3WebIdentitySpec configures keyless S3 authentication via AWS STS AssumeRoleWithWebIdentity
+// using a Kubernetes projected ServiceAccount JWT mounted under /var/run/secrets/.
+type S3WebIdentitySpec struct {
+	// RoleARN is the IAM Role ARN to assume via STS AssumeRoleWithWebIdentity.
+	// +required
+	// +kubebuilder:validation:MinLength=20
+	// +kubebuilder:validation:MaxLength=2048
+	RoleARN string `json:"roleARN"`
+
+	// TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
+	// Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self == '' || (self.startsWith('/var/run/secrets/') && !self.split('/').exists(p, p == '..'))",message="tokenFile must be inside /var/run/secrets/ without '..'"
+	TokenFile string `json:"tokenFile,omitempty"`
+
+	// STSEndpoint optionally overrides the STS endpoint URL (defaults to https://sts.<region>.amazonaws.com).
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self == '' || self.startsWith('https://') || self.startsWith('http://')",message="stsEndpoint must use https:// (or explicitly allowed http://)"
+	STSEndpoint string `json:"stsEndpoint,omitempty"`
+
+	// RoleSessionName optionally sets the STS session name (defaults to "metering-exporter").
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	RoleSessionName string `json:"roleSessionName,omitempty"`
+}
+
 // S3SinkSpec configures S3-compatible object storage export for sealed usage records.
+// +kubebuilder:validation:XValidation:rule="(has(self.secretRef) ? 1 : 0) + (has(self.webIdentity) ? 1 : 0) == 1",message="s3 sink must configure exactly one of secretRef or webIdentity"
+// +kubebuilder:validation:XValidation:rule="!has(self.compression) || self.compression in ['none', 'gzip'] || (has(self.format) && self.format == 'parquet')",message="zstd and snappy compression on s3 sink require format: parquet"
 type S3SinkSpec struct {
 	// Endpoint is the optional custom S3 endpoint URL (for example MinIO or Ceph RGW).
 	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self == '' || self.startsWith('https://') || self.startsWith('http://')",message="endpoint must use https:// (or explicitly allowed http://)"
 	Endpoint string `json:"endpoint,omitempty"`
 
 	// Region specifies the AWS/S3 region used for SigV4 signing.
@@ -276,6 +332,8 @@ type S3SinkSpec struct {
 
 	// Bucket is the destination S3 bucket name.
 	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
 	Bucket string `json:"bucket"`
 
 	// Prefix is an optional key prefix prepended to exported object keys.
@@ -286,35 +344,58 @@ type S3SinkSpec struct {
 	// +optional
 	UsePathStyle bool `json:"usePathStyle,omitempty"`
 
-	// Format selects the payload serialization format (json, cloudevents, or focus).
+	// Format selects the payload serialization format (json, cloudevents, focus, parquet, or csv).
 	// +optional
 	// +kubebuilder:default="json"
 	Format ExportFormat `json:"format,omitempty"`
 
-	// SecretRef references a Secret (in the controller Namespace) providing the
-	// accessKeyId, secretAccessKey, and optional sessionToken keys.
-	// +required
-	SecretRef SecretRef `json:"secretRef"`
+	// SecretRef references an Opaque Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing accessKeyId, secretAccessKey,
+	// and optional sessionToken keys. Mutually exclusive with webIdentity.
+	// +optional
+	SecretRef *SecretRef `json:"secretRef,omitempty"`
 
-	// Compression selects the object payload compression (none or gzip; defaults to none).
-	// gzip-compressed objects use a ".gz" key suffix and Content-Encoding: gzip.
+	// WebIdentity configures keyless STS AssumeRoleWithWebIdentity authentication for S3.
+	// Mutually exclusive with secretRef.
+	// +optional
+	WebIdentity *S3WebIdentitySpec `json:"webIdentity,omitempty"`
+
+	// CASecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+	// +optional
+	CASecretRef *SecretRef `json:"caSecretRef,omitempty"`
+
+	// TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+	// +optional
+	TLSSecretRef *SecretRef `json:"tlsSecretRef,omitempty"`
+
+	// Compression selects the object payload compression (none, gzip, zstd, or snappy;
+	// zstd and snappy are supported only with format: parquet).
 	// +optional
 	// +kubebuilder:default="none"
 	Compression ExportCompression `json:"compression,omitempty"`
 
-	// Timeout overrides the S3 HTTP PUT timeout.
+	// Timeout overrides the S3 HTTP PUT timeout (must be > 0s and <= 5m).
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('5m')",message="timeout must be greater than 0s and at most 5m"
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// InsecureSkipVerify skips TLS certificate verification when true (testing only; prefer caSecretRef).
+	// +optional
+	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 }
 
 // FileSinkSpec configures local directory export for sealed usage records.
 // The sink is disabled unless the controller runs with --export-file-root; Directory is
 // resolved inside that root through an os.Root sandbox.
+// +kubebuilder:validation:XValidation:rule="!has(self.compression) || self.compression in ['none', 'gzip'] || (has(self.format) && self.format == 'parquet')",message="zstd and snappy compression on file sink require format: parquet"
 type FileSinkSpec struct {
 	// Directory is the relative sub-directory under --export-file-root where partitioned files are written.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="!self.startsWith('/') && !self.split('/').exists(p, p == '..')",message="directory must be a relative path without '..'"
 	Directory string `json:"directory"`
 
 	// Format selects the payload serialization format (json, cloudevents, focus, parquet, or csv).
@@ -322,7 +403,8 @@ type FileSinkSpec struct {
 	// +kubebuilder:default="json"
 	Format ExportFormat `json:"format,omitempty"`
 
-	// Compression selects optional payload compression (none, gzip, zstd, snappy).
+	// Compression selects optional payload compression (none, gzip, zstd, snappy;
+	// zstd and snappy are supported only with format: parquet).
 	// +optional
 	// +kubebuilder:default="none"
 	Compression ExportCompression `json:"compression,omitempty"`
@@ -339,12 +421,23 @@ type OTLPSinkSpec struct {
 	// Headers specifies additional static, non-sensitive HTTP headers sent with each request.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
-	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'forwarded', 'x-real-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.lowerAscii().startsWith('x-forwarded-') && !k.lowerAscii().startsWith('metadata') && !k.lowerAscii().startsWith('x-amz-') && !k.lowerAscii().startsWith('x-aws-') && !k.lowerAscii().startsWith('x-google-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k.trim().lowerAscii() in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'x-metering-signature', 'x-metering-timestamp', 'forwarded', 'x-real-ip', 'true-client-ip', 'cf-connecting-ip', 'x-original-url', 'x-rewrite-url', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te', 'content-type', 'content-encoding', 'content-md5', 'accept-encoding']) && !k.trim().lowerAscii().startsWith('x-forwarded-') && !k.trim().lowerAscii().startsWith('proxy-') && !k.trim().lowerAscii().startsWith('metadata') && !k.trim().lowerAscii().startsWith('x-amz-') && !k.trim().lowerAscii().startsWith('x-aws-') && !k.trim().lowerAscii().startsWith('x-google-') && !k.trim().lowerAscii().startsWith('x-azure-'))",message="headers must not set credential, framing, routing, or cloud metadata headers"
 	Headers map[string]string `json:"headers,omitempty"`
 
-	// SecretRef optionally references a Secret (in the controller Namespace) providing bearerToken.
+	// SecretRef optionally references an Opaque Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing bearerToken.
 	// +optional
 	SecretRef *SecretRef `json:"secretRef,omitempty"`
+
+	// CASecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
+	// +optional
+	CASecretRef *SecretRef `json:"caSecretRef,omitempty"`
+
+	// TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+	// +optional
+	TLSSecretRef *SecretRef `json:"tlsSecretRef,omitempty"`
 
 	// Compression selects HTTP request body compression (none or gzip; defaults to gzip).
 	// +optional
@@ -352,8 +445,9 @@ type OTLPSinkSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self in ['none', 'gzip']",message="otlp compression must be none or gzip"
 	Compression ExportCompression `json:"compression,omitempty"`
 
-	// Timeout overrides the HTTP request timeout.
+	// Timeout overrides the HTTP request timeout (must be > 0s and <= 5m).
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('5m')",message="timeout must be greater than 0s and at most 5m"
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 
 	// InsecureSkipVerify skips TLS certificate verification when true.
@@ -410,12 +504,24 @@ type KafkaSinkSpec struct {
 	// +kubebuilder:default="NONE"
 	SASLMechanism KafkaSASLMechanism `json:"saslMechanism,omitempty"`
 
-	// SecretRef references a Secret (in the controller Namespace) providing saslUsername and saslPassword.
+	// SecretRef references an Opaque Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing saslUsername and saslPassword.
 	// +optional
 	SecretRef *SecretRef `json:"secretRef,omitempty"`
 
-	// Timeout overrides the Kafka produce timeout.
+	// CASecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing a PEM CA bundle under key "ca.crt".
 	// +optional
+	CASecretRef *SecretRef `json:"caSecretRef,omitempty"`
+
+	// TLSSecretRef optionally references a Secret (in the controller Namespace, labeled
+	// metering.scclabs.dev/export-secret=true) providing mTLS client certificate "tls.crt" and "tls.key".
+	// +optional
+	TLSSecretRef *SecretRef `json:"tlsSecretRef,omitempty"`
+
+	// Timeout overrides the Kafka produce timeout (must be > 0s and <= 5m).
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('5m')",message="timeout must be greater than 0s and at most 5m"
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 }
 
@@ -433,6 +539,7 @@ type NamedExportSinkSpec struct {
 	// When empty, the sink receives ResourceUsage records (plus ResourceUsageSummary when includeSummaries is true).
 	// +optional
 	// +kubebuilder:validation:MaxItems=2
+	// +kubebuilder:validation:XValidation:rule="self.all(r, r in ['ResourceUsage', 'ResourceUsageSummary'])",message="recordTypes entries must be ResourceUsage or ResourceUsageSummary"
 	RecordTypes []string `json:"recordTypes,omitempty"`
 
 	// Webhook configures an HTTP webhook export sink.
@@ -520,6 +627,23 @@ func (e *ExportSpec) HasSinks() bool {
 	return e.Webhook != nil || e.S3 != nil || e.File != nil || e.OTLP != nil || e.Kafka != nil || len(e.Sinks) > 0
 }
 
+// ExportsSummaries reports whether sealed ResourceUsageSummary records should be exported
+// (either via includeSummaries: true or via any named sink selecting ResourceUsageSummary).
+func (e *ExportSpec) ExportsSummaries() bool {
+	if !e.HasSinks() {
+		return false
+	}
+	if e.IncludeSummaries {
+		return true
+	}
+	for i := range e.Sinks {
+		if slices.Contains(e.Sinks[i].RecordTypes, "ResourceUsageSummary") {
+			return true
+		}
+	}
+	return false
+}
+
 // NormalizedSinks returns the unified list of named export sinks, normalizing legacy top-level
 // single-sink fields (webhook, s3, file, otlp, kafka) into NamedExportSinkSpec entries before sinks[].
 func (e *ExportSpec) NormalizedSinks() []NamedExportSinkSpec {
@@ -586,7 +710,7 @@ type RollupSpec struct {
 	// the ResourceMeter windowDuration and between 1m and 720h.
 	// +optional
 	// +kubebuilder:default="24h"
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('720h')",message="rollup.windowDuration must be between 1m and 720h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('720h') && duration(self).getMilliseconds() % 1000 == 0",message="rollup.windowDuration must be whole seconds between 1m and 720h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 
 	// GroupBy defines the keys used to group sealed windows inside each tenant Namespace
@@ -651,42 +775,51 @@ func (r *RollupSpec) EffectiveRetentionPeriod() time.Duration {
 type DimensionExtractorSpec struct {
 	// NamespaceLabels lists label keys copied from the tenant Namespace.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	NamespaceLabels []string `json:"namespaceLabels,omitempty"`
 
 	// NamespaceAnnotations lists annotation keys copied from the tenant Namespace.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	NamespaceAnnotations []string `json:"namespaceAnnotations,omitempty"`
 
 	// ResourceLabels lists label keys copied from the metered resource
 	// (overrides NamespaceLabels on key collision).
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	ResourceLabels []string `json:"resourceLabels,omitempty"`
 
 	// ResourceAnnotations lists annotation keys copied from the metered resource.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	ResourceAnnotations []string `json:"resourceAnnotations,omitempty"`
 
 	// NodeLabels lists label keys copied from the scheduled Node of a Pod or a metered Node
 	// (for example, node.kubernetes.io/instance-type or nvidia.com/gpu.product).
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	NodeLabels []string `json:"nodeLabels,omitempty"`
 
 	// WorkloadLabels lists label keys copied from the resolved root workload object.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	WorkloadLabels []string `json:"workloadLabels,omitempty"`
 
 	// WorkloadAnnotations lists annotation keys copied from the resolved root workload object.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	WorkloadAnnotations []string `json:"workloadAnnotations,omitempty"`
 
 	// BuiltinFields lists built-in Kubernetes resource fields to extract as dimensions
 	// (supported values: priorityClassName, runtimeClassName, qosClass, nodeName,
 	// schedulerName, serviceAccountName, topologyZone, topologyRegion, instanceType, arch, draDeviceClasses).
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	BuiltinFields []string `json:"builtinFields,omitempty"`
 
 	// KeyAliases renames extracted dimension keys (map[sourceKey]targetKey) before storing in status.dimensions.
 	// +optional
+	// +kubebuilder:validation:MaxProperties=64
 	KeyAliases map[string]string `json:"keyAliases,omitempty"`
 }
 
@@ -743,7 +876,7 @@ type ResourceMeterSpec struct {
 	// 24h evenly so bucket boundaries are globally aligned to UTC midnight.
 	// +optional
 	// +kubebuilder:default="1h"
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h')",message="windowDuration must be between 1m and 24h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h') && duration(self).getMilliseconds() % 1000 == 0",message="windowDuration must be whole seconds between 1m and 24h"
 	// +kubebuilder:validation:XValidation:rule="duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds() == 0",message="windowDuration must evenly divide 24h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 

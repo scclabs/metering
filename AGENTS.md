@@ -7,7 +7,7 @@
 `Metering`（`scclabs/metering`）是一个以 **Kubernetes Namespace 为租户基础**、面向**通用 Workload**（原生、开源、自定义 CRD）的资源计量算子，基于**请求申请量（requests）**进行确定性无损计量（**只计量、不参与计费定价**）：
 - **计算资源**：CPU（毫核·秒）、Memory（字节·秒）、EphemeralStorage（字节·秒）及任意扩展设备资源（如 `nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca`、DRA 设备等单位·秒）
 - **存储资源**：已绑定（`Bound`）PersistentVolumeClaims、VolumeSnapshot（字节·秒）
-- **平台资源**：LoadBalancer Service、租户独占 Node、ResourceQuota
+- **平台资源**：LoadBalancer Service、Gateway API Gateway、租户独占 Node、ResourceQuota
 
 ## 项目结构
 
@@ -20,13 +20,15 @@ cmd/
   main.go                         # 控制器 Manager 入口（参数见 docs/deployment.md）
   kubectl-metering/main.go        # kubectl-metering CLI 入口
 internal/controller/              # ResourceMeter 事件驱动计量、封账落盘、导出重试与 TTL 清理
-internal/consistency/             # 代码 / 文档 / Chart / CRD 一致性门禁测试（make verify-consistency）
-pkg/metering/                     # 槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、选择器、维度与饱和算术（零 controller-runtime / prometheus 依赖）
+internal/consistency/             # 16 项代码 / 文档 / Chart / CRD 一致性门禁测试（make verify-consistency）
+pkg/metering/                     # 32 分桶槽位计量引擎、配额提取、UTC 窗口、ownerReferences 溯源、选择器、维度与饱和算术（零 controller-runtime / prometheus 依赖）
 pkg/metering/prommetrics/         # 惰性实时 Prometheus 用量采集器与控制器监控指标
-pkg/exporter/                     # 纯 Go 标准库导出核心：零反射 JSON/CloudEvents/FOCUS/CSV 格式、Webhook/S3/File/OTLP Sink、WAL 与出口安全策略
-pkg/exporter/parquet/             # 可选 Parquet 列式编码独立子包
+pkg/exporter/                     # 100% 纯 Go 标准库导出核心（零第三方 / K8s 依赖）：零反射 JSON/CloudEvents/FOCUS/流式无损 CSV 与 WindowManifest
+pkg/exporter/k8s/                 # ResourceUsage / ResourceUsageSummary -> ExportRecord 轻量 K8s 适配层
+pkg/exporter/sinks/               # 服务端投递运行时：Webhook/S3(SigV4 + WebIdentity STS)/File(os.Root)/OTLP、两阶段 Peek/Ack WAL、动态凭据/CA/mTLS 与 SSRF 策略
+pkg/exporter/parquet/             # 可选 Parquet 列式编码独立子包（CLI 支持 -tags noparquet 裁剪）
 pkg/exporter/kafka/               # 可选 Kafka 流式导出独立子包
-pkg/cli/                          # kubectl-metering 子命令（仅依赖 client-go REST 与标准库 flag）
+pkg/cli/                          # kubectl-metering 子命令（client-go REST + 标准库 flag + 纯标准库 pkg/exporter）
 config/
   crd/bases/                      # 自动生成的 CRD（严禁手动编辑）
   rbac/role.yaml                  # 自动生成的 RBAC（严禁手动编辑）
@@ -64,7 +66,7 @@ make verify-consistency   # 全量重新生成 + 一致性测试 + git diff --ex
    - PVC 仅在 `ClaimBound` 后开始计量，优先读取 `status.capacity.storage` 回退 `spec.resources.requests.storage`。
 5. **通用 `ownerReferences` 负载溯源**：通过 `WorkloadResolver` 递归解析 `ownerReferences` 至顶层根负载写入 `spec.workloadRef`，无需硬编码静态应用标签。
 6. **窗口内零 etcd 写入**：用量在内存槽位引擎中积分，仅在封账（或多段累积检查点）时按 `ledgerMode` 落盘；重启恢复不得回补早于 `settledWindowEnd` 的用量。
-7. **最小权限**：ClusterRole 不得包含 `secrets`；Sink 凭据只能从控制器所在 Namespace 读取。
+7. **最小权限**：ClusterRole 不得包含 `secrets`；Sink 凭据与自定义 CA/mTLS Secret 只能从控制器所在 Namespace 读取，且必须显式携带标签 `metering.scclabs.dev/export-secret: "true"`。
 
 ## 测试与部署
 

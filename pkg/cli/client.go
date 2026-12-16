@@ -29,6 +29,7 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	exporterk8s "github.com/scclabs/metering/pkg/exporter/k8s"
 )
 
 const (
@@ -91,6 +92,8 @@ func newMeteringRESTClient(base *rest.Config) (rest.Interface, error) {
 type listedRecord struct {
 	Export       exporter.ExportRecord
 	WindowClosed bool
+	Exported     bool
+	ExportLabel  string
 }
 
 // listRequest scopes a paginated list call.
@@ -101,8 +104,7 @@ type listRequest struct {
 }
 
 // streamRecords lists ResourceUsages or ResourceUsageSummaries page by page (Limit=500 +
-// continue token), converts each item via pkg/exporter and hands it to fn. Only one raw
-// page is held in memory at a time.
+// continue token), converts each item via pkg/exporter/k8s and hands it to fn.
 func streamRecords(ctx context.Context, c rest.Interface, req listRequest, fn func(listedRecord) error) error {
 	resource := resourceUsages
 	if req.Source == SourceSummary {
@@ -148,9 +150,12 @@ func listPage(ctx context.Context, r *rest.Request, source string) ([]listedReco
 		}
 		out := make([]listedRecord, len(list.Items))
 		for i := range list.Items {
+			it := &list.Items[i]
 			out[i] = listedRecord{
-				Export:       exporter.FromResourceUsageSummary(&list.Items[i], ""),
-				WindowClosed: list.Items[i].Status.WindowClosed,
+				Export:       exporterk8s.FromResourceUsageSummary(it, ""),
+				WindowClosed: it.Status.WindowClosed,
+				Exported:     it.Status.Exported,
+				ExportLabel:  it.Labels[meteringv1alpha1.LabelExported],
 			}
 		}
 		return out, list.Continue, nil
@@ -161,9 +166,12 @@ func listPage(ctx context.Context, r *rest.Request, source string) ([]listedReco
 	}
 	out := make([]listedRecord, len(list.Items))
 	for i := range list.Items {
+		it := &list.Items[i]
 		out[i] = listedRecord{
-			Export:       exporter.FromResourceUsage(&list.Items[i], ""),
-			WindowClosed: list.Items[i].Status.WindowClosed,
+			Export:       exporterk8s.FromResourceUsage(it, ""),
+			WindowClosed: it.Status.WindowClosed,
+			Exported:     it.Status.Exported,
+			ExportLabel:  it.Labels[meteringv1alpha1.LabelExported],
 		}
 	}
 	return out, list.Continue, nil

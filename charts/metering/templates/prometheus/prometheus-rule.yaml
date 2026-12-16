@@ -70,6 +70,46 @@ spec:
       annotations:
         summary: "Metering controller reconcile errors"
         description: "Controller {{ "{{ $labels.controller }}" }} is experiencing sustained reconciliation errors."
+    - alert: MeteringExportSpillDropped
+      expr: 'sum(increase(metering_export_spill_dropped_total[10m])) > 0'
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Metering export spillover WAL dropped records"
+        description: "The local spillover WAL dropped {{ "{{ $value }}" }} records due to disk capacity limits; check export sink health or raise manager.export.spillover.maxBytes."
+    - alert: MeteringShardSealLag
+      expr: 'max by (cluster, meter, shard) (metering_shard_seal_lag_seconds) > 7200'
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering shard window seal lag is high"
+        description: "Shard {{ "{{ $labels.shard }}" }} for meter {{ "{{ $labels.meter }}" }} has a settledWindowEnd lag exceeding 2 hours ({{ "{{ $value }}" }}s)."
+    - alert: MeteringDeletedBufferEvictions
+      expr: 'sum by (resource_kind) (increase(metering_deleted_buffer_evictions_total[10m])) > 0'
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering deleted-resource buffer evictions"
+        description: "Deleted {{ "{{ $labels.resource_kind }}" }} snapshots were evicted before reconciliation; increase --workers or add shards."
+    - alert: MeteringWindowManifestFailures
+      expr: 'sum by (cluster, meter, sink) (increase(metering_window_manifests_total{result="error"}[15m])) > 0'
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering window manifest delivery failures"
+        description: "Window reconciliation manifests for meter {{ "{{ $labels.meter }}" }} to sink {{ "{{ $labels.sink }}" }} failed delivery."
+    - alert: MeteringCardinalityOverflow
+      expr: 'sum(increase(metering_metric_cardinality_overflow_total[15m])) + sum(increase(metering_rollup_cardinality_overflow_total[15m])) > 0'
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Metering metric or rollup cardinality cap reached"
+        description: "Prometheus label or rollup dimension cardinality overflowed into _overflow; review dimension selectors or --max-summary-groups-per-ns."
     {{- with $rules.additionalRules }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

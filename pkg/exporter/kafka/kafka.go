@@ -19,11 +19,11 @@ limitations under the License.
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -33,16 +33,19 @@ import (
 
 	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/exporter/sinks"
 )
 
 const (
 	defaultKafkaTimeout = 15 * time.Second
 	maxKafkaBatchSize   = 5000
+	maxKafkaBatchBytes  = 4 << 20 // 4 MiB uncompressed batch safety cap
 	maxKafkaRecordBytes = 1 << 20 // 1 MiB safety cap per record
+	kafkaHeaderOverhead = 256
 )
 
 func init() {
-	exporter.RegisterKafkaSinkBuilder(Build)
+	sinks.RegisterKafkaSinkBuilder(Build)
 }
 
 // Sink streams sealed metering records to Apache Kafka / Redpanda.
@@ -60,7 +63,7 @@ func (k *Sink) Name() string {
 	if k.name != "" {
 		return k.name
 	}
-	return exporter.SinkKafka
+	return sinks.SinkKafka
 }
 
 // Close closes the underlying Kafka client connections.
@@ -70,46 +73,55 @@ func (k *Sink) Close() {
 	}
 }
 
-// Export produces Kafka messages in bounded batches synchronously with timeout.
+// Export produces Kafka messages in bounded record-count and byte-size batches synchronously.
 func (k *Sink) Export(ctx context.Context, records []exporter.ExportRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	for chunk := range slices.Chunk(records, maxKafkaBatchSize) {
-		if err := k.produceChunk(ctx, chunk); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+	krecs := make([]*kgo.Record, 0, min(len(records), maxKafkaBatchSize))
+	batchBytes := 0
 
-func (k *Sink) produceChunk(ctx context.Context, records []exporter.ExportRecord) error {
-	pctx := ctx
-	var cancel context.CancelFunc
-	if k.timeout > 0 {
-		pctx, cancel = context.WithTimeout(ctx, k.timeout)
-		defer cancel()
+	flush := func() error {
+		if len(krecs) == 0 {
+			return nil
+		}
+		err := k.produceBatch(ctx, krecs)
+		krecs = krecs[:0]
+		batchBytes = 0
+		return err
 	}
-	krecs := make([]*kgo.Record, 0, len(records))
-	for _, r := range records {
+
+	for i := range records {
+		if err := ctx.Err(); err != nil {
+			return &sinks.ExportError{Sink: k.Name(), Class: sinks.ClassifyError(err), Err: err}
+		}
+		r := records[i]
 		payload, _, err := exporter.FormatRecord(k.format, r)
 		if err != nil {
-			return &exporter.ExportError{Sink: k.Name(), Class: exporter.ClassEncode, Detail: err.Error()}
+			return &sinks.ExportError{Sink: k.Name(), Class: sinks.ClassEncode, Detail: err.Error()}
+		}
+		// Skip empty FOCUS arrays ("[]") consistently with Webhook/S3/File semantics.
+		if k.format == exporter.FormatFOCUS && bytes.Equal(payload, []byte("[]")) {
+			continue
 		}
 		if len(payload) > maxKafkaRecordBytes {
-			return &exporter.ExportError{
+			return &sinks.ExportError{
 				Sink:   k.Name(),
-				Class:  exporter.ClassEncode,
+				Class:  sinks.ClassEncode,
 				Detail: "kafka record payload exceeds 1 MiB limit",
 			}
 		}
-		cluster := strings.TrimSpace(r.ClusterName)
-		if cluster == "" {
-			cluster = "unknown"
+		cluster := exporter.EffectiveClusterName(r)
+		keyBytes := []byte(cluster + "/" + r.Namespace)
+		recSize := len(payload) + len(keyBytes) + kafkaHeaderOverhead
+		if len(krecs) > 0 && (len(krecs) >= maxKafkaBatchSize || batchBytes+recSize > maxKafkaBatchBytes) {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 		krecs = append(krecs, &kgo.Record{
 			Topic: k.topic,
-			Key:   []byte(cluster + "/" + r.Namespace),
+			Key:   keyBytes,
 			Value: payload,
 			Headers: []kgo.RecordHeader{
 				{Key: "x-metering-record-uid", Value: []byte(r.UID)},
@@ -117,12 +129,27 @@ func (k *Sink) produceChunk(ctx context.Context, records []exporter.ExportRecord
 				{Key: "x-metering-meter", Value: []byte(r.MeterRef)},
 			},
 		})
+		batchBytes += recSize
+	}
+	return flush()
+}
+
+func (k *Sink) produceBatch(ctx context.Context, krecs []*kgo.Record) error {
+	pctx := ctx
+	var cancel context.CancelFunc
+	if k.timeout > 0 {
+		pctx, cancel = context.WithTimeout(ctx, k.timeout)
+		defer cancel()
 	}
 	res := k.client.ProduceSync(pctx, krecs...)
 	if err := res.FirstErr(); err != nil {
-		return &exporter.ExportError{
+		class := sinks.ClassifyError(err)
+		if class == sinks.ClassUnknown {
+			class = sinks.ClassNetwork
+		}
+		return &sinks.ExportError{
 			Sink:   k.Name(),
-			Class:  exporter.ClassNetwork,
+			Class:  class,
 			Detail: "kafka produce failed",
 			Err:    err,
 		}
@@ -130,31 +157,34 @@ func (k *Sink) produceChunk(ctx context.Context, records []exporter.ExportRecord
 	return nil
 }
 
-// Build validates cfg against policy and constructs a Kafka Sink.
+// Build validates cfg against policy and constructs a Kafka Sink supporting custom CA/mTLS (ADD-01)
+// and capped timeouts (VULN-04).
 func Build(
 	ctx context.Context,
+	meterName string,
 	name string,
 	cfg *meteringv1alpha1.KafkaSinkSpec,
-	resolve exporter.SecretResolverFunc,
-	policy exporter.Policy,
-) (exporter.Sink, error) {
+	resolve sinks.SecretResolverFunc,
+	tlsResolve sinks.TLSResolverFunc,
+	policy sinks.Policy,
+) (sinks.Sink, error) {
 	if name == "" {
-		name = exporter.SinkKafka
+		name = sinks.SinkKafka
 	}
 	if len(cfg.Brokers) == 0 {
-		return nil, &exporter.ExportError{Sink: name, Class: exporter.ClassConfig, Detail: "kafka.brokers must not be empty"}
+		return nil, &sinks.ExportError{Sink: name, Class: sinks.ClassConfig, Detail: "kafka.brokers must not be empty"}
 	}
 	topic := strings.TrimSpace(cfg.Topic)
 	if topic == "" {
-		return nil, &exporter.ExportError{Sink: name, Class: exporter.ClassConfig, Detail: "kafka.topic is required"}
+		return nil, &sinks.ExportError{Sink: name, Class: sinks.ClassConfig, Detail: "kafka.topic is required"}
 	}
 	format, err := exporter.NormalizeFormat(string(cfg.Format))
 	if err != nil {
-		return nil, &exporter.ExportError{Sink: name, Class: exporter.ClassConfig, Detail: err.Error()}
+		return nil, &sinks.ExportError{Sink: name, Class: sinks.ClassConfig, Detail: err.Error()}
 	}
 	if format != exporter.FormatJSON && format != exporter.FormatCloudEvents && format != exporter.FormatFOCUS {
-		return nil, &exporter.ExportError{
-			Sink: name, Class: exporter.ClassConfig, Detail: fmt.Sprintf("kafka format %q is not supported", format),
+		return nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: fmt.Sprintf("kafka format %q is not supported", format),
 		}
 	}
 
@@ -162,35 +192,47 @@ func Build(
 	// is explicitly enabled on the controller (--export-allow-insecure-http).
 	mech := cfg.SASLMechanism
 	if !cfg.TLS && !policy.AllowInsecureHTTP {
-		return nil, &exporter.ExportError{
+		return nil, &sinks.ExportError{
 			Sink:   name,
-			Class:  exporter.ClassConfig,
+			Class:  sinks.ClassConfig,
 			Detail: "cleartext kafka requires tls=true (or --export-allow-insecure-http)",
 		}
 	}
 
 	brokers := make([]string, 0, len(cfg.Brokers))
+	hosts := make([]string, 0, len(cfg.Brokers))
 	for _, b := range cfg.Brokers {
 		b = strings.TrimSpace(b)
 		if b == "" {
 			continue
 		}
-		if _, _, err := net.SplitHostPort(b); err != nil {
-			return nil, &exporter.ExportError{
-				Sink: name, Class: exporter.ClassConfig, Detail: "invalid kafka broker (expected host:port)",
+		h, _, splitErr := net.SplitHostPort(b)
+		if splitErr != nil {
+			return nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassConfig, Detail: "invalid kafka broker (expected host:port)",
 			}
 		}
 		brokers = append(brokers, b)
+		hosts = append(hosts, h)
 	}
 	if len(brokers) == 0 {
-		return nil, &exporter.ExportError{
-			Sink: name, Class: exporter.ClassConfig, Detail: "kafka.brokers must contain at least one host:port",
+		return nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: "kafka.brokers must contain at least one host:port",
 		}
 	}
 
-	timeout := defaultKafkaTimeout
-	if cfg.Timeout != nil && cfg.Timeout.Duration > 0 {
-		timeout = cfg.Timeout.Duration
+	timeout := sinks.SinkTimeout(cfg.Timeout, defaultKafkaTimeout)
+
+	var baseTLS *tls.Config
+	if cfg.TLS {
+		tlsMat, err := sinks.ResolveSinkTLS(ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve)
+		if err != nil {
+			return nil, err
+		}
+		baseTLS, err = sinks.BuildTLSConfig(cfg.InsecureSkipVerify, tlsMat)
+		if err != nil {
+			return nil, &sinks.ExportError{Sink: name, Class: sinks.ClassConfig, Detail: err.Error()}
+		}
 	}
 
 	dialer := &net.Dialer{
@@ -209,13 +251,11 @@ func Build(
 			if splitErr != nil {
 				serverName = host
 			}
+			tlsCfg := baseTLS.Clone()
+			tlsCfg.ServerName = serverName
 			td := &tls.Dialer{
 				NetDialer: dialer,
-				Config: &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					ServerName:         serverName,
-					InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // explicitly configured by operator
-				},
+				Config:    tlsCfg,
 			}
 			return td.DialContext(dctx, network, host)
 		}
@@ -230,19 +270,24 @@ func Build(
 
 	if mech != "" && mech != meteringv1alpha1.KafkaSASLNone {
 		if cfg.SecretRef == nil || resolve == nil {
-			return nil, &exporter.ExportError{
-				Sink: name, Class: exporter.ClassConfig, Detail: "kafka.secretRef is required when saslMechanism is enabled",
+			return nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassConfig, Detail: "kafka.secretRef is required when saslMechanism is enabled",
 			}
 		}
-		creds, err := resolve(ctx, *cfg.SecretRef)
+		creds, err := resolve(ctx, sinks.SecretRequest{
+			Name:          cfg.SecretRef.Name,
+			MeterName:     meterName,
+			TargetHosts:   hosts,
+			RequireOpaque: true,
+		})
 		if err != nil {
-			return nil, &exporter.ExportError{
-				Sink: name, Class: exporter.ClassCredentials, Detail: "credentials unavailable", Err: err,
+			return nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassCredentials, Detail: "credentials unavailable", Err: err,
 			}
 		}
 		if creds.SASLUsername == "" || creds.SASLPassword == "" {
-			return nil, &exporter.ExportError{
-				Sink: name, Class: exporter.ClassConfig, Detail: "kafka secret must provide saslUsername and saslPassword",
+			return nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassCredentials, Detail: "kafka secret must provide saslUsername and saslPassword",
 			}
 		}
 		switch mech {
@@ -253,16 +298,16 @@ func Build(
 		case meteringv1alpha1.KafkaSASLSCRAMSHA512:
 			opts = append(opts, kgo.SASL(scram.Auth{User: creds.SASLUsername, Pass: creds.SASLPassword}.AsSha512Mechanism()))
 		default:
-			return nil, &exporter.ExportError{
-				Sink: name, Class: exporter.ClassConfig, Detail: fmt.Sprintf("unsupported kafka saslMechanism %q", mech),
+			return nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassConfig, Detail: fmt.Sprintf("unsupported kafka saslMechanism %q", mech),
 			}
 		}
 	}
 
 	cl, err := kgo.NewClient(opts...)
 	if err != nil {
-		return nil, &exporter.ExportError{
-			Sink: name, Class: exporter.ClassConfig, Detail: "kafka client initialization failed",
+		return nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: "kafka client initialization failed",
 		}
 	}
 	return &Sink{name: name, topic: topic, format: format, timeout: timeout, client: cl}, nil

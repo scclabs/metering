@@ -85,13 +85,14 @@ var VolumeSnapshotGVK = schema.GroupVersionKind{Group: VolumeSnapshotGroup, Vers
 // GatewayGVK identifies gateway.networking.k8s.io/v1 Gateway.
 var GatewayGVK = schema.GroupVersionKind{Group: GatewayGroup, Version: "v1", Kind: "Gateway"}
 
-// LookupCache is a TTL cache that stores positive and negative (NotFound/Forbidden) lookup results
-// so hot reconcile paths never hammer the API server for the same missing or forbidden object.
+// LookupCache is an O(1) two-generation TTL cache storing positive and negative lookup results
+// so hot reconcile paths never hammer the API server or suffer O(max) eviction thrashing.
 type LookupCache[V any] struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	max     int
-	entries map[string]lookupEntry[V]
+	mu     sync.Mutex
+	ttl    time.Duration
+	genCap int
+	curr   map[string]lookupEntry[V]
+	prev   map[string]lookupEntry[V]
 }
 
 type lookupEntry[V any] struct {
@@ -100,38 +101,56 @@ type lookupEntry[V any] struct {
 	exp time.Time
 }
 
-// NewLookupCache returns a cache with the given TTL and capacity.
+// NewLookupCache returns a generational cache with the given TTL and total capacity.
 func NewLookupCache[V any](ttl time.Duration, maxEntries int) *LookupCache[V] {
-	return &LookupCache[V]{ttl: ttl, max: maxEntries, entries: make(map[string]lookupEntry[V])}
+	genCap := max(maxEntries/2, 1)
+	return &LookupCache[V]{
+		ttl:    ttl,
+		genCap: genCap,
+		curr:   make(map[string]lookupEntry[V]),
+	}
 }
 
-// Get returns (value, found, cached).
+// Get returns (value, found, cached) in O(1), promoting warm hits from the previous generation.
 func (c *LookupCache[V]) Get(key string, now time.Time) (V, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, hit := c.entries[key]
-	if !hit || now.After(e.exp) {
-		var zero V
-		return zero, false, false
+	if e, hit := c.curr[key]; hit {
+		if now.After(e.exp) {
+			delete(c.curr, key)
+			var zero V
+			return zero, false, false
+		}
+		return e.val, e.ok, true
 	}
-	return e.val, e.ok, true
+	if c.prev != nil {
+		if e, hit := c.prev[key]; hit {
+			if now.After(e.exp) {
+				delete(c.prev, key)
+				var zero V
+				return zero, false, false
+			}
+			c.putLocked(key, e)
+			return e.val, e.ok, true
+		}
+	}
+	var zero V
+	return zero, false, false
 }
 
-// Put stores a positive (ok=true) or negative (ok=false) result.
+// Put stores a positive (ok=true) or negative (ok=false) result in O(1).
 func (c *LookupCache[V]) Put(key string, val V, ok bool, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= c.max {
-		for k, e := range c.entries {
-			if now.After(e.exp) || len(c.entries) >= c.max {
-				delete(c.entries, k)
-			}
-			if len(c.entries) < c.max/2 {
-				break
-			}
-		}
+	c.putLocked(key, lookupEntry[V]{val: val, ok: ok, exp: now.Add(c.ttl)})
+}
+
+func (c *LookupCache[V]) putLocked(key string, e lookupEntry[V]) {
+	if len(c.curr) >= c.genCap {
+		c.prev = c.curr
+		c.curr = make(map[string]lookupEntry[V], min(c.genCap, 1024))
 	}
-	c.entries[key] = lookupEntry[V]{val: val, ok: ok, exp: now.Add(c.ttl)}
+	c.curr[key] = e
 }
 
 // ResolvePodDRAClaims resolves the allocated DRA device classes of every ResourceClaim referenced by pod.
@@ -234,15 +253,19 @@ func CompactVolumeSnapshotForCache(obj any) (any, error) {
 		return obj, nil
 	}
 	if !keepFullCachedObject(vs.GetNamespace(), meteringv1alpha1.MeteredKindVolumeSnapshot, vs.GetName()) {
+		objMeta := map[string]any{
+			"name":            vs.GetName(),
+			"namespace":       vs.GetNamespace(),
+			"uid":             string(vs.GetUID()),
+			"resourceVersion": vs.GetResourceVersion(),
+		}
+		if dt := vs.GetDeletionTimestamp(); dt != nil {
+			objMeta["deletionTimestamp"] = dt.UTC().Format(time.RFC3339)
+		}
 		vs.Object = map[string]any{
 			fieldAPIVersion: vs.GetAPIVersion(),
 			fieldKind:       vs.GetKind(),
-			fieldMetadata: map[string]any{
-				"name":            vs.GetName(),
-				"namespace":       vs.GetNamespace(),
-				"uid":             string(vs.GetUID()),
-				"resourceVersion": vs.GetResourceVersion(),
-			},
+			fieldMetadata:   objMeta,
 		}
 		return vs, nil
 	}
@@ -263,6 +286,7 @@ func CompactVolumeSnapshotForCache(obj any) (any, error) {
 	out[fieldSpec], out[fieldStatus] = spec, status
 	vs.Object = out
 	vs.SetManagedFields(nil)
+	vs.SetFinalizers(nil)
 	vs.SetAnnotations(projectAnnotations(vs.GetAnnotations()))
 	return vs, nil
 }
@@ -317,15 +341,19 @@ func CompactGatewayForCache(obj any) (any, error) {
 		return obj, nil
 	}
 	if !keepFullCachedObject(gw.GetNamespace(), meteringv1alpha1.MeteredKindGateway, gw.GetName()) {
+		objMeta := map[string]any{
+			"name":            gw.GetName(),
+			"namespace":       gw.GetNamespace(),
+			"uid":             string(gw.GetUID()),
+			"resourceVersion": gw.GetResourceVersion(),
+		}
+		if dt := gw.GetDeletionTimestamp(); dt != nil {
+			objMeta["deletionTimestamp"] = dt.UTC().Format(time.RFC3339)
+		}
 		gw.Object = map[string]any{
 			fieldAPIVersion: gw.GetAPIVersion(),
 			fieldKind:       gw.GetKind(),
-			fieldMetadata: map[string]any{
-				"name":            gw.GetName(),
-				"namespace":       gw.GetNamespace(),
-				"uid":             string(gw.GetUID()),
-				"resourceVersion": gw.GetResourceVersion(),
-			},
+			fieldMetadata:   objMeta,
 		}
 		return gw, nil
 	}
@@ -346,6 +374,7 @@ func CompactGatewayForCache(obj any) (any, error) {
 	out[fieldSpec], out[fieldStatus] = spec, status
 	gw.Object = out
 	gw.SetManagedFields(nil)
+	gw.SetFinalizers(nil)
 	gw.SetAnnotations(projectAnnotations(gw.GetAnnotations()))
 	return gw, nil
 }

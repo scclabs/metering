@@ -68,6 +68,14 @@ manager:
       path: /var/lib/metering/spill
       maxBytes: 1073741824
       sizeLimit: 1Gi
+      persistence:
+        enabled: false
+        ## Use an existing PVC instead of creating one (Deployment) / volumeClaimTemplates (StatefulSet)
+        existingClaim: ""
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+        size: 2Gi
     ## File sink sandbox root (--export-file-root). When disabled every FileSink is rejected.
     fileRoot:
       enabled: false
@@ -132,8 +140,8 @@ manager:
   priorityClassName: ""
   topologySpreadConstraints: []
 
-  ## Must leave time for the leader-aware checkpoint flush on shutdown
-  terminationGracePeriodSeconds: 30
+  ## Must leave time for the leader-aware checkpoint flush (12s), export drain (10s) and sink shutdown
+  terminationGracePeriodSeconds: 45
 
   ## Extra labels / annotations on the Deployment or StatefulSet
   labels: {}

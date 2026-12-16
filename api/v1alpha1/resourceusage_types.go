@@ -152,6 +152,7 @@ type ActiveTimeRange struct {
 
 // UsageQuantities stores lossless cumulative resource-time integrals in base integer units.
 // Values saturate at the int64 maximum instead of wrapping around, and never decrease.
+// +kubebuilder:validation:XValidation:rule="!has(self.extendedSeconds) || self.extendedSeconds.all(k, self.extendedSeconds[k] >= 0)",message="extendedSeconds values must be non-negative"
 // +kubebuilder:validation:XValidation:rule="(has(self.cpuMilliCoreSeconds) ? self.cpuMilliCoreSeconds : 0) >= (has(oldSelf.cpuMilliCoreSeconds) ? oldSelf.cpuMilliCoreSeconds : 0) && (has(self.memoryByteSeconds) ? self.memoryByteSeconds : 0) >= (has(oldSelf.memoryByteSeconds) ? oldSelf.memoryByteSeconds : 0) && (has(self.ephemeralStorageByteSeconds) ? self.ephemeralStorageByteSeconds : 0) >= (has(oldSelf.ephemeralStorageByteSeconds) ? oldSelf.ephemeralStorageByteSeconds : 0) && (has(self.storageByteSeconds) ? self.storageByteSeconds : 0) >= (has(oldSelf.storageByteSeconds) ? oldSelf.storageByteSeconds : 0) && (has(self.snapshotStorageByteSeconds) ? self.snapshotStorageByteSeconds : 0) >= (has(oldSelf.snapshotStorageByteSeconds) ? oldSelf.snapshotStorageByteSeconds : 0) && (!has(oldSelf.extendedSeconds) || oldSelf.extendedSeconds.all(k, has(self.extendedSeconds) && k in self.extendedSeconds && self.extendedSeconds[k] >= oldSelf.extendedSeconds[k]))",message="usage quantities are monotonic and cannot decrease"
 type UsageQuantities struct {
 	// CPUMilliCoreSeconds accumulates requested CPU in millicore-seconds (1 core * 1s = 1000).
@@ -199,7 +200,7 @@ type LedgerWindowStatus struct {
 	// +optional
 	ExportedAt *metav1.Time `json:"exportedAt,omitempty"`
 
-	// ExportedSinks lists the sink types (webhook, s3, file) that already acknowledged this record.
+	// ExportedSinks lists the sink names (webhook, s3, file, otlp, kafka, or named sinks[]) that already acknowledged this record.
 	// Retries only target sinks missing from this list.
 	// +listType=set
 	// +optional
@@ -249,7 +250,7 @@ type ObservedPeakUsage struct {
 
 // ResourceUsageStatus defines the observed usage ledger state.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ( (has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0))",message="usage and activeSeconds are immutable once the window is closed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)) && (has(self.dimensions) == has(oldSelf.dimensions)) && (!has(self.dimensions) || self.dimensions == oldSelf.dimensions) && (has(self.requests) == has(oldSelf.requests)) && (!has(self.requests) || self.requests == oldSelf.requests) && (has(self.activeRange) == has(oldSelf.activeRange)) && (!has(self.activeRange) || self.activeRange == oldSelf.activeRange) && (has(self.observedPeak) == has(oldSelf.observedPeak)) && (!has(self.observedPeak) || self.observedPeak == oldSelf.observedPeak)",message="usage, activeSeconds, dimensions, requests, activeRange, and observedPeak are immutable once the window is closed"
 // +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)",message="activeSeconds cannot decrease"
 type ResourceUsageStatus struct {
 	// ActiveRange records the active lifecycle overlap and integration watermark inside this window.

@@ -1,8 +1,10 @@
 {{- $metrics := .Values.metrics | default dict }}
-{{- if and $metrics.enabled $metrics.secure }}
+{{- if and $metrics.enabled (ne $metrics.secure false) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  labels:
+    {{- include "metering.labels" . | nindent 4 }}
   name: {{ include "metering.resourceName" (dict "suffix" "metrics-reader" "context" $) }}
 rules:
 - nonResourceURLs:

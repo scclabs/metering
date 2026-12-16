@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/scclabs/metering/pkg/exporter"
+	"github.com/scclabs/metering/pkg/metering"
 )
 
 const (
@@ -34,8 +35,8 @@ const (
 )
 
 // usageColumns are the canonical usage column names shared by query (table/csv/json) and
-// export csv. totalStorageGiBHours = pvcStorageGiBHours + snapshotGiBHours; ephemeral storage
-// is node-local scratch space and reported separately.
+// export csv-wide. totalStorageGiBHours = pvcStorageGiBHours + snapshotGiBHours; ephemeral
+// storage is node-local scratch space and reported separately.
 var usageColumns = []string{
 	"cpuCoreHours",
 	"memoryGiBHours",
@@ -106,17 +107,15 @@ func formatFloat(v float64, prec int) string {
 	return strconv.FormatFloat(v, 'f', prec, 64)
 }
 
-// SatAdd returns a+b clamped to [math.MinInt64, math.MaxInt64] instead of wrapping.
+// SatAdd adds two int64 values, saturating at math.MaxInt64 / math.MinInt64 instead of wrapping.
 func SatAdd(a, b int64) int64 {
-	s := a + b
-	switch {
-	case a > 0 && b > 0 && s < 0:
-		return math.MaxInt64
-	case a < 0 && b < 0 && s >= 0:
-		return math.MinInt64
-	default:
-		return s
+	if b > 0 {
+		return metering.SatAddInt64(a, b)
 	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
 }
 
 // addUsage accumulates src into dst with saturating arithmetic.
@@ -138,12 +137,8 @@ func addUsage(dst *exporter.UsageQuantities, src exporter.UsageQuantities) {
 }
 
 // EscapeCSVCell defends against spreadsheet formula injection by delegating to exporter.EscapeCSVCell.
-func EscapeCSVCell(s string) string {
-	return exporter.EscapeCSVCell(s)
-}
+func EscapeCSVCell(s string) string { return exporter.EscapeCSVCell(s) }
 
 type safeCSVWriter = exporter.SafeCSVWriter
 
-func newSafeCSVWriter(w io.Writer) *safeCSVWriter {
-	return exporter.NewSafeCSVWriter(w)
-}
+func newSafeCSVWriter(w io.Writer) *safeCSVWriter { return exporter.NewSafeCSVWriter(w) }

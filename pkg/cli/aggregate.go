@@ -120,39 +120,45 @@ type AggregateRow struct {
 	activeSeconds int64
 }
 
-// Aggregator incrementally groups streamed records with saturating integer sums.
+// Aggregator incrementally groups streamed records with saturating integer sums and zero-alloc
+// hot-path bucket lookups.
 type Aggregator struct {
-	groupBy []GroupBySpec
-	byKind  bool
-	buckets map[string]*AggregateRow
+	groupBy    []GroupBySpec
+	byKind     bool
+	buckets    map[string]*AggregateRow
+	keyScratch []byte
+	valScratch []string
 }
 
 // NewAggregator returns an Aggregator for the given grouping keys.
 func NewAggregator(groupBy []GroupBySpec) *Aggregator {
 	return &Aggregator{
-		groupBy: groupBy,
-		byKind:  hasKindGroup(groupBy),
-		buckets: map[string]*AggregateRow{},
+		groupBy:    groupBy,
+		byKind:     hasKindGroup(groupBy),
+		buckets:    map[string]*AggregateRow{},
+		keyScratch: make([]byte, 0, 128),
+		valScratch: make([]string, len(groupBy)),
 	}
 }
 
 // Add folds one record into its group.
 func (a *Aggregator) Add(rec exporter.ExportRecord) {
-	values := make([]string, len(a.groupBy))
-	var key strings.Builder
+	a.keyScratch = a.keyScratch[:0]
 	for i, g := range a.groupBy {
-		values[i] = g.value(rec)
-		key.WriteString(strconv.Itoa(len(values[i])))
-		key.WriteByte(':')
-		key.WriteString(values[i])
+		v := g.value(rec)
+		a.valScratch[i] = v
+		a.keyScratch = strconv.AppendInt(a.keyScratch, int64(len(v)), 10)
+		a.keyScratch = append(a.keyScratch, ':')
+		a.keyScratch = append(a.keyScratch, v...)
 	}
-	row, ok := a.buckets[key.String()]
+	row, ok := a.buckets[string(a.keyScratch)]
 	if !ok {
-		row = &AggregateRow{values: values, Group: make(map[string]string, len(values))}
+		vals := slices.Clone(a.valScratch)
+		row = &AggregateRow{values: vals, Group: make(map[string]string, len(vals))}
 		for i, g := range a.groupBy {
-			row.Group[g.Column()] = values[i]
+			row.Group[g.Column()] = vals[i]
 		}
-		a.buckets[key.String()] = row
+		a.buckets[string(a.keyScratch)] = row
 	}
 	row.Records = SatAdd(row.Records, recordCount(rec))
 	row.activeSeconds = SatAdd(row.activeSeconds, rec.ActiveSeconds)
