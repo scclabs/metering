@@ -120,8 +120,8 @@ func (sf SelectionFlags) resolve(now time.Time) (listRequest, FilterCriteria, er
 	if err != nil {
 		return req, FilterCriteria{}, fmt.Errorf("invalid --to value: %w", err)
 	}
-	if !from.IsZero() && !to.IsZero() && from.After(to) {
-		return req, FilterCriteria{}, fmt.Errorf("--from (%s) must not be after --to (%s)",
+	if !from.IsZero() && !to.IsZero() && !from.Before(to) {
+		return req, FilterCriteria{}, fmt.Errorf("--from (%s) must be before --to (%s)",
 			from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
 
@@ -203,6 +203,9 @@ func MatchesFilter(rec exporter.ExportRecord, closed bool, c FilterCriteria) boo
 	start, end := rec.WindowStart.UTC(), rec.WindowEnd.UTC()
 	if end.IsZero() {
 		end = start
+	}
+	if !c.From.IsZero() && !c.To.IsZero() && !c.From.Before(c.To) {
+		return false
 	}
 	if !c.From.IsZero() && !end.After(c.From) {
 		return false

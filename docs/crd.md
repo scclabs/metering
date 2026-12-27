@@ -171,7 +171,7 @@ spec:
 | `spec.export.s3.secretRef.name` | string | — | Secret 名称；键 `accessKeyId`、`secretAccessKey`、可选 `sessionToken` |
 | `spec.export.s3.webIdentity` | object | — | 与 `secretRef` 二选一；基于 Projected SA Token 的 `AssumeRoleWithWebIdentity` 无静态密钥认证 |
 | `spec.export.s3.webIdentity.roleARN` | string | — | 目标 IAM 角色 ARN（必填） |
-| `spec.export.s3.webIdentity.tokenFile` | string | `/var/run/secrets/eks.amazonaws.com/serviceaccount/token` | Projected ServiceAccount JWT 路径（须位于 `/var/run/secrets/` 沙箱下） |
+| `spec.export.s3.webIdentity.tokenFile` | string | `/var/run/secrets/eks.amazonaws.com/serviceaccount/token` | Projected ServiceAccount JWT 路径（须位于 `/var/run/secrets/` 沙箱下，且禁止指向控制器自身 K8s API 令牌目录 `/var/run/secrets/kubernetes.io/serviceaccount/`） |
 | `spec.export.s3.webIdentity.roleSessionName` | string | `metering-controller` | STS 会话名称 |
 | `spec.export.s3.webIdentity.stsEndpoint` | string | 区域 STS 端点 | 自定义 STS 端点（MinIO / Ceph RGW / 私有云 STS） |
 | `spec.export.s3.caSecretRef` | object | — | 可选自定义 CA Secret（键 `ca.crt`） |
@@ -248,7 +248,7 @@ spec:
 | Condition | 状态 / 原因 | 含义 |
 |---|---|---|
 | `Ready` | `True` | 策略已生效并在计量 |
-| `Ready` | `False` | 已暂停或配置无效（`message` 给出原因） |
+| `Ready` | `False` | 策略已暂停（`spec.paused=true`）；导出 Sink 配置错误单独由 `ExportConfigured=False` 报告 |
 | `Paused` | `True` / `False` | 与 `spec.paused` 一致 |
 | `OverlapDetected` | `True` | 与其他策略重叠，同一资源会被重复计量；伴随 `Warning` 事件 `OverlappingMeters` |
 | `ExportConfigured` | `True` / `False` | 导出 Sink 配置与凭据校验状态（`SinksReady` / `InvalidSinkConfig`） |
@@ -325,7 +325,7 @@ spec:
 
 状态迁移：`WindowOpen → WindowClosed | ResourceTerminated`（单向，`windowClosed` 不可回退）；`ExportPending ⇄ ExportFailed → ExportSucceeded`。
 
-控制器事件：`OverlappingMeters`（策略重叠）、`OwnerResolutionForbidden`（缺少读取自定义属主 CRD 的 RBAC，限流发送）、`NamespaceFlushed`（Namespace 终止时完成封账）、`ExportFailed`（导出失败）。
+控制器事件：`OverlappingMeters`（策略重叠）、`OwnerResolutionForbidden`（缺少读取自定义属主 CRD 的 RBAC，限流发送）、`ExportConfigInvalid`（导出 Sink 配置或 Secret 校验失败）、`SealWriteDropped`（终态错误或耗尽重试后丢弃坏封账）、`NamespaceFlushed`（Namespace 终止时完成封账）、`ExportFailed`（导出失败）。
 
 ## 5. 账本模式（`ledgerMode`）
 
@@ -350,15 +350,15 @@ spec:
 | `metering.scclabs.dev/exported` | 两类账本 | `"true"` 表示已导出 |
 | `metering.scclabs.dev/shard` | 两类账本 | 负责计量与封账该记录的分片序号（`0..S-1`），用于重启检查点恢复与后台 GC 的服务端分片过滤 |
 
-后台 GC 以 `PartialObjectMetadata`（每页 500）执行两条服务端窄查询：① 导出重试按 `shard=<i>,window-closed=true,exported=false` 筛选；② TTL 清理按 `shard=<i>,window-closed=true` 筛选并并行删除（`shard=0` 额外接管缩容后的孤立高分片账本与启动期一次性 `!shard` 历史兼容清理）。
+后台 GC 以分片级 `PartialObjectMetadata`（每页 500，多 shard 时服务端过滤 `shard=<i>`）扫描账本元数据，客户端按 `window-closed`、`exported`、`window-end` 标签分流执行：导出重试补发未导出记录、修复未同步的封账/导出标签、封闭过期孤立检查点与到期汇总，以及并发 TTL 删除（`shard=0` 额外接管缩容后的孤立高分片账本，历史 `!shard` 记录在全部清理完成前持续扫描）。
 
 ## 7. CEL 校验保证（`x-kubernetes-validations`）
 
 | 对象 | 规则 |
 |---|---|
 | `ResourceMeter.spec` | `windowDuration` 设置后不可变（按 `duration()` 语义比较，`1h` 等价 `1h0m0s`） |
-| `ResourceMeter.spec.windowDuration` | 整秒（`getMilliseconds() % 1000 == 0`）、`1m`～`24h` 且整除 `24h` |
-| `ResourceMeter.spec.rollup.windowDuration` | 整秒、`1m`～`720h` 且是 `windowDuration` 的整数倍 |
+| `ResourceMeter.spec.windowDuration` | 整秒（无亚秒余数）、`1m`～`24h` 且整除 `24h` |
+| `ResourceMeter.spec.rollup.windowDuration` | 整秒（无亚秒余数）、`1m`～`720h` 且是 `windowDuration` 的整数倍 |
 | `ResourceMeter.spec` | `ledgerMode: SummaryOnly` 要求 `rollup.enabled`；`ledgerMode: StreamOnly` 要求至少一个 Sink |
 | `retentionPeriod` / `rollup.retentionPeriod` / `exportMaxHoldPeriod` | 非负；各 Sink `timeout` 必须在 `(0s, 5m]` 区间内 |
 | `spec.export.webhook.url` / `s3.endpoint` / `otlp.endpoint` | 合法 `https://` 或 `http://` 方案；`file.directory` 禁止绝对路径与 `..` |
@@ -366,9 +366,9 @@ spec:
 | `spec.export.webhook.headers` / `otlp.headers` / `sinks[].webhook.headers` / `sinks[].otlp.headers` | `k.trim().lowerAscii()` 凭据、路由、协议帧与云元数据请求头黑名单（与运行时和本文档三端一致） |
 | `spec.export.sinks[]` | 每项配置且仅配置一个 Sink、`name` 唯一且不与顶层字段重名、`recordTypes` 枚举仅允许 `ResourceUsage`/`ResourceUsageSummary` |
 | 账本 `spec` | 整体不可变（`self == oldSelf`），且 `windowEnd > windowStart` |
-| 账本 `status` | `windowClosed` 不可由 `true` 回退；封账后 `usage`、`activeSeconds`、`dimensions`、`requests`、`activeRange`、`observedPeak` 与 `recordCount` 全部冻结；`usage` 各分量（含 `extendedSeconds[*] >= 0`）、`activeSeconds`、`recordCount` 单调不减 |
+| 账本 `status` | `status` 与 `status.usage` 一旦写入不可清空；`windowClosed` 不可由 `true` 回退；封账后 `usage`、`activeSeconds`、`dimensions`、`requests`、`activeRange`、`observedPeak`、`recordCount` 与 `sealedThrough` 全部冻结；`usage` 各分量（含 `extendedSeconds[*] >= 0`）、`activeSeconds`、`recordCount` 与 `sealedThrough` 单调不减 |
 
-在此之上，默认开启的两条 `ValidatingAdmissionPolicy`（Kubernetes 1.30+）分别保护：① 仅控制器 ServiceAccount、`exemptUsers` 与 `exemptGroups`（默认 `system:masters`）可创建、修改、删除账本及其 `/status`（Namespace 级联删除不受影响）；② 禁止 `system:nodes`（kubelet）修改 Node 上的 `metering.scclabs.dev/tenant-namespace` 租户归属标签。
+在此之上，默认开启的两条 `ValidatingAdmissionPolicy`（Kubernetes 1.30+）分别保护：① 仅控制器 ServiceAccount、`exemptUsers` 与 `exemptGroups`（默认 `system:masters`）可创建、修改、删除账本及其 `/status`（Namespace 级联删除不受影响）；② 禁止 `system:nodes`（kubelet）在 Node `CREATE` / `UPDATE` 时设置或修改 `metering.scclabs.dev/tenant-namespace` 租户归属标签。
 
 ## 8. TTL 保留与导出保持
 

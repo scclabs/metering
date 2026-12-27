@@ -120,8 +120,8 @@ func buildHashedName(prefix, fallback, stamp string, hashParts ...string) string
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 
-	var hexBuf [8]byte
-	hex.Encode(hexBuf[:], sum[:4])
+	var hexBuf [16]byte
+	hex.Encode(hexBuf[:], sum[:8])
 	suffix := "-" + string(hexBuf[:]) + "-" + stamp
 	maxPrefix := maxK8sNameLength - len(suffix)
 	if len(prefix) > maxPrefix {

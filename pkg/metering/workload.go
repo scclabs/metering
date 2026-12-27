@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,7 +40,8 @@ const (
 	// negativeOwnerTTL bounds how long Forbidden/NotFound/mismatch owner lookups are cached.
 	negativeOwnerTTL = 10 * time.Minute
 	// positiveOwnerTTL ensures workload label/annotation mutations are picked up without restarts.
-	positiveOwnerTTL = 15 * time.Minute
+	positiveOwnerTTL      = 15 * time.Minute
+	ownerSingleflightTime = 10 * time.Second
 )
 
 type ownerCacheKey struct {
@@ -99,6 +101,7 @@ type WorkloadResolver struct {
 	parentPrev   map[ownerCacheKey]parentEntry
 	resolvedCurr map[ownerCacheKey]resolvedChainEntry
 	resolvedPrev map[ownerCacheKey]resolvedChainEntry
+	gen          atomic.Uint64
 
 	flightMu sync.Mutex
 	flights  map[ownerCacheKey]*parentFlight
@@ -115,6 +118,7 @@ func NewWorkloadResolver() *WorkloadResolver {
 
 // Invalidate drops cached owner metadata (e.g. after hot-widening the annotation whitelist).
 func (r *WorkloadResolver) Invalidate() {
+	r.gen.Add(1)
 	r.mu.Lock()
 	clear(r.parentCurr)
 	r.parentPrev = nil
@@ -153,6 +157,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		}
 	}
 
+	startGen := r.gen.Load()
 	var seen [maxOwnerClimbDepth]visitKey
 	seenCount := 0
 	chain := make([]meteringv1alpha1.ObjectReference, 0, 2)
@@ -212,7 +217,7 @@ func (r *WorkloadResolver) ResolveWithMetadata(
 		return ResolvedWorkload{WorkloadRef: selfRef}
 	}
 	workloadRef := chain[len(chain)-1]
-	if cacheable {
+	if cacheable && r.gen.Load() == startGen {
 		if minExp.IsZero() {
 			minExp = time.Now().Add(positiveOwnerTTL)
 		}
@@ -280,13 +285,19 @@ func (r *WorkloadResolver) lookupParentSingleflight(
 	r.flights[cacheKey] = fl
 	r.flightMu.Unlock()
 
-	entry, ok := r.fetchParentOwner(ctx, cacheKey, gv, get, namespace, owner)
-	fl.entry, fl.ok = entry, ok
-	close(fl.done)
+	// Detach from leader cancellation with a bounded timeout so one canceled caller never aborts
+	// coalesced healthy followers, and always clean up the flight on panic.
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ownerSingleflightTime)
+	defer cancel()
+	defer func() {
+		r.flightMu.Lock()
+		delete(r.flights, cacheKey)
+		r.flightMu.Unlock()
+		close(fl.done)
+	}()
 
-	r.flightMu.Lock()
-	delete(r.flights, cacheKey)
-	r.flightMu.Unlock()
+	entry, ok := r.fetchParentOwner(fetchCtx, cacheKey, gv, get, namespace, owner)
+	fl.entry, fl.ok = entry, ok
 	return entry, ok
 }
 
@@ -298,20 +309,21 @@ func (r *WorkloadResolver) fetchParentOwner(
 	namespace string,
 	owner *metav1.OwnerReference,
 ) (parentEntry, bool) {
+	startGen := r.gen.Load()
 	metaObj := &metav1.PartialObjectMetadata{}
 	metaObj.SetGroupVersionKind(gv.WithKind(owner.Kind))
 	err := get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, metaObj)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			entry := parentEntry{forbiddenOwner: cloneOwnerRef(owner), exp: time.Now().Add(negativeOwnerTTL)}
-			if owner.UID != "" {
+			if owner.UID != "" && r.gen.Load() == startGen {
 				r.storeParent(cacheKey, entry)
 			}
 			return entry, true
 		}
 		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
 			entry := parentEntry{exp: time.Now().Add(negativeOwnerTTL)}
-			if owner.UID != "" {
+			if owner.UID != "" && r.gen.Load() == startGen {
 				r.storeParent(cacheKey, entry)
 			}
 			return entry, true
@@ -323,7 +335,7 @@ func (r *WorkloadResolver) fetchParentOwner(
 	// objects like Node/PV/Namespace) and negatively cache UID spoofing mismatches.
 	if metaObj.Namespace != namespace || (owner.UID != "" && metaObj.UID != "" && metaObj.UID != owner.UID) {
 		entry := parentEntry{rejected: true, exp: time.Now().Add(negativeOwnerTTL)}
-		if owner.UID != "" {
+		if owner.UID != "" && r.gen.Load() == startGen {
 			r.storeParent(cacheKey, entry)
 		}
 		return entry, true
@@ -335,7 +347,7 @@ func (r *WorkloadResolver) fetchParentOwner(
 		labels:      sanitizeLabels(metaObj.Labels),
 		annotations: projectAnnotations(metaObj.Annotations),
 	}
-	if owner.UID != "" {
+	if owner.UID != "" && r.gen.Load() == startGen {
 		r.storeParent(cacheKey, entry)
 	}
 	return entry, true

@@ -309,7 +309,10 @@ type UsageCollector struct {
 	provider           func() []MeterEngineView
 	trackedExtByMeter  map[string]map[string]struct{}
 	overflowExtByMeter map[string]map[string]struct{}
+	overflowCapHit     map[string]bool
 	reportedOverflow   map[string]uint64
+	meterEngine        map[string]*metering.Engine
+	deletedMeters      map[string]*metering.Engine
 }
 
 // NewUsageCollector constructs a lazy real-time usage collector.
@@ -317,7 +320,10 @@ func NewUsageCollector() *UsageCollector {
 	return &UsageCollector{
 		trackedExtByMeter:  make(map[string]map[string]struct{}),
 		overflowExtByMeter: make(map[string]map[string]struct{}),
+		overflowCapHit:     make(map[string]bool),
 		reportedOverflow:   make(map[string]uint64),
+		meterEngine:        make(map[string]*metering.Engine),
+		deletedMeters:      make(map[string]*metering.Engine),
 	}
 }
 
@@ -367,6 +373,19 @@ func (c *UsageCollector) Collect(ch chan<- prometheus.Metric) {
 		meter := metering.SanitizeLabelValue(v.Meter)
 
 		c.mu.Lock()
+		// Ignore stale views snapshotted concurrently with DeleteMeterMetrics for this Engine.
+		if deletedEng, ok := c.deletedMeters[meter]; ok && deletedEng == v.Engine {
+			c.mu.Unlock()
+			continue
+		}
+		if prevEng, ok := c.meterEngine[meter]; ok && prevEng != v.Engine {
+			delete(c.reportedOverflow, meter)
+			delete(c.trackedExtByMeter, meter)
+			delete(c.overflowExtByMeter, meter)
+			delete(c.overflowCapHit, meter)
+		}
+		c.meterEngine[meter] = v.Engine
+		delete(c.deletedMeters, meter)
 		if prev := c.reportedOverflow[meter]; overflows > prev {
 			MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeWorkload).Add(float64(overflows - prev))
 			c.reportedOverflow[meter] = overflows
@@ -467,8 +486,11 @@ func (c *UsageCollector) boundExtendedLabel(meter, extName string) string {
 	if _, seen := ov[san]; !seen {
 		if len(ov) < 1024 {
 			ov[san] = struct{}{}
+			MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
+		} else if !c.overflowCapHit[meter] {
+			c.overflowCapHit[meter] = true
+			MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
 		}
-		MetricCardinalityOverflowTotal.WithLabelValues(overflowTypeExtended).Inc()
 	}
 	return overflowExtendedLabel
 }
@@ -605,9 +627,34 @@ func SetShardStats(cluster, meter, shard string, activeSlots int, topRatio, seal
 	ShardSealLagSecondsGauge.WithLabelValues(c, m, s).Set(sealLagSeconds)
 }
 
-// DeleteMeterMetrics removes every per-meter series of a paused or deleted meter (BUG-08).
+// DeletePausedMeterMetrics removes per-meter gauge/counter series for a paused meter without
+// clearing UsageCollector's tracked extended-resource allowlist or reported overflow watermark,
+// so resuming the same Engine never double-counts overflows or reshuffles extended labels.
+func DeletePausedMeterMetrics(meter string) {
+	san := metering.SanitizeLabelValue(meter)
+	deleteMeterSeries(san)
+}
+
+// DeleteMeterMetrics removes every per-meter series of a deleted meter (BUG-08).
 func DeleteMeterMetrics(meter string) {
 	san := metering.SanitizeLabelValue(meter)
+	deleteMeterSeries(san)
+	DefaultUsageCollector.mu.Lock()
+	if eng, ok := DefaultUsageCollector.meterEngine[san]; ok {
+		if len(DefaultUsageCollector.deletedMeters) >= 1024 {
+			clear(DefaultUsageCollector.deletedMeters)
+		}
+		DefaultUsageCollector.deletedMeters[san] = eng
+		delete(DefaultUsageCollector.meterEngine, san)
+	}
+	delete(DefaultUsageCollector.reportedOverflow, san)
+	delete(DefaultUsageCollector.trackedExtByMeter, san)
+	delete(DefaultUsageCollector.overflowExtByMeter, san)
+	delete(DefaultUsageCollector.overflowCapHit, san)
+	DefaultUsageCollector.mu.Unlock()
+}
+
+func deleteMeterSeries(san string) {
 	m := prometheus.Labels{labelMeter: san}
 	WindowsSealedTotal.DeletePartialMatch(m)
 	TrackedResourcesGauge.DeletePartialMatch(m)
@@ -621,11 +668,6 @@ func DeleteMeterMetrics(meter string) {
 	ShardActiveSlotsGauge.DeletePartialMatch(m)
 	ShardTopNamespaceRatioGauge.DeletePartialMatch(m)
 	ShardSealLagSecondsGauge.DeletePartialMatch(m)
-	DefaultUsageCollector.mu.Lock()
-	delete(DefaultUsageCollector.reportedOverflow, san)
-	delete(DefaultUsageCollector.trackedExtByMeter, san)
-	delete(DefaultUsageCollector.overflowExtByMeter, san)
-	DefaultUsageCollector.mu.Unlock()
 }
 
 // Result maps an error to the "success"/"error" metric label value.

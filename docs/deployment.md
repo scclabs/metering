@@ -162,7 +162,7 @@ helm upgrade --install metering ./charts/metering -n metering-system \
 [`dist/install.yaml`](../dist/install.yaml) 由 `config/default` 生成，包含 CRD、RBAC（ClusterRole + `metering-system` 内的 Secret Role）、控制器 Deployment（指向发布镜像而非 `controller:latest`）、指标 Service 与集群级 `ValidatingAdmissionPolicy`（不包含错误 `namespace` 字段）：
 
 ```bash
-make build-installer IMG=ghcr.io/scclabs/metering:0.7.0
+make build-installer IMG=ghcr.io/scclabs/metering:0.8.0
 kubectl apply -f dist/install.yaml
 ```
 
@@ -170,10 +170,10 @@ kubectl apply -f dist/install.yaml
 
 ```bash
 make install
-make deploy IMG=ghcr.io/scclabs/metering:0.7.0
+make deploy IMG=ghcr.io/scclabs/metering:0.8.0
 ```
 
-> **Kustomize 与 Helm 的 RBAC 差异说明**：Helm Chart 默认仅开启核心计量权限，将 `rbac.features.snapshots`/`gatewayApi`/`podMetrics` 与辅助 ClusterRole（`rbac.helpers.enabled`）默认设为 `false`；Kustomize 的 `config/rbac/role.yaml` 包含全部内置控制器 RBAC 规则（用于生成与按需裁剪 Chart 模板），生产环境优先推荐通过 Helm `rbac.features.*` 按需裁剪最小权限。
+> **Kustomize 与 Helm 的 RBAC 差异说明**：Helm Chart 默认仅开启核心计量权限，将 `rbac.features.snapshots`/`gatewayApi`/`podMetrics` 与辅助 ClusterRole（`rbac.helpers.enabled`）默认设为 `false`（启用 `manager.peakUsageObservation.enabled=true` 时自动授予 `podMetrics` 只读权限）；Kustomize 的 `config/rbac/role.yaml` 包含核心与 `VolumeSnapshot` 控制器 RBAC 规则（不含可选的 Gateway API `gateways` 与 `metrics.k8s.io/pods` 规则），生产环境优先推荐通过 Helm `rbac.features.*` 按需裁剪最小权限。
 
 可选组件在 [`config/default/kustomization.yaml`](../config/default/kustomization.yaml) 中取消注释启用：`../prometheus`（ServiceMonitor）、`../network-policy`（入口与出口 NetworkPolicy）以及 `metrics_tls_patch.yaml`（从 Secret `metrics-server-cert` 挂载指标证书）。
 

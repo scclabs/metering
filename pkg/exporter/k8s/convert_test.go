@@ -221,3 +221,18 @@ func TestFromResourceUsageSummaryMappingAndNil(t *testing.T) {
 		t.Fatalf("unexpected nil summary: %+v", nilRec)
 	}
 }
+
+func TestFromResourceUsageSummaryPreservesEmptyDimensionValue(t *testing.T) {
+	s := sampleCRDUsageSummary()
+	s.Spec.Dimensions = nil
+	s.Spec.GroupByDimensions = map[string]string{convDimOrgKey: "", convDimTierKey: convDimTierVal}
+
+	rec := FromResourceUsageSummary(s, convFallbackCluster)
+	val, exists := rec.Dimensions[convDimOrgKey]
+	if !exists || val != "" {
+		t.Fatalf("expected empty dimension key %q to be preserved, got map=%v", convDimOrgKey, rec.Dimensions)
+	}
+	if rec.Dimensions[convDimTierKey] != convDimTierVal {
+		t.Fatalf("expected %q=%q, got %v", convDimTierKey, convDimTierVal, rec.Dimensions)
+	}
+}

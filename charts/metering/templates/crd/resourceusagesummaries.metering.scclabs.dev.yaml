@@ -349,13 +349,20 @@ spec:
             - message: windowClosed cannot be reverted from true to false
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
                 && self.windowClosed)'
-            - message: usage, activeSeconds, and recordCount are immutable once the
-                window is closed
+            - message: usage cannot be cleared once set
+              rule: '!has(oldSelf.usage) || has(self.usage)'
+            - message: sealedThrough cannot be cleared or decreased
+              rule: '!has(oldSelf.sealedThrough) || (has(self.sealedThrough) && self.sealedThrough
+                >= oldSelf.sealedThrough)'
+            - message: usage, activeSeconds, recordCount, and sealedThrough are immutable
+                once the window is closed
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
                 == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage)
                 && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds)
                 ? oldSelf.activeSeconds : 0)) && ((has(self.recordCount) ? self.recordCount
-                : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0))'
+                : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)) && (has(self.sealedThrough)
+                == has(oldSelf.sealedThrough)) && (!has(self.sealedThrough) || self.sealedThrough
+                == oldSelf.sealedThrough)'
             - message: activeSeconds and recordCount cannot decrease
               rule: '(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds)
                 ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount
@@ -363,6 +370,9 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: status cannot be cleared once set
+          rule: '!has(oldSelf.status) || has(self.status)'
     served: true
     storage: true
     subresources:

@@ -234,6 +234,20 @@ type VolumeSnapshotInfo struct {
 	RestoreSize *resource.Quantity
 }
 
+// Equal compares two VolumeSnapshotInfo values by content (comparing RestoreSize quantities by value).
+func (v VolumeSnapshotInfo) Equal(other VolumeSnapshotInfo) bool {
+	if v.ClassName != other.ClassName || v.ReadyToUse != other.ReadyToUse {
+		return false
+	}
+	if v.RestoreSize == nil && other.RestoreSize == nil {
+		return true
+	}
+	if v.RestoreSize == nil || other.RestoreSize == nil {
+		return false
+	}
+	return v.RestoreSize.Cmp(*other.RestoreSize) == 0
+}
+
 // ParseVolumeSnapshot extracts class, readiness and restore size from an unstructured VolumeSnapshot.
 func ParseVolumeSnapshot(vs *unstructured.Unstructured) VolumeSnapshotInfo {
 	if vs == nil {

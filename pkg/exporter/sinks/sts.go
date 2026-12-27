@@ -33,7 +33,9 @@ import (
 
 const (
 	webIdentityTokenRoot    = "/var/run/secrets"
-	defaultSTSSessionName   = "metering-s3-export"
+	defaultWebIdentityToken = "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+	forbiddenK8sSATokenPath = "kubernetes.io/serviceaccount"
+	defaultSTSSessionName   = "metering-controller"
 	defaultSTSTimeout       = 15 * time.Second
 	maxWebIdentityTokenSize = 64 << 10
 	maxSTSResponseBytes     = 64 << 10
@@ -50,7 +52,8 @@ type stsWebIdentityProvider struct {
 	tokenRel    string
 	sessionName string
 	endpoint    *url.URL
-	client      *http.Client
+	httpClient  *dynamicHTTPClient
+	timeout     time.Duration
 	now         func() time.Time
 
 	mu      sync.Mutex
@@ -80,12 +83,9 @@ func newSTSWebIdentityProvider(
 	sinkName string,
 	roleARN string,
 	tokenFile string,
-	stsEndpointRaw string,
-	region string,
+	stsEndpoint *url.URL,
 	sessionName string,
-	policy Policy,
-	insecureSkipVerify bool,
-	tlsMat TLSMaterial,
+	httpClient *dynamicHTTPClient,
 	timeout time.Duration,
 ) (*stsWebIdentityProvider, error) {
 	roleARN = strings.TrimSpace(roleARN)
@@ -96,16 +96,8 @@ func newSTSWebIdentityProvider(
 	if err != nil {
 		return nil, configError(sinkName, err.Error())
 	}
-	epRaw := strings.TrimSpace(stsEndpointRaw)
-	if epRaw == "" {
-		epRaw = fmt.Sprintf("%s://sts.%s.amazonaws.com", schemeHTTPS, region)
-	}
-	ep, err := ParseSinkURL(epRaw, policy)
-	if err != nil {
-		return nil, configError(sinkName, "invalid stsEndpoint: "+err.Error())
-	}
-	if ep.RawQuery != "" {
-		return nil, configError(sinkName, "invalid stsEndpoint: query string not allowed")
+	if stsEndpoint == nil {
+		return nil, configError(sinkName, "invalid stsEndpoint: endpoint is required")
 	}
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
@@ -114,28 +106,42 @@ func newSTSWebIdentityProvider(
 	if timeout <= 0 {
 		timeout = defaultSTSTimeout
 	}
-	client, err := newHTTPClient(policy, insecureSkipVerify, tlsMat, min(timeout, MaxSinkTimeout))
-	if err != nil {
-		return nil, configError(sinkName, err.Error())
-	}
 	return &stsWebIdentityProvider{
 		sinkName:    sinkName,
 		roleARN:     roleARN,
 		tokenRoot:   webIdentityTokenRoot,
 		tokenRel:    tokenRel,
 		sessionName: sessionName,
-		endpoint:    ep,
-		client:      client,
+		endpoint:    stsEndpoint,
+		httpClient:  httpClient,
+		timeout:     min(timeout, MaxSinkTimeout),
 		now:         time.Now,
 	}, nil
 }
 
-// validateWebIdentityTokenPath enforces that tokenFile lives strictly under /var/run/secrets/
-// and returns the relative path inside that root for os.OpenRoot sandboxing.
+func parseSTSEndpoint(stsEndpointRaw, region string, policy Policy) (*url.URL, bool, error) {
+	epRaw := strings.TrimSpace(stsEndpointRaw)
+	custom := epRaw != ""
+	if !custom {
+		epRaw = fmt.Sprintf("%s://sts.%s.amazonaws.com", schemeHTTPS, region)
+	}
+	ep, err := ParseSinkURL(epRaw, policy)
+	if err != nil {
+		return nil, custom, fmt.Errorf("invalid stsEndpoint: %w", err)
+	}
+	if ep.RawQuery != "" {
+		return nil, custom, errors.New("invalid stsEndpoint: query string not allowed")
+	}
+	return ep, custom, nil
+}
+
+// validateWebIdentityTokenPath enforces that tokenFile lives strictly under /var/run/secrets/,
+// defaults empty paths to the dedicated projected token path, and forbids reading the controller's
+// own Kubernetes API ServiceAccount mount (/var/run/secrets/kubernetes.io/serviceaccount/).
 func validateWebIdentityTokenPath(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
-		return "", errors.New("s3.webIdentity.tokenFile is required")
+		p = defaultWebIdentityToken
 	}
 	if strings.ContainsRune(p, 0) || strings.Contains(p, "..") {
 		return "", errors.New("s3.webIdentity.tokenFile must not contain '..' or NUL bytes")
@@ -148,6 +154,10 @@ func validateWebIdentityTokenPath(raw string) (string, error) {
 	cleaned := filepath.Clean(rel)
 	if cleaned == "" || cleaned == "." || !filepath.IsLocal(cleaned) {
 		return "", errors.New("s3.webIdentity.tokenFile must be a valid local path under /var/run/secrets/")
+	}
+	slash := filepath.ToSlash(cleaned)
+	if slash == forbiddenK8sSATokenPath || strings.HasPrefix(slash, forbiddenK8sSATokenPath+"/") {
+		return "", errors.New("s3.webIdentity.tokenFile must not reference the controller Kubernetes SA token mount")
 	}
 	return cleaned, nil
 }
@@ -177,21 +187,42 @@ func (p *stsWebIdentityProvider) Resolve(ctx context.Context) (Credentials, erro
 	p.flight = fl
 	p.mu.Unlock()
 
-	creds, exp, err := p.exchange(ctx)
-	p.mu.Lock()
-	if err == nil {
-		p.cached = creds
-		refreshAt := exp.Add(-stsRefreshSafetyMargin)
-		minAt := p.now().Add(minSTSCacheTTL)
-		if refreshAt.Before(minAt) {
-			refreshAt = minAt
+	exCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(p.timeout, defaultSTSTimeout))
+	defer cancel()
+
+	var (
+		creds Credentials
+		exp   time.Time
+		err   error
+	)
+	completed := false
+	defer func() {
+		p.mu.Lock()
+		if completed && err == nil {
+			p.cached = creds
+			refreshAt := exp.Add(-stsRefreshSafetyMargin)
+			minAt := p.now().Add(minSTSCacheTTL)
+			if refreshAt.Before(minAt) {
+				refreshAt = minAt
+			}
+			// Never cache credentials past their actual STS Expiration timestamp.
+			if refreshAt.After(exp) {
+				refreshAt = exp
+			}
+			p.expires = refreshAt
 		}
-		p.expires = refreshAt
-	}
-	fl.creds, fl.err = creds, err
-	close(fl.done)
-	p.flight = nil
-	p.mu.Unlock()
+		if !completed {
+			fl.err = &ExportError{Sink: p.sinkName, Class: ClassUnknown, Detail: "STS exchange aborted"}
+		} else {
+			fl.creds, fl.err = creds, err
+		}
+		p.flight = nil
+		close(fl.done)
+		p.mu.Unlock()
+	}()
+
+	creds, exp, err = p.exchange(exCtx)
+	completed = true
 	return creds, err
 }
 
@@ -201,6 +232,10 @@ func (p *stsWebIdentityProvider) exchange(ctx context.Context) (Credentials, tim
 		return Credentials{}, time.Time{}, &ExportError{
 			Sink: p.sinkName, Class: ClassCredentials, Detail: "read web identity token failed", Err: err,
 		}
+	}
+	cl, err := p.httpClient.get(ctx)
+	if err != nil {
+		return Credentials{}, time.Time{}, err
 	}
 	form := url.Values{
 		"Action":           {"AssumeRoleWithWebIdentity"},
@@ -219,7 +254,7 @@ func (p *stsWebIdentityProvider) exchange(ctx context.Context) (Credentials, tim
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 	req.Header.Set("Accept", "application/xml")
 
-	resp, err := p.client.Do(req)
+	resp, err := cl.Do(req)
 	if err != nil {
 		return Credentials{}, time.Time{}, transportError(p.sinkName, p.endpoint, err)
 	}
@@ -227,10 +262,15 @@ func (p *stsWebIdentityProvider) exchange(ctx context.Context) (Credentials, tim
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBodyBytes))
 	_ = resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
 		return Credentials{}, time.Time{}, &ExportError{
 			Sink:       p.sinkName,
 			Class:      ClassCredentials,
 			StatusCode: resp.StatusCode,
+			RetryAfter: retryAfter,
 			Detail: fmt.Sprintf("STS AssumeRoleWithWebIdentity at %s returned HTTP %d",
 				RedactURL(p.endpoint), resp.StatusCode),
 		}

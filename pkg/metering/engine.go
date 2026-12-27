@@ -17,9 +17,9 @@ limitations under the License.
 package metering
 
 import (
-	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +35,9 @@ const (
 	noEnd                   = math.MaxInt64
 	standaloneWorkloadName  = "_standalone"
 	overflowSeriesLabel     = "_overflow"
+	overflowExtSeriesLabel  = "_ext_overflow"
 	maxEngineWorkloadSeries = 10000
+	maxWorkloadExtKeys      = 64
 	numEngineStripes        = 32
 	maxFinishedPerStripe    = 4096
 )
@@ -89,27 +91,33 @@ type Attribution struct {
 	key        string
 }
 
-// NewAttribution builds an Attribution with a precomputed equality key.
+// NewAttribution builds an Attribution with a precomputed collision-free length-prefixed equality key.
 func NewAttribution(
 	workload meteringv1alpha1.ObjectReference,
 	chain []meteringv1alpha1.ObjectReference,
 	dims map[string]string,
 ) *Attribution {
 	var b strings.Builder
-	writeRef := func(r meteringv1alpha1.ObjectReference) {
-		b.WriteString(r.APIVersion)
-		b.WriteByte('|')
-		b.WriteString(r.Kind)
-		b.WriteByte('|')
-		b.WriteString(r.Name)
-		b.WriteByte('|')
-		b.WriteString(r.UID)
+	writeStr := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
 		b.WriteByte(';')
 	}
+	writeRef := func(r meteringv1alpha1.ObjectReference) {
+		writeStr(r.APIVersion)
+		writeStr(r.Kind)
+		writeStr(r.Name)
+		writeStr(r.UID)
+	}
 	writeRef(workload)
+	b.WriteString(strconv.Itoa(len(chain)))
+	b.WriteByte('#')
 	for _, r := range chain {
 		writeRef(r)
 	}
+	b.WriteString(strconv.Itoa(len(dims)))
+	b.WriteByte('#')
 	if len(dims) > 0 {
 		keys := make([]string, 0, len(dims))
 		for k := range dims {
@@ -117,10 +125,8 @@ func NewAttribution(
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			b.WriteByte(0)
-			b.WriteString(k)
-			b.WriteByte('=')
-			b.WriteString(dims[k])
+			writeStr(k)
+			writeStr(dims[k])
 		}
 	}
 	return &Attribution{Workload: workload, OwnerChain: chain, Dims: dims, key: b.String()}
@@ -269,18 +275,25 @@ type Sealed struct {
 	Persisted   bool
 }
 
+type finishedRecord struct {
+	end      int64
+	terminal bool
+}
+
 type engineStripe struct {
-	mu           sync.RWMutex
-	index        map[UIDKey]int32
-	slots        []Slot
-	meta         []slotMeta
-	rawUIDs      map[int32]string
-	ext          map[int32][]ExtEntry
-	peaks        map[int32]peakSample
-	nsCounts     map[uint32]int32
-	kindCounts   [8]int32
-	finishedCurr map[UIDKey]int64
-	finishedPrev map[UIDKey]int64
+	mu              sync.RWMutex
+	index           map[UIDKey]int32
+	slots           []Slot
+	meta            []slotMeta
+	rawUIDs         map[int32]string
+	ext             map[int32][]ExtEntry
+	peaks           map[int32]peakSample
+	nsCounts        map[uint32]int32
+	kindCounts      [8]int32
+	finishedCurr    map[UIDKey]finishedRecord
+	finishedPrev    map[UIDKey]finishedRecord
+	sealedWorkloads map[WorkloadSeriesKey]*WorkloadTotals
+	workloadOverflw uint64
 }
 
 // Engine integrates resource-seconds for every resource matched by one ResourceMeter on an
@@ -306,13 +319,10 @@ type Engine struct {
 	types     []slotType
 	typesSnap atomic.Pointer[[]slotType]
 
+	peakInitOnce    sync.Once
 	peakIndexActive atomic.Bool
 	podNameMu       sync.RWMutex
 	podNameIdx      map[podNameKey]UIDKey
-
-	sealedMu        sync.RWMutex
-	sealedWorkloads map[WorkloadSeriesKey]*WorkloadTotals
-	workloadOverflw uint64
 }
 
 func kindOrd(k meteringv1alpha1.MeteredResourceKind) int {
@@ -343,12 +353,11 @@ func NewEngine(window time.Duration) *Engine {
 		step = int64(meteringv1alpha1.DefaultWindowDuration / time.Second)
 	}
 	e := &Engine{
-		step:            step,
-		nsNames:         []string{""},
-		nsRef:           []int32{0},
-		nsIDs:           make(map[string]uint32),
-		types:           make([]slotType, 0, 8),
-		sealedWorkloads: make(map[WorkloadSeriesKey]*WorkloadTotals),
+		step:    step,
+		nsNames: []string{""},
+		nsRef:   []int32{0},
+		nsIDs:   make(map[string]uint32),
+		types:   make([]slotType, 0, 8),
 	}
 	nsInit := []string{""}
 	e.nsSnap.Store(&nsInit)
@@ -357,6 +366,7 @@ func NewEngine(window time.Duration) *Engine {
 	for i := range e.stripes {
 		e.stripes[i].index = make(map[UIDKey]int32)
 		e.stripes[i].nsCounts = make(map[uint32]int32)
+		e.stripes[i].sealedWorkloads = make(map[WorkloadSeriesKey]*WorkloadTotals)
 	}
 	return e
 }
@@ -609,32 +619,37 @@ func (e *Engine) idOf(st *engineStripe, i int32) ResourceID {
 	}
 }
 
-func (st *engineStripe) markFinishedLocked(k UIDKey, end int64) {
+func (st *engineStripe) markFinishedLocked(k UIDKey, end int64, terminal bool) {
 	if st.finishedCurr == nil {
-		st.finishedCurr = make(map[UIDKey]int64, 64)
+		st.finishedCurr = make(map[UIDKey]finishedRecord, 64)
 	}
-	if prev, ok := st.finishedCurr[k]; ok && prev >= end {
-		return
+	if prev, ok := st.finishedCurr[k]; ok {
+		if prev.terminal && (!terminal || prev.end >= end) {
+			return
+		}
+		if prev.terminal == terminal && prev.end >= end {
+			return
+		}
 	}
 	if len(st.finishedCurr) >= maxFinishedPerStripe {
 		st.finishedPrev = st.finishedCurr
-		st.finishedCurr = make(map[UIDKey]int64, 256)
+		st.finishedCurr = make(map[UIDKey]finishedRecord, 256)
 	}
-	st.finishedCurr[k] = end
+	st.finishedCurr[k] = finishedRecord{end: end, terminal: terminal}
 }
 
-func (st *engineStripe) lookupFinishedLocked(k UIDKey) (int64, bool) {
+func (st *engineStripe) lookupFinishedLocked(k UIDKey) (finishedRecord, bool) {
 	if st.finishedCurr != nil {
-		if end, ok := st.finishedCurr[k]; ok {
-			return end, true
+		if rec, ok := st.finishedCurr[k]; ok {
+			return rec, true
 		}
 	}
 	if st.finishedPrev != nil {
-		if end, ok := st.finishedPrev[k]; ok {
-			return end, true
+		if rec, ok := st.finishedPrev[k]; ok {
+			return rec, true
 		}
 	}
-	return 0, false
+	return finishedRecord{}, false
 }
 
 func (e *Engine) setMetaLocked(
@@ -753,7 +768,7 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 	moved := false
 	if ok && e.nsName(st.meta[i].nsID) != o.ID.Namespace {
 		// Attribution moved to another tenant (e.g. Node tenant label change): close and reopen.
-		dst = e.finishLocked(st, i, now, dst, false)
+		dst = e.finishLocked(st, i, now, dst, false, false)
 		ok, moved = false, true
 	}
 	end := int64(noEnd)
@@ -768,7 +783,7 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 			}
 			st.slots[i].Flags |= flagLive
 			if end != noEnd {
-				dst = e.finishLocked(st, i, end, dst, true)
+				dst = e.finishLocked(st, i, end, dst, true, true)
 			}
 		}
 		return dst
@@ -776,13 +791,16 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 	start := FloorSec(o.Start)
 	rate, ext := o.Rate, o.Ext
 	if !ok {
-		// ROB-02: Never re-integrate or double-seal an already-finished UID when a stale Update/Delete arrives.
-		if end != noEnd {
-			if prevEnd, done := st.lookupFinishedLocked(uidKey); done && end <= prevEnd {
+		// ROB-02: Never resurrect or double-seal an already-finished UID when a stale Update or
+		// late Delete arrives; for non-terminal Forget->Observe re-matches, clamp begin >= prevEnd.
+		var minBegin int64
+		if rec, done := st.lookupFinishedLocked(uidKey); done {
+			if rec.terminal {
 				return dst
 			}
+			minBegin = max(rec.end, now)
 		}
-		begin := max(start, floor)
+		begin := max(start, floor, minBegin)
 		if moved || (synced && start < syncedAt) {
 			begin = max(begin, now)
 		}
@@ -800,7 +818,7 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 			Rate: rate, Flags: flags,
 		}
 		e.setMetaLocked(st, i, o.ID, uidKey, canonical, o.Attr, true)
-		st.setExtLocked(i, ext)
+		st.setExtLocked(i, cloneExtRates(ext))
 		st.index[uidKey] = i
 	} else {
 		s := &st.slots[i]
@@ -836,7 +854,7 @@ func (e *Engine) Observe(o *Observation, now int64, dst []Sealed) []Sealed {
 		s.Flags |= flagLive
 	}
 	if end != noEnd {
-		dst = e.finishLocked(st, i, end, dst, true)
+		dst = e.finishLocked(st, i, end, dst, true, true)
 	}
 	return dst
 }
@@ -848,7 +866,7 @@ func (e *Engine) Forget(uid string, t int64, dst []Sealed) []Sealed {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if i, ok := st.index[uidKey]; ok {
-		dst = e.finishLocked(st, i, t, dst, true)
+		dst = e.finishLocked(st, i, t, dst, true, false)
 	}
 	return dst
 }
@@ -889,8 +907,12 @@ func (e *Engine) Checkpoint(now int64, seals, cps []Sealed) ([]Sealed, []Sealed)
 			if sl.Flags&flagDirty == 0 {
 				continue
 			}
-			sl.Flags = (sl.Flags &^ flagDirty) | flagPersisted
+			// Never emit a phantom 0-second checkpoint for a newly observed or paused slot.
+			if sl.Active == 0 && sl.Flags&flagPersisted == 0 {
+				continue
+			}
 			cps = append(cps, e.snapshotLocked(st, idx, false, false))
+			sl.Flags = (sl.Flags &^ flagDirty) | flagPersisted
 		}
 		st.mu.Unlock()
 	}
@@ -962,7 +984,7 @@ func (e *Engine) ReapUnseen(dst []Sealed) []Sealed {
 		for i := int32(len(st.slots)) - 1; i >= 0; i-- {
 			sl := &st.slots[i]
 			if sl.Flags&flagRestored != 0 && sl.Flags&flagLive == 0 {
-				dst = e.finishLocked(st, i, sl.mark(), dst, true)
+				dst = e.finishLocked(st, i, sl.mark(), dst, true, true)
 			}
 		}
 		st.mu.Unlock()
@@ -979,10 +1001,16 @@ func (e *Engine) SealNamespace(ns string, t int64, dst []Sealed) []Sealed {
 	for s := range e.stripes {
 		st := &e.stripes[s]
 		st.mu.Lock()
+		// Guard against ABA nsID recycling: once nsRef drops to 0 and nsID is reassigned to a
+		// different namespace, zero slots remain for ns across all remaining stripes.
+		if e.nsName(nsID) != ns {
+			st.mu.Unlock()
+			break
+		}
 		if st.nsCounts[nsID] > 0 {
 			for i := int32(len(st.slots)) - 1; i >= 0; i-- {
 				if st.meta[i].nsID == nsID {
-					dst = e.finishLocked(st, i, t, dst, true)
+					dst = e.finishLocked(st, i, t, dst, true, true)
 				}
 			}
 		}
@@ -997,7 +1025,7 @@ func (e *Engine) SealAll(t int64, dst []Sealed) []Sealed {
 		st := &e.stripes[s]
 		st.mu.Lock()
 		for i := int32(len(st.slots)) - 1; i >= 0; i-- {
-			dst = e.finishLocked(st, i, t, dst, true)
+			dst = e.finishLocked(st, i, t, dst, true, true)
 		}
 		st.mu.Unlock()
 	}
@@ -1047,7 +1075,7 @@ func (e *Engine) RecordPeakByName(ns, name string, cpuMilli, memBytes int64) {
 	}
 	st := e.stripeFor(uidKey)
 	st.mu.Lock()
-	if i, ok := st.index[uidKey]; ok {
+	if i, ok := st.index[uidKey]; ok && e.nsName(st.meta[i].nsID) == ns && st.meta[i].name == name {
 		if st.peaks == nil {
 			st.peaks = make(map[int32]peakSample)
 		}
@@ -1067,31 +1095,31 @@ func (e *Engine) RecordPeakByName(ns, name string, cpuMilli, memBytes int64) {
 }
 
 func (e *Engine) initPodNameIndex() {
-	type entry struct {
-		k   podNameKey
-		uid UIDKey
-	}
-	var all []entry
-	for s := range e.stripes {
-		st := &e.stripes[s]
-		st.mu.RLock()
-		for i := range st.meta {
-			m := &st.meta[i]
-			if e.typeOf(m.typ).kind == meteringv1alpha1.MeteredKindPod {
-				all = append(all, entry{k: podNameKey{nsID: m.nsID, name: m.name}, uid: m.uidKey})
-			}
-		}
-		st.mu.RUnlock()
-	}
-	e.podNameMu.Lock()
-	if e.podNameIdx == nil {
-		e.podNameIdx = make(map[podNameKey]UIDKey, len(all))
-		for _, item := range all {
-			e.podNameIdx[item.k] = item.uid
-		}
+	e.peakInitOnce.Do(func() {
+		e.podNameMu.Lock()
+		e.podNameIdx = make(map[podNameKey]UIDKey, 256)
 		e.peakIndexActive.Store(true)
-	}
-	e.podNameMu.Unlock()
+		e.podNameMu.Unlock()
+
+		// Scan stripes under st.mu.RLock -> podNameMu.Lock (matching setMetaLocked/releaseLocked
+		// lock order) so concurrently added/removed Pods are never missed or leaked.
+		for s := range e.stripes {
+			st := &e.stripes[s]
+			st.mu.RLock()
+			e.podNameMu.Lock()
+			for i := range st.meta {
+				m := &st.meta[i]
+				if e.typeOf(m.typ).kind == meteringv1alpha1.MeteredKindPod {
+					k := podNameKey{nsID: m.nsID, name: m.name}
+					if _, exists := e.podNameIdx[k]; !exists {
+						e.podNameIdx[k] = m.uidKey
+					}
+				}
+			}
+			e.podNameMu.Unlock()
+			st.mu.RUnlock()
+		}
+	})
 }
 
 // UIDs returns the tracked resource IDs of one kind (all kinds when kind is empty).
@@ -1111,25 +1139,45 @@ func (e *Engine) UIDs(kind meteringv1alpha1.MeteredResourceKind) []ResourceID {
 }
 
 // CollectWorkloadTotals lazily computes real-time cumulative resource-seconds per workload at
-// wall-clock second now by summing folded sealed windows and every live slot's current integral
-// using stripe read locks without mutating slot state or blocking other stripes.
+// wall-clock second now by summing each stripe's folded sealed windows and live slot integrals
+// atomically under the same stripe read lock (preventing counter dips across seal boundaries).
 func (e *Engine) CollectWorkloadTotals(now int64) (samples []WorkloadSeriesSample, overflows uint64) {
-	e.sealedMu.RLock()
-	acc := make(map[WorkloadSeriesKey]*WorkloadTotals, len(e.sealedWorkloads)+64)
-	for k, v := range e.sealedWorkloads {
-		cp := *v
-		if len(v.Ext) > 0 {
-			cp.Ext = maps.Clone(v.Ext)
+	acc := make(map[WorkloadSeriesKey]*WorkloadTotals, 64)
+	getOrCreate := func(k WorkloadSeriesKey) *WorkloadTotals {
+		dst, ok := acc[k]
+		if !ok {
+			if len(acc) >= maxEngineWorkloadSeries {
+				k = WorkloadSeriesKey{
+					Namespace:    overflowSeriesLabel,
+					WorkloadKind: overflowSeriesLabel,
+					WorkloadName: overflowSeriesLabel,
+				}
+				dst = acc[k]
+			}
+			if dst == nil {
+				dst = &WorkloadTotals{}
+				acc[k] = dst
+			}
 		}
-		acc[k] = &cp
+		return dst
 	}
-	overflows = e.workloadOverflw
-	e.sealedMu.RUnlock()
 
 	paused := e.paused.Load()
 	for s := range e.stripes {
 		st := &e.stripes[s]
 		st.mu.RLock()
+		overflows += st.workloadOverflw
+		for k, v := range st.sealedWorkloads {
+			dst := getOrCreate(k)
+			dst.CPU = satAdd(dst.CPU, v.CPU)
+			dst.Mem = satAdd(dst.Mem, v.Mem)
+			dst.Eph = satAdd(dst.Eph, v.Eph)
+			dst.Storage = satAdd(dst.Storage, v.Storage)
+			dst.SnapshotStorage = satAdd(dst.SnapshotStorage, v.SnapshotStorage)
+			for ek, ev := range v.Ext {
+				addBoundedExt(dst, ek, ev)
+			}
+		}
 		for idx := range st.slots {
 			sl := &st.slots[idx]
 			var dt int64
@@ -1145,21 +1193,7 @@ func (e *Engine) CollectWorkloadTotals(now int64) (samples []WorkloadSeriesSampl
 				continue
 			}
 			k := e.slotWorkloadKeyLocked(st, int32(idx))
-			dst, ok := acc[k]
-			if !ok {
-				if len(acc) >= maxEngineWorkloadSeries {
-					k = WorkloadSeriesKey{
-						Namespace:    overflowSeriesLabel,
-						WorkloadKind: overflowSeriesLabel,
-						WorkloadName: overflowSeriesLabel,
-					}
-					dst = acc[k]
-				}
-				if dst == nil {
-					dst = &WorkloadTotals{}
-					acc[k] = dst
-				}
-			}
+			dst := getOrCreate(k)
 			isSnap := e.typeOf(st.meta[idx].typ).kind == meteringv1alpha1.MeteredKindVolumeSnapshot
 			addVecToWorkloadTotals(dst, u, isSnap)
 			for j := range ext {
@@ -1168,10 +1202,7 @@ func (e *Engine) CollectWorkloadTotals(now int64) (samples []WorkloadSeriesSampl
 					val = satAdd(val, satMul(ext[j].Rate, dt))
 				}
 				if val > 0 {
-					if dst.Ext == nil {
-						dst.Ext = make(map[string]int64, len(ext))
-					}
-					dst.Ext[ext[j].Name] = satAdd(dst.Ext[ext[j].Name], val)
+					addBoundedExt(dst, ext[j].Name, val)
 				}
 			}
 		}
@@ -1182,6 +1213,19 @@ func (e *Engine) CollectWorkloadTotals(now int64) (samples []WorkloadSeriesSampl
 		out = append(out, WorkloadSeriesSample{Key: k, Totals: *v})
 	}
 	return out, overflows
+}
+
+func addBoundedExt(dst *WorkloadTotals, name string, val int64) {
+	if val <= 0 {
+		return
+	}
+	if dst.Ext == nil {
+		dst.Ext = make(map[string]int64, 4)
+	}
+	if _, exists := dst.Ext[name]; !exists && len(dst.Ext) >= maxWorkloadExtKeys {
+		name = overflowExtSeriesLabel
+	}
+	dst.Ext[name] = satAdd(dst.Ext[name], val)
 }
 
 func (e *Engine) slotWorkloadKeyLocked(st *engineStripe, i int32) WorkloadSeriesKey {
@@ -1215,33 +1259,26 @@ func (e *Engine) foldSealedWorkloadLocked(st *engineStripe, i int32) {
 	k := e.slotWorkloadKeyLocked(st, i)
 	isSnap := e.typeOf(st.meta[i].typ).kind == meteringv1alpha1.MeteredKindVolumeSnapshot
 
-	e.sealedMu.Lock()
-	dst, ok := e.sealedWorkloads[k]
+	dst, ok := st.sealedWorkloads[k]
 	if !ok {
-		if len(e.sealedWorkloads) >= maxEngineWorkloadSeries {
-			e.workloadOverflw++
+		if len(st.sealedWorkloads) >= maxEngineWorkloadSeries/numEngineStripes+1 {
+			st.workloadOverflw++
 			k = WorkloadSeriesKey{
 				Namespace:    overflowSeriesLabel,
 				WorkloadKind: overflowSeriesLabel,
 				WorkloadName: overflowSeriesLabel,
 			}
-			dst = e.sealedWorkloads[k]
+			dst = st.sealedWorkloads[k]
 		}
 		if dst == nil {
 			dst = &WorkloadTotals{}
-			e.sealedWorkloads[k] = dst
+			st.sealedWorkloads[k] = dst
 		}
 	}
 	addVecToWorkloadTotals(dst, sl.Acc, isSnap)
 	for j := range ext {
-		if ext[j].Acc > 0 {
-			if dst.Ext == nil {
-				dst.Ext = make(map[string]int64, len(ext))
-			}
-			dst.Ext[ext[j].Name] = satAdd(dst.Ext[ext[j].Name], ext[j].Acc)
-		}
+		addBoundedExt(dst, ext[j].Name, ext[j].Acc)
 	}
-	e.sealedMu.Unlock()
 }
 
 func addVecToWorkloadTotals(dst *WorkloadTotals, u Vec, isSnapshot bool) {
@@ -1386,7 +1423,9 @@ func (e *Engine) advanceLocked(st *engineStripe, i int32, t int64, dst []Sealed)
 }
 
 // finishLocked integrates slot i up to end, seals its final partial window and releases it.
-func (e *Engine) finishLocked(st *engineStripe, i int32, end int64, dst []Sealed, recordFinished bool) []Sealed {
+func (e *Engine) finishLocked(
+	st *engineStripe, i int32, end int64, dst []Sealed, recordFinished, terminal bool,
+) []Sealed {
 	s := &st.slots[i]
 	uidKey := st.meta[i].uidKey
 	end = max(end, s.mark())
@@ -1400,7 +1439,7 @@ func (e *Engine) finishLocked(st *engineStripe, i int32, end int64, dst []Sealed
 	}
 	e.releaseLocked(st, i)
 	if recordFinished {
-		st.markFinishedLocked(uidKey, end)
+		st.markFinishedLocked(uidKey, end, terminal)
 	}
 	return dst
 }
@@ -1448,27 +1487,47 @@ func RatesFor(kind meteringv1alpha1.MeteredResourceKind, reqs corev1.ResourceLis
 		}
 		switch name {
 		case corev1.ResourceCPU:
-			v.CPU = satAdd(v.CPU, q.MilliValue())
+			v.CPU = satAdd(v.CPU, SafeMilliValue(q))
 		case corev1.ResourceMemory:
-			v.Mem = satAdd(v.Mem, q.Value())
+			v.Mem = satAdd(v.Mem, SafeValue(q))
 		case corev1.ResourceEphemeralStorage:
-			v.Eph = satAdd(v.Eph, q.Value())
+			v.Eph = satAdd(v.Eph, SafeValue(q))
 		case corev1.ResourceStorage:
 			switch kind {
 			case meteringv1alpha1.MeteredKindPVC, meteringv1alpha1.MeteredKindResourceQuota,
 				meteringv1alpha1.MeteredKindVolumeSnapshot:
-				v.Storage = satAdd(v.Storage, q.Value())
+				v.Storage = satAdd(v.Storage, SafeValue(q))
 			default:
-				v.Eph = satAdd(v.Eph, q.Value())
+				v.Eph = satAdd(v.Eph, SafeValue(q))
 			}
 		default:
-			ext = append(ext, ExtEntry{Name: string(name), Rate: q.Value()})
+			if rate := SafeValue(q); rate > 0 {
+				ext = append(ext, ExtEntry{Name: string(name), Rate: rate})
+			}
 		}
 	}
 	if len(ext) > 1 {
 		slices.SortFunc(ext, func(a, b ExtEntry) int { return strings.Compare(a.Name, b.Name) })
 	}
 	return v, ext
+}
+
+// cloneExtRates copies caller-provided extended rates with Acc zeroed so Engine never aliases
+// caller-owned slices or imports stale accumulators.
+func cloneExtRates(in []ExtEntry) []ExtEntry {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ExtEntry, 0, len(in))
+	for _, x := range in {
+		if x.Rate > 0 {
+			out = append(out, ExtEntry{Name: x.Name, Rate: x.Rate})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // extRatesEqual compares sorted extended rate slices in O(E) without nested loops.
@@ -1510,7 +1569,9 @@ func mergeExtRates(cur, want []ExtEntry) []ExtEntry {
 			}
 			ci++
 		case cmpName > 0:
-			out = append(out, want[wi])
+			if want[wi].Rate > 0 {
+				out = append(out, ExtEntry{Name: want[wi].Name, Rate: want[wi].Rate})
+			}
 			wi++
 		default:
 			out = append(out, ExtEntry{Name: want[wi].Name, Rate: want[wi].Rate, Acc: cur[ci].Acc})
@@ -1525,7 +1586,11 @@ func mergeExtRates(cur, want []ExtEntry) []ExtEntry {
 			out = append(out, c)
 		}
 	}
-	out = append(out, want[wi:]...)
+	for ; wi < len(want); wi++ {
+		if want[wi].Rate > 0 {
+			out = append(out, ExtEntry{Name: want[wi].Name, Rate: want[wi].Rate})
+		}
+	}
 	if len(out) == 0 {
 		return nil
 	}

@@ -67,7 +67,9 @@ type ResourceUsageSummarySpec struct {
 
 // ResourceUsageSummaryStatus defines the aggregated usage state of a ResourceUsageSummary.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)) && ((has(self.recordCount) ? self.recordCount : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0))",message="usage, activeSeconds, and recordCount are immutable once the window is closed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.usage) || has(self.usage)",message="usage cannot be cleared once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.sealedThrough) || (has(self.sealedThrough) && self.sealedThrough >= oldSelf.sealedThrough)",message="sealedThrough cannot be cleared or decreased"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)) && ((has(self.recordCount) ? self.recordCount : 0) == (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)) && (has(self.sealedThrough) == has(oldSelf.sealedThrough)) && (!has(self.sealedThrough) || self.sealedThrough == oldSelf.sealedThrough)",message="usage, activeSeconds, recordCount, and sealedThrough are immutable once the window is closed"
 // +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0) && (has(self.recordCount) ? self.recordCount : 0) >= (has(oldSelf.recordCount) ? oldSelf.recordCount : 0)",message="activeSeconds and recordCount cannot decrease"
 type ResourceUsageSummaryStatus struct {
 	// RecordCount is the number of sealed per-resource windows aggregated into this summary.
@@ -105,6 +107,7 @@ type ResourceUsageSummaryStatus struct {
 // +kubebuilder:printcolumn:name="Exported",type="boolean",JSONPath=".status.exported"
 // +kubebuilder:printcolumn:name="CPUMilliSec",type="integer",JSONPath=".status.usage.cpuMilliCoreSeconds",priority=1
 
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || has(self.status)",message="status cannot be cleared once set"
 // ResourceUsageSummary is the Schema for the namespaced resourceusagesummaries API.
 type ResourceUsageSummary struct {
 	metav1.TypeMeta `json:",inline"`

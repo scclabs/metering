@@ -37,12 +37,13 @@ import (
 )
 
 const (
-	spillMagic       = "MWAL"
-	spillFileExt     = ".wal"
-	spillDirPerm     = 0o700
-	spillFilePerm    = 0o600
-	spillHeaderLen   = 12 // 4-byte magic + 4-byte entry count + 4-byte CRC32
-	maxSpillSegments = 1024
+	spillMagic                  = "MWAL"
+	spillFileExt                = ".wal"
+	spillDirPerm                = 0o700
+	spillFilePerm               = 0o600
+	spillHeaderLen              = 12 // 4-byte magic + 4-byte entry count + 4-byte CRC32
+	maxSpillSegments            = 1024
+	maxDecompressedSegmentBytes = 64 << 20 // 64 MiB gzip decompression safety cap
 )
 
 // SpillEntry is one durable record persisted in the local spillover WAL.
@@ -61,9 +62,10 @@ type SpillBatch struct {
 }
 
 type spillSegMeta struct {
-	name  string
-	size  int64
-	count int
+	name   string
+	size   int64
+	count  int
+	meters map[string]struct{}
 }
 
 // SpilloverWAL is a bounded, crash-safe, os.Root-sandboxed FIFO disk buffer for export batches
@@ -122,6 +124,25 @@ func (w *SpilloverWAL) Dropped() int64 {
 	return w.dropped.Load()
 }
 
+// HasMeter reports whether any pending WAL segment currently holds records for meterName.
+func (w *SpilloverWAL) HasMeter(meterName string) bool {
+	if w == nil || meterName == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.segments {
+		// If meter set wasn't parsed (legacy/unreadable header), conservatively treat as present.
+		if len(w.segments[i].meters) == 0 {
+			return true
+		}
+		if _, ok := w.segments[i].meters[meterName]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Append writes a batch of SpillEntries as one atomic, CRC32-verified, gzip-compressed WAL segment.
 // Encoding and compression run outside w.mu so writers do not block readers.
 func (w *SpilloverWAL) Append(entries []SpillEntry) error {
@@ -132,124 +153,251 @@ func (w *SpilloverWAL) Append(entries []SpillEntry) error {
 	if err != nil {
 		return err
 	}
+	meters := metersInEntries(entries)
 
+	var dropped int
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if int64(len(raw)) > w.maxBytes {
+		w.mu.Unlock()
 		w.recordDrop(len(entries))
 		return errors.New("spill segment exceeds max spillover bytes")
 	}
 
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
+		w.mu.Unlock()
 		return fmt.Errorf("open spill root: %w", err)
 	}
-	defer func() { _ = root.Close() }()
 
 	// Evict oldest segments until both byte cap and inode cap are satisfied.
 	for len(w.segments) > 0 && (w.bytes.Load()+int64(len(raw)) > w.maxBytes || len(w.segments) >= maxSpillSegments) {
 		oldest := w.segments[0]
 		if rmErr := root.Remove(oldest.name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			_ = root.Close()
+			w.mu.Unlock()
+			w.recordDrop(dropped)
 			return fmt.Errorf("evict spill segment %q: %w", oldest.name, rmErr)
 		}
 		w.segments = w.segments[1:]
 		w.subBytes(oldest.size)
-		w.recordDrop(max(oldest.count, 1))
+		dropped += max(oldest.count, 1)
 	}
 
 	seq := w.seq.Add(1)
 	// Sequence-first naming guarantees strict FIFO ordering even if NTP steps the wall clock backwards.
 	name := fmt.Sprintf("%016d-%020d%s", seq, time.Now().UTC().UnixNano(), spillFileExt)
-	if err := writeFileAtomicallyPerm(root, name, raw, spillFilePerm); err != nil {
-		return fmt.Errorf("write spill segment: %w", err)
+	writeErr := writeFileAtomicallyPerm(root, name, raw, spillFilePerm)
+	_ = root.Close()
+	if writeErr != nil {
+		w.mu.Unlock()
+		w.recordDrop(dropped)
+		return fmt.Errorf("write spill segment: %w", writeErr)
 	}
 	size := int64(len(raw))
-	w.segments = append(w.segments, spillSegMeta{name: name, size: size, count: len(entries)})
+	w.segments = append(w.segments, spillSegMeta{name: name, size: size, count: len(entries), meters: meters})
 	w.bytes.Add(size)
+	w.mu.Unlock()
+
+	w.recordDrop(dropped)
+	return nil
+}
+
+// UpdateSegment atomically rewrites an existing WAL segment with updated entries (for example to
+// persist multi-sink Done progress or prune entries for deleted meters). Passing an empty slice
+// removes the segment like Ack.
+func (w *SpilloverWAL) UpdateSegment(name string, entries []SpillEntry) error {
+	if w == nil || name == "" {
+		return nil
+	}
+	if len(entries) == 0 {
+		return w.Ack([]string{name})
+	}
+	raw, err := encodeSpillSegment(entries)
+	if err != nil {
+		return err
+	}
+	meters := metersInEntries(entries)
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	idx := -1
+	for i := range w.segments {
+		if w.segments[i].name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(w.dir)
+	if err != nil {
+		return fmt.Errorf("open spill root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := writeFileAtomicallyPerm(root, name, raw, spillFilePerm); err != nil {
+		return fmt.Errorf("rewrite spill segment %q: %w", name, err)
+	}
+	oldSize := w.segments[idx].size
+	newSize := int64(len(raw))
+	w.segments[idx].size = newSize
+	w.segments[idx].count = len(entries)
+	w.segments[idx].meters = meters
+	if newSize >= oldSize {
+		w.bytes.Add(newSize - oldSize)
+	} else {
+		w.subBytes(oldSize - newSize)
+	}
 	return nil
 }
 
 // PeekOldest reads up to maxSegments oldest valid WAL segments WITHOUT deleting them (two-phase
-// durability: call Ack once downstream export succeeds). Unreadable or corrupt poison-pill segments
-// are removed and skipped so replay never deadlocks (ROB-03).
+// durability: call Ack once downstream export succeeds). Corrupt poison-pill segments are removed,
+// accounted in Dropped(), and skipped; transient open/read errors leave healthy segments intact.
 func (w *SpilloverWAL) PeekOldest(maxSegments int) ([]SpillBatch, error) {
+	return w.PeekOldestFiltered(maxSegments, nil)
+}
+
+// PeekOldestFiltered reads up to maxSegments oldest valid WAL segments, optionally skipping
+// segments whose meters are all skipped by skipMeter (preventing one backed-off meter from
+// head-of-line blocking healthy meters behind it).
+func (w *SpilloverWAL) PeekOldestFiltered(maxSegments int, skipMeter func(string) bool) ([]SpillBatch, error) {
 	if w == nil || maxSegments <= 0 {
 		return nil, nil
 	}
 	type rawSeg struct {
-		name string
-		data []byte
+		name  string
+		count int
+		data  []byte
 	}
+	maxReadBytes := max(w.maxBytes+1, 64<<20)
+	out := make([]SpillBatch, 0, maxSegments)
+	visited := map[string]bool{}
+	var totalDropped int
 
-	w.mu.Lock()
-	if len(w.segments) == 0 {
+	for len(out) < maxSegments {
+		need := maxSegments - len(out)
+		var fetched []rawSeg
+		var missingNames []string
+
+		w.mu.Lock()
+		if len(w.segments) == 0 {
+			w.mu.Unlock()
+			break
+		}
+		root, err := os.OpenRoot(w.dir)
+		if err != nil {
+			w.mu.Unlock()
+			w.recordDrop(totalDropped)
+			return out, fmt.Errorf("open spill root: %w", err)
+		}
+
+		var transientErr error
+		for i := 0; i < len(w.segments) && len(fetched) < need; i++ {
+			seg := w.segments[i]
+			if visited[seg.name] {
+				continue
+			}
+			if skipMeter != nil && len(seg.meters) > 0 && allMetersSkipped(seg.meters, skipMeter) {
+				continue
+			}
+			visited[seg.name] = true
+			f, openErr := root.Open(seg.name)
+			if openErr != nil {
+				if errors.Is(openErr, os.ErrNotExist) {
+					missingNames = append(missingNames, seg.name)
+					totalDropped += max(seg.count, 1)
+					continue
+				}
+				// Preserve healthy segments on transient FD/IO errors instead of deleting them.
+				transientErr = openErr
+				break
+			}
+			data, readErr := io.ReadAll(io.LimitReader(f, maxReadBytes))
+			_ = f.Close()
+			if readErr != nil {
+				transientErr = readErr
+				break
+			}
+			fetched = append(fetched, rawSeg{name: seg.name, count: seg.count, data: data})
+		}
+		w.removeMetaLocked(missingNames)
+		_ = root.Close()
 		w.mu.Unlock()
-		return nil, nil
-	}
-	root, err := os.OpenRoot(w.dir)
-	if err != nil {
-		w.mu.Unlock()
-		return nil, fmt.Errorf("open spill root: %w", err)
+
+		if len(fetched) == 0 {
+			if transientErr != nil && len(out) == 0 {
+				w.recordDrop(totalDropped)
+				return nil, transientErr
+			}
+			break
+		}
+
+		// Decode gzip + JSON outside w.mu.
+		var corrupt []string
+		corruptCounts := map[string]int{}
+		for _, r := range fetched {
+			entries, decErr := decodeSpillSegment(r.data)
+			if decErr != nil {
+				corrupt = append(corrupt, r.name)
+				corruptCounts[r.name] = max(r.count, 1)
+				continue
+			}
+			out = append(out, SpillBatch{Segment: r.name, Entries: entries})
+		}
+		if len(corrupt) > 0 {
+			removed, _ := w.ackAndReportRemoved(corrupt)
+			for _, name := range removed {
+				totalDropped += corruptCounts[name]
+			}
+		}
+		if transientErr != nil {
+			break
+		}
 	}
 
-	var fetched []rawSeg
-	var dropNames []string
-	limit := min(len(w.segments), maxSegments)
-	for i := 0; i < len(w.segments) && len(fetched) < limit; i++ {
-		seg := w.segments[i]
-		f, openErr := root.Open(seg.name)
-		if openErr != nil {
-			// Remove unopenable poison-pill entry from disk & metadata so replay never stalls.
-			_ = root.Remove(seg.name)
-			dropNames = append(dropNames, seg.name)
-			continue
-		}
-		data, readErr := io.ReadAll(f)
-		_ = f.Close()
-		if readErr != nil {
-			_ = root.Remove(seg.name)
-			dropNames = append(dropNames, seg.name)
-			continue
-		}
-		fetched = append(fetched, rawSeg{name: seg.name, data: data})
-	}
-	w.removeMetaLocked(dropNames)
-	_ = root.Close()
-	w.mu.Unlock()
-
-	if len(fetched) == 0 {
-		return nil, nil
-	}
-
-	// Decode gzip + JSON outside w.mu.
-	out := make([]SpillBatch, 0, len(fetched))
-	var corrupt []string
-	for _, r := range fetched {
-		entries, decErr := decodeSpillSegment(r.data)
-		if decErr != nil {
-			corrupt = append(corrupt, r.name)
-			continue
-		}
-		out = append(out, SpillBatch{Segment: r.name, Entries: entries})
-	}
-	if len(corrupt) > 0 {
-		_ = w.Ack(corrupt)
-	}
+	w.recordDrop(totalDropped)
 	return out, nil
+}
+
+func allMetersSkipped(meters map[string]struct{}, skipMeter func(string) bool) bool {
+	for m := range meters {
+		if !skipMeter(m) {
+			return false
+		}
+	}
+	return true
+}
+
+func metersInEntries(entries []SpillEntry) map[string]struct{} {
+	if len(entries) == 0 {
+		return nil
+	}
+	m := make(map[string]struct{}, 2)
+	for i := range entries {
+		if entries[i].Meter != "" {
+			m[entries[i].Meter] = struct{}{}
+		}
+	}
+	return m
 }
 
 // Ack durably deletes the named segments after downstream export has succeeded (ROB-03).
 func (w *SpilloverWAL) Ack(segmentNames []string) error {
+	_, err := w.ackAndReportRemoved(segmentNames)
+	return err
+}
+
+func (w *SpilloverWAL) ackAndReportRemoved(segmentNames []string) ([]string, error) {
 	if w == nil || len(segmentNames) == 0 {
-		return nil
+		return nil, nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
-		return fmt.Errorf("open spill root: %w", err)
+		return nil, fmt.Errorf("open spill root: %w", err)
 	}
 	defer func() { _ = root.Close() }()
 
@@ -265,7 +413,7 @@ func (w *SpilloverWAL) Ack(segmentNames []string) error {
 		removed = append(removed, name)
 	}
 	w.removeMetaLocked(removed)
-	return firstErr
+	return removed, firstErr
 }
 
 func (w *SpilloverWAL) removeMetaLocked(names []string) {
@@ -309,20 +457,23 @@ func (w *SpilloverWAL) recordDrop(n int) {
 
 func (w *SpilloverWAL) scanInitial() error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
+		w.mu.Unlock()
 		return err
 	}
-	defer func() { _ = root.Close() }()
 
 	dirFile, err := root.Open(".")
 	if err != nil {
+		_ = root.Close()
+		w.mu.Unlock()
 		return err
 	}
 	entries, err := dirFile.ReadDir(-1)
 	_ = dirFile.Close()
 	if err != nil {
+		_ = root.Close()
+		w.mu.Unlock()
 		return err
 	}
 
@@ -345,22 +496,38 @@ func (w *SpilloverWAL) scanInitial() error {
 
 	var total int64
 	var maxSeq uint64
+	var dropped int
 	segs := make([]spillSegMeta, 0, len(names))
 	for _, name := range names {
 		st, statErr := root.Stat(name)
 		if statErr != nil {
 			continue
 		}
-		count := readSegmentEntryCount(root, name)
-		segs = append(segs, spillSegMeta{name: name, size: st.Size(), count: max(count, 1)})
+		count, meters := inspectSegmentMeta(root, name, max(w.maxBytes+1, 64<<20))
+		segs = append(segs, spillSegMeta{name: name, size: st.Size(), count: max(count, 1), meters: meters})
 		total += st.Size()
 		if s := parseSegmentSeq(name); s > maxSeq {
 			maxSeq = s
 		}
 	}
+	// Enforce configured maxBytes / maxSpillSegments immediately on startup if quotas were lowered.
+	for len(segs) > 0 && (total > w.maxBytes || len(segs) > maxSpillSegments) {
+		oldest := segs[0]
+		if rmErr := root.Remove(oldest.name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			break
+		}
+		segs = segs[1:]
+		total = max(0, total-oldest.size)
+		dropped += max(oldest.count, 1)
+	}
 	w.segments = segs
 	w.bytes.Store(total)
 	w.seq.Store(maxSeq)
+	_ = root.Close()
+	w.mu.Unlock()
+	if dropped > 0 {
+		w.recordDrop(dropped)
+	}
 	return nil
 }
 
@@ -376,20 +543,22 @@ func parseSegmentSeq(name string) uint64 {
 	return v
 }
 
-func readSegmentEntryCount(root *os.Root, name string) int {
+func inspectSegmentMeta(root *os.Root, name string, maxRead int64) (int, map[string]struct{}) {
 	f, err := root.Open(name)
 	if err != nil {
-		return 1
+		return 1, nil
 	}
 	defer func() { _ = f.Close() }()
-	var hdr [spillHeaderLen]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return 1
+	raw, err := io.ReadAll(io.LimitReader(f, maxRead))
+	if err != nil || len(raw) < spillHeaderLen || string(raw[:4]) != spillMagic {
+		return 1, nil
 	}
-	if string(hdr[:4]) != spillMagic {
-		return 1
+	count := int(binary.BigEndian.Uint32(raw[4:8]))
+	entries, decErr := decodeSpillSegment(raw)
+	if decErr != nil {
+		return max(count, 1), nil
 	}
-	return int(binary.BigEndian.Uint32(hdr[4:8]))
+	return max(len(entries), 1), metersInEntries(entries)
 }
 
 func encodeSpillSegment(entries []SpillEntry) ([]byte, error) {
@@ -455,8 +624,16 @@ func decodeSpillSegment(raw []byte) ([]SpillEntry, error) {
 		return nil, err
 	}
 	defer func() { _ = gr.Close() }()
+	limited := io.LimitReader(gr, maxDecompressedSegmentBytes+1)
+	var decomp bytes.Buffer
+	if _, err := decomp.ReadFrom(limited); err != nil {
+		return nil, err
+	}
+	if decomp.Len() > maxDecompressedSegmentBytes {
+		return nil, errors.New("spill segment decompressed payload exceeds safety limit")
+	}
 	entries := make([]SpillEntry, 0, min(expectedCount, 1024))
-	dec := json.NewDecoder(gr)
+	dec := json.NewDecoder(&decomp)
 	for {
 		var e SpillEntry
 		if err := dec.Decode(&e); err != nil {
@@ -466,6 +643,9 @@ func decodeSpillSegment(raw []byte) ([]SpillEntry, error) {
 			return nil, err
 		}
 		entries = append(entries, e)
+	}
+	if expectedCount > 0 && len(entries) != expectedCount {
+		return nil, fmt.Errorf("spill segment entry count mismatch: got %d, want %d", len(entries), expectedCount)
 	}
 	return entries, nil
 }

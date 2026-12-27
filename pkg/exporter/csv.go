@@ -208,17 +208,17 @@ func EscapeCSVCell(s string) string {
 	}
 	b0 := s[0]
 	if b0 < utf8.RuneSelf {
-		switch b0 {
-		case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f':
+		switch {
+		case b0 == '=' || b0 == '+' || b0 == '-' || b0 == '@' || b0 < 0x20:
 			return "'" + s
-		case ' ':
+		case b0 == ' ':
 			// fall through to whitespace scan
 		default:
 			return s
 		}
 	}
 	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
-		return r == '\ufeff' || unicode.IsSpace(r)
+		return r == '\ufeff' || r < 0x20 || unicode.IsSpace(r)
 	})
 	if trimmed != "" {
 		switch trimmed[0] {

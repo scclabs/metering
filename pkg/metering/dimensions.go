@@ -256,7 +256,7 @@ func resolveDimensionKey(key string, aliases map[string]string) string {
 }
 
 func setDimension(dst map[string]string, key, val string) {
-	if key == "" || val == "" {
+	if key == "" || val == "" || len(val) > maxAnnotationBytes {
 		return
 	}
 	if _, exists := dst[key]; !exists && len(dst) >= maxDimensionKeys {

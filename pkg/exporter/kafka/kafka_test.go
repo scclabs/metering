@@ -113,3 +113,18 @@ func TestKafkaSinkBuildAndSecurity(t *testing.T) {
 		t.Fatalf("expected second sink failure")
 	}
 }
+
+func TestKafkaSinkRejectsMalformedBrokers(t *testing.T) {
+	for _, bad := range []string{":9092", "broker:0", "broker:70000", "broker:abc", "   :9093"} {
+		_, err := sinks.BuildSinksFromExportSpec(context.Background(), "m1", &meteringv1alpha1.ExportSpec{
+			Kafka: &meteringv1alpha1.KafkaSinkSpec{
+				Brokers: []string{bad},
+				Topic:   "metering",
+				TLS:     true,
+			},
+		}, nil, nil, sinks.Policy{})
+		if err == nil {
+			t.Fatalf("expected broker %q to be rejected", bad)
+		}
+	}
+}

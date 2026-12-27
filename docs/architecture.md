@@ -68,13 +68,13 @@ Informer（最小 Scheme + 白名单投影缓存 + 字段级 Watch Predicate）
 - **零反射流式 Sink 与格式**：纯标准库 `pkg/exporter` 与独立 `pkg/exporter/sinks`、`parquet`、`kafka` 模块支持 Webhook（Bearer / 时间戳绑定 HMAC）、S3（原生 SigV4 + 无 SDK `AssumeRoleWithWebIdentity` STS）、File（`os.Root` 沙箱流式落盘）、OTLP/HTTP Logs（零反射富属性 + 4 MiB 分块）与 Kafka；支持 `json`、`cloudevents`、`focus`、`parquet` 与统一 18 列无损防注入 `csv`；`ManifestAccumulator` 以 $O(1)$ 顺序无关流式聚合生成窗口对账回执。
 - **出口安全**：全网络 Sink 均支持 `caSecretRef` / `tlsSecretRef`、30s 动态凭据解析、SSRF 拨号校验、强制 TLS 与三端一致请求头黑名单，详见 [deployment.md](deployment.md#安全模型)。
 
-## 6. 后台循环：服务端窄查询重试与并行 TTL 清理
+## 6. 后台循环：分片元数据扫描、导出重试与并行 TTL 清理
 
 每隔 `--gc-interval`（默认 `15m`）：
 
-1. 导出重试查询：`PartialObjectMetadata` 按 `shard=<i>,window-closed=true,exported=false` 服务端筛选（稳态 0 条），逐 Sink 补发未成功记录；
-2. TTL 清理查询：按 `shard=<i>,window-closed=true` 分页扫描，从父 `ResourceMeter` 实时读取保留期与导出保持策略，对到期账本并发删除（超过 63 字符重名标签回退 `reader.Get` 精确校验 `spec.meterRef`）；
-3. `shard=0` 额外接管分片缩容后的孤立高分片账本清理，并在启动后执行一次历史 `!shard` 兜底扫描。
+1. 按分片分页拉取 `PartialObjectMetadata`（每页 500，多 shard 时服务端过滤 `shard=<i>`），客户端依据 `window-closed`、`exported`、`window-end` 标签快路径跳过活跃期记录（零全量 `Get`）；
+2. 对未导出记录逐 Sink 补发重试、对撕裂状态/标签自动修复并封闭过期未封账检查点或到期汇总；对到期账本按父 `ResourceMeter` 实时保留期与导出保持策略并发删除（超过 63 字符重名标签回退 `reader.Get` 精确校验 `spec.meterRef`）；
+3. `shard=0` 额外接管分片缩容后的孤立高分片账本清理，并在存量历史 `!shard` 记录全部清空前持续扫描兼容。
 
 ## 7. 多租户与防篡改
 

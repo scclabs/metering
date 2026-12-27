@@ -423,6 +423,8 @@ spec:
             - message: windowClosed cannot be reverted from true to false
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed)
                 && self.windowClosed)'
+            - message: usage cannot be cleared once set
+              rule: '!has(oldSelf.usage) || has(self.usage)'
             - message: usage, activeSeconds, dimensions, requests, activeRange, and
                 observedPeak are immutable once the window is closed
               rule: '!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage)
@@ -441,6 +443,9 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: status cannot be cleared once set
+          rule: '!has(oldSelf.status) || has(self.status)'
     served: true
     storage: true
     subresources:

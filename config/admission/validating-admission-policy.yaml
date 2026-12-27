@@ -64,13 +64,14 @@ spec:
       apiVersions:
       - v1
       operations:
+      - CREATE
       - UPDATE
       resources:
       - nodes
   validations:
   - expression: |-
-      !(has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups) || ((has(oldObject.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in oldObject.metadata.labels ? oldObject.metadata.labels['metering.scclabs.dev/tenant-namespace'] : '') == (has(object.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in object.metadata.labels ? object.metadata.labels['metering.scclabs.dev/tenant-namespace'] : ''))
-    message: "Kubelets (system:nodes) may not modify the metering.scclabs.dev/tenant-namespace label on Nodes."
+      !(has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups) || (request.operation == 'CREATE' ? !(has(object.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in object.metadata.labels) : ((has(oldObject.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in oldObject.metadata.labels ? oldObject.metadata.labels['metering.scclabs.dev/tenant-namespace'] : '') == (has(object.metadata.labels) && 'metering.scclabs.dev/tenant-namespace' in object.metadata.labels ? object.metadata.labels['metering.scclabs.dev/tenant-namespace'] : '')))
+    message: "Kubelets (system:nodes) may not set or modify the metering.scclabs.dev/tenant-namespace label on Nodes."
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

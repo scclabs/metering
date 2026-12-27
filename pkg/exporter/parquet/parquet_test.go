@@ -19,6 +19,7 @@ package parquet
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,13 +33,15 @@ import (
 	"github.com/scclabs/metering/pkg/exporter/sinks"
 )
 
+const testParquetNS = "team-ai"
+
 func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 	ws := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 	rec := exporter.ExportRecord{
 		RecordType:    exporter.RecordTypeUsage,
 		UID:           "uid-1",
 		Name:          "rec-1",
-		Namespace:     "team-ai",
+		Namespace:     testParquetNS,
 		ClusterName:   "prod-east",
 		MeterRef:      "cluster-default",
 		ResourceRef:   exporter.ObjectReference{Kind: "Pod", Name: "train-0", UID: "pod-uid"},
@@ -74,7 +77,7 @@ func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 		if f.NumRows() != 3 || len(rows) != 3 {
 			t.Fatalf("codec %s: got %d rows, want 3", codec, len(rows))
 		}
-		if rows[0].ClusterName != "prod-east" || rows[0].Namespace != "team-ai" {
+		if rows[0].ClusterName != "prod-east" || rows[0].Namespace != testParquetNS {
 			t.Fatalf("unexpected row metadata: %+v", rows[0])
 		}
 	}
@@ -120,5 +123,46 @@ func TestParquetEncodeStreamAndFileSink(t *testing.T) {
 	})
 	if len(parquetFiles) != 1 {
 		t.Fatalf("expected 1 batched .parquet file for 2 same-window records, got %v", parquetFiles)
+	}
+}
+
+func TestParquetStreamWriterSingleLargeRecordFlushesRowGroup(t *testing.T) {
+	ws := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	// Exact multiple of parquetRowGroupSize (16384): 1 CPU row + 16383 extended rows = 16384 rows.
+	ext := make(map[string]int64, 16383)
+	for i := range 16383 {
+		ext[fmt.Sprintf("example.com/dev-%05d", i)] = 60
+	}
+	rec := exporter.ExportRecord{
+		RecordType:    exporter.RecordTypeUsage,
+		UID:           "uid-large",
+		Name:          "rec-large",
+		Namespace:     testParquetNS,
+		ClusterName:   "prod",
+		MeterRef:      "m1",
+		WindowStart:   ws,
+		WindowEnd:     ws.Add(time.Minute),
+		ActiveSeconds: 60,
+		Usage: exporter.UsageQuantities{
+			CPUMilliCoreSeconds: 60000,
+			ExtendedSeconds:     ext,
+		},
+		ExportedAt: ws.Add(time.Minute),
+	}
+
+	var buf bytes.Buffer
+	sw := NewStreamWriter(&buf, "snappy")
+	if err := sw.WriteRecord(rec); err != nil {
+		t.Fatalf("WriteRecord: %v", err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f, err := parquetgo.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if f.NumRows() != 16384 {
+		t.Fatalf("NumRows = %d, want 16384", f.NumRows())
 	}
 }

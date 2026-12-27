@@ -22,11 +22,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
@@ -39,8 +42,8 @@ import (
 const (
 	defaultKafkaTimeout = 15 * time.Second
 	maxKafkaBatchSize   = 5000
-	maxKafkaBatchBytes  = 4 << 20 // 4 MiB uncompressed batch safety cap
-	maxKafkaRecordBytes = 1 << 20 // 1 MiB safety cap per record
+	maxKafkaBatchBytes  = 4 << 20   // 4 MiB uncompressed batch safety cap
+	maxKafkaRecordBytes = 900 << 10 // safely below Kafka's 1,000,012B default ProducerBatchMaxBytes
 	kafkaHeaderOverhead = 256
 )
 
@@ -144,7 +147,9 @@ func (k *Sink) produceBatch(ctx context.Context, krecs []*kgo.Record) error {
 	res := k.client.ProduceSync(pctx, krecs...)
 	if err := res.FirstErr(); err != nil {
 		class := sinks.ClassifyError(err)
-		if class == sinks.ClassUnknown {
+		if errors.Is(err, kerr.MessageTooLarge) {
+			class = sinks.ClassEncode
+		} else if class == sinks.ClassUnknown {
 			class = sinks.ClassNetwork
 		}
 		return &sinks.ExportError{
@@ -199,26 +204,9 @@ func Build(
 		}
 	}
 
-	brokers := make([]string, 0, len(cfg.Brokers))
-	hosts := make([]string, 0, len(cfg.Brokers))
-	for _, b := range cfg.Brokers {
-		b = strings.TrimSpace(b)
-		if b == "" {
-			continue
-		}
-		h, _, splitErr := net.SplitHostPort(b)
-		if splitErr != nil {
-			return nil, &sinks.ExportError{
-				Sink: name, Class: sinks.ClassConfig, Detail: "invalid kafka broker (expected host:port)",
-			}
-		}
-		brokers = append(brokers, b)
-		hosts = append(hosts, h)
-	}
-	if len(brokers) == 0 {
-		return nil, &sinks.ExportError{
-			Sink: name, Class: sinks.ClassConfig, Detail: "kafka.brokers must contain at least one host:port",
-		}
+	brokers, hosts, err := parseKafkaBrokers(name, cfg.Brokers)
+	if err != nil {
+		return nil, err
 	}
 
 	timeout := sinks.SinkTimeout(cfg.Timeout, defaultKafkaTimeout)
@@ -243,15 +231,23 @@ func Build(
 
 	dialFn := dialer.DialContext
 	if cfg.TLS {
-		// SEC-03: Bind ServerName dynamically to the dialed broker host on every connection
-		// (including dynamic brokers returned by Kafka MetadataResponse), while dialer.Control
-		// enforces the SSRF egress policy right before connect(2).
+		caRef, tlsRef := cfg.CASecretRef, cfg.TLSSecretRef
+		insecure := cfg.InsecureSkipVerify
+		// SEC-03 & ADD-01: Bind ServerName dynamically to the dialed broker host and refresh
+		// rotated CA/mTLS bundles dynamically from tlsResolve on each new broker connection.
 		dialFn = func(dctx context.Context, network, host string) (net.Conn, error) {
 			serverName, _, splitErr := net.SplitHostPort(host)
 			if splitErr != nil {
 				serverName = host
 			}
 			tlsCfg := baseTLS.Clone()
+			if caRef != nil || tlsRef != nil {
+				if mat, err := sinks.ResolveSinkTLS(dctx, name, meterName, hosts, caRef, tlsRef, tlsResolve); err == nil {
+					if fresh, bErr := sinks.BuildTLSConfig(insecure, mat); bErr == nil {
+						tlsCfg = fresh
+					}
+				}
+			}
 			tlsCfg.ServerName = serverName
 			td := &tls.Dialer{
 				NetDialer: dialer,
@@ -269,39 +265,11 @@ func Build(
 	}
 
 	if mech != "" && mech != meteringv1alpha1.KafkaSASLNone {
-		if cfg.SecretRef == nil || resolve == nil {
-			return nil, &sinks.ExportError{
-				Sink: name, Class: sinks.ClassConfig, Detail: "kafka.secretRef is required when saslMechanism is enabled",
-			}
-		}
-		creds, err := resolve(ctx, sinks.SecretRequest{
-			Name:          cfg.SecretRef.Name,
-			MeterName:     meterName,
-			TargetHosts:   hosts,
-			RequireOpaque: true,
-		})
+		saslOpt, err := buildKafkaSASLOpt(ctx, name, meterName, mech, cfg.SecretRef, hosts, resolve)
 		if err != nil {
-			return nil, &sinks.ExportError{
-				Sink: name, Class: sinks.ClassCredentials, Detail: "credentials unavailable", Err: err,
-			}
+			return nil, err
 		}
-		if creds.SASLUsername == "" || creds.SASLPassword == "" {
-			return nil, &sinks.ExportError{
-				Sink: name, Class: sinks.ClassCredentials, Detail: "kafka secret must provide saslUsername and saslPassword",
-			}
-		}
-		switch mech {
-		case meteringv1alpha1.KafkaSASLPlain:
-			opts = append(opts, kgo.SASL(plain.Auth{User: creds.SASLUsername, Pass: creds.SASLPassword}.AsMechanism()))
-		case meteringv1alpha1.KafkaSASLSCRAMSHA256:
-			opts = append(opts, kgo.SASL(scram.Auth{User: creds.SASLUsername, Pass: creds.SASLPassword}.AsSha256Mechanism()))
-		case meteringv1alpha1.KafkaSASLSCRAMSHA512:
-			opts = append(opts, kgo.SASL(scram.Auth{User: creds.SASLUsername, Pass: creds.SASLPassword}.AsSha512Mechanism()))
-		default:
-			return nil, &sinks.ExportError{
-				Sink: name, Class: sinks.ClassConfig, Detail: fmt.Sprintf("unsupported kafka saslMechanism %q", mech),
-			}
-		}
+		opts = append(opts, saslOpt)
 	}
 
 	cl, err := kgo.NewClient(opts...)
@@ -311,6 +279,92 @@ func Build(
 		}
 	}
 	return &Sink{name: name, topic: topic, format: format, timeout: timeout, client: cl}, nil
+}
+
+func parseKafkaBrokers(name string, raw []string) ([]string, []string, error) {
+	brokers := make([]string, 0, len(raw))
+	hosts := make([]string, 0, len(raw))
+	for _, b := range raw {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		h, pStr, splitErr := net.SplitHostPort(b)
+		port, portErr := strconv.Atoi(pStr)
+		if splitErr != nil || strings.TrimSpace(h) == "" || portErr != nil || port < 1 || port > 65535 {
+			return nil, nil, &sinks.ExportError{
+				Sink: name, Class: sinks.ClassConfig, Detail: "invalid kafka broker (expected host:port)",
+			}
+		}
+		brokers = append(brokers, b)
+		hosts = append(hosts, h)
+	}
+	if len(brokers) == 0 {
+		return nil, nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: "kafka.brokers must contain at least one host:port",
+		}
+	}
+	return brokers, hosts, nil
+}
+
+func buildKafkaSASLOpt(
+	ctx context.Context,
+	name, meterName string,
+	mech meteringv1alpha1.KafkaSASLMechanism,
+	secretRef *meteringv1alpha1.SecretRef,
+	hosts []string,
+	resolve sinks.SecretResolverFunc,
+) (kgo.Opt, error) {
+	if secretRef == nil || resolve == nil {
+		return nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: "kafka.secretRef is required when saslMechanism is enabled",
+		}
+	}
+	secretReq := sinks.SecretRequest{
+		Name:          secretRef.Name,
+		MeterName:     meterName,
+		TargetHosts:   hosts,
+		RequireOpaque: true,
+	}
+	fetchSASL := func(sctx context.Context) (string, string, error) {
+		creds, err := resolve(sctx, secretReq)
+		if err != nil {
+			return "", "", &sinks.ExportError{
+				Sink: name, Class: sinks.ClassCredentials, Detail: "credentials unavailable", Err: err,
+			}
+		}
+		if creds.SASLUsername == "" || creds.SASLPassword == "" {
+			return "", "", &sinks.ExportError{
+				Sink: name, Class: sinks.ClassCredentials, Detail: "kafka secret must provide saslUsername and saslPassword",
+			}
+		}
+		return creds.SASLUsername, creds.SASLPassword, nil
+	}
+	// Validate credentials eagerly at build time; callbacks refresh rotated SASL credentials dynamically.
+	if _, _, err := fetchSASL(ctx); err != nil {
+		return nil, err
+	}
+	switch mech {
+	case meteringv1alpha1.KafkaSASLPlain:
+		return kgo.SASL(plain.Plain(func(sctx context.Context) (plain.Auth, error) {
+			u, p, err := fetchSASL(sctx)
+			return plain.Auth{User: u, Pass: p}, err
+		})), nil
+	case meteringv1alpha1.KafkaSASLSCRAMSHA256:
+		return kgo.SASL(scram.Sha256(func(sctx context.Context) (scram.Auth, error) {
+			u, p, err := fetchSASL(sctx)
+			return scram.Auth{User: u, Pass: p}, err
+		})), nil
+	case meteringv1alpha1.KafkaSASLSCRAMSHA512:
+		return kgo.SASL(scram.Sha512(func(sctx context.Context) (scram.Auth, error) {
+			u, p, err := fetchSASL(sctx)
+			return scram.Auth{User: u, Pass: p}, err
+		})), nil
+	default:
+		return nil, &sinks.ExportError{
+			Sink: name, Class: sinks.ClassConfig, Detail: fmt.Sprintf("unsupported kafka saslMechanism %q", mech),
+		}
+	}
 }
 
 func kafkaCompressionCodec(c string) kgo.CompressionCodec {

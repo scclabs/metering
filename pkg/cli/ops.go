@@ -51,8 +51,10 @@ Usage:
   kubectl-metering status [flags]
 
 Flags:
-      --check-export   Count sealed ResourceUsages and ResourceUsageSummaries with exported=false across all namespaces
-  -o, --output FORMAT  Output format: table (default) or json
+      --check-export     Count sealed ResourceUsages & ResourceUsageSummaries with exported=false across all namespaces
+  -o, --output FORMAT    Output format: table (default) or json
+      --kubeconfig PATH  Path to the kubeconfig file
+      --context NAME     Kubeconfig context to use
 `
 
 const explainUsage = `Explain how ResourceMeters match a Kubernetes resource and what requests/dimensions are extracted.
@@ -65,8 +67,10 @@ Supported kinds:
   gateway (gw), node (no), resourcequota (quota, rq)
 
 Flags:
-  -n, --namespace NS   Namespace of the resource (ignored for cluster-scoped Node)
-  -o, --output FORMAT  Output format: text (default) or json
+  -n, --namespace NS     Namespace of the resource (ignored for cluster-scoped Node)
+  -o, --output FORMAT    Output format: text (default) or json
+      --kubeconfig PATH  Path to the kubeconfig file
+      --context NAME     Kubeconfig context to use
 `
 
 const auditUsage = `Audit sealed metering records for window gaps, export backlog, overlapping meters and saturation.
@@ -407,6 +411,9 @@ func runExplain(ctx context.Context, opts Options, g *globalFlags, args []string
 	}
 	getter := newRESTObjectGetter(coreRC)
 	resolver := metering.NewWorkloadResolver()
+	// Populate annotation projection whitelist from fetched meters so WorkloadResolver preserves
+	// workloadAnnotations identically to the controller runtime.
+	metering.SetAnnotationWhitelist(metering.AnnotationKeysForMeters(meters.Items))
 	draCache := metering.NewLookupCache[[]metering.DRAClaimAllocation](time.Minute, 128)
 	now := opts.Now().UTC()
 	for i := range meters.Items {
@@ -730,7 +737,10 @@ func explainOneMeter(
 	selfRef := meteringv1alpha1.ObjectReference{
 		APIVersion: t.apiVersion, Kind: string(kind), Name: obj.GetName(), UID: string(obj.GetUID()),
 	}
-	resolved := resolver.ResolveWithMetadata(ctx, getter, nsName, selfRef, obj.GetOwnerReferences())
+	resolved := metering.ResolvedWorkload{WorkloadRef: selfRef}
+	if kind != meteringv1alpha1.MeteredKindNode {
+		resolved = resolver.ResolveWithMetadata(ctx, getter, nsName, selfRef, obj.GetOwnerReferences())
+	}
 	if resolved.WorkloadRef.Name != "" {
 		wf := resolved.WorkloadRef
 		res.WorkloadRef = &wf
@@ -761,18 +771,20 @@ func explainKindMetrics(
 ) (active bool, reqs corev1.ResourceList, builtin, extra map[string]string) {
 	switch kind {
 	case meteringv1alpha1.MeteredKindPod:
-		_, _, active = metering.PodLifecycleWithPolicy(t.pod, nil, m.Spec.PodPolicy.EffectiveStartPolicy())
+		var end *time.Time
+		_, end, active = metering.PodLifecycleWithPolicy(t.pod, nil, m.Spec.PodPolicy.EffectiveStartPolicy())
 		var claims []metering.DRAClaimAllocation
 		if m.Spec.PodPolicy.EffectiveIncludeDRA() &&
 			(len(t.pod.Spec.ResourceClaims) > 0 || len(t.pod.Status.ResourceClaimStatuses) > 0) {
 			claims, _ = metering.ResolvePodDRAClaims(ctx, getter, draCache, t.pod, now)
 		}
 		reqs = metering.EffectivePodRequestsWithPolicy(t.pod, m.Spec.PodPolicy, claims)
+		active = active && end == nil && len(reqs) > 0
 		builtin = metering.AppendNodeTopologyBuiltinFields(metering.ExtractPodBuiltinFields(t.pod), t.nodeLabels)
 		builtin = metering.AppendDRABuiltinFields(builtin, claims)
 	case meteringv1alpha1.MeteredKindPVC:
-		active = t.pvc.Status.Phase == corev1.ClaimBound
 		reqs = metering.EffectivePVCRequests(t.pvc)
+		active = t.pvc.Status.Phase == corev1.ClaimBound && t.pvc.DeletionTimestamp == nil && len(reqs) > 0
 		extra = metering.PVCExtraDimensions(t.pvc)
 	case meteringv1alpha1.MeteredKindService:
 		reqs = metering.EffectiveLoadBalancerServiceRequests(t.svc)
@@ -787,7 +799,7 @@ func explainKindMetrics(
 		active = len(reqs) > 0
 	case meteringv1alpha1.MeteredKindNode:
 		reqs = metering.EffectiveNodeRequests(t.node)
-		active = len(reqs) > 0
+		active = t.node.DeletionTimestamp == nil && len(reqs) > 0
 		base := map[string]string{metering.DimensionNodeName: t.node.Name}
 		builtin = metering.AppendNodeTopologyBuiltinFields(base, t.nodeLabels)
 	case meteringv1alpha1.MeteredKindVolumeSnapshot:
@@ -870,6 +882,15 @@ func runAudit(ctx context.Context, opts Options, g *globalFlags, args []string) 
 	if maxTracked <= 0 {
 		return fmt.Errorf("--max-tracked-resources must be positive, got %d", maxTracked)
 	}
+	closedExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "closed-only" {
+			closedExplicit = true
+		}
+	})
+	if closedExplicit && !sf.ClosedOnly {
+		return fmt.Errorf("audit only inspects sealed windows (--closed-only=false is unsupported)")
+	}
 	sf.ClosedOnly = true
 	if strings.EqualFold(strings.TrimSpace(sf.Source), SourceSummary) && opts.ErrOut != nil {
 		_, _ = fmt.Fprintln(opts.ErrOut,
@@ -916,7 +937,8 @@ func runAudit(ctx context.Context, opts Options, g *globalFlags, args []string) 
 				rep.Truncated = true
 			}
 
-			ovKey := rec.Namespace + "|" + rec.ResourceRef.UID
+			// Key overlap checks by globally unique (kind, UID) so cross-namespace Node double-metering is caught.
+			ovKey := rec.ResourceRef.Kind + "|" + rec.ResourceRef.UID
 			if wins, ok := byRes[ovKey]; ok || len(byRes) < maxTracked {
 				if len(wins) < maxAuditWindowsPerResource {
 					byRes[ovKey] = append(wins, win)
@@ -1008,11 +1030,15 @@ func detectAuditGapsAndOverlaps(
 		slices.SortFunc(wins, func(a, b auditWindow) int {
 			return cmp.Or(a.start.Compare(b.start), a.end.Compare(b.end))
 		})
+		maxEnd := wins[0].end
 		for i := 1; i < len(wins); i++ {
-			if wins[i].start.After(wins[i-1].end) {
+			if wins[i].start.After(maxEnd) {
 				rep.WindowGaps++
 				addFinding("window_gap", fmt.Sprintf("%s gap between %s and %s",
-					rk, wins[i-1].end.Format(time.RFC3339), wins[i].start.Format(time.RFC3339)))
+					rk, maxEnd.Format(time.RFC3339), wins[i].start.Format(time.RFC3339)))
+			}
+			if wins[i].end.After(maxEnd) {
+				maxEnd = wins[i].end
 			}
 		}
 	}

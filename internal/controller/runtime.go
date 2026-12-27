@@ -65,6 +65,7 @@ const (
 	maxAttrGenEntries            = 100000
 	forbiddenEventCooldown       = 10 * time.Minute
 	maxForbiddenCacheEntries     = 1024
+	maxSealRetries               = 30
 	shutdownCheckpointTimeout    = 12 * time.Second
 	shutdownExportDrainTimeout   = 10 * time.Second
 )
@@ -151,18 +152,18 @@ type sinkBackoffState struct {
 
 // Metering is the shared runtime state of all metering controllers.
 type Metering struct {
-	opts       Options
-	client     client.Client
-	reader     client.Reader
-	recorder   events.EventRecorder
-	resolver   *metering.WorkloadResolver
-	draCache   *metering.LookupCache[[]metering.DRAClaimAllocation]
-	pvCache    *metering.LookupCache[time.Time]
-	secrets    sinks.SecretResolverFunc
-	tlsSecrets sinks.TLSResolverFunc
-	startedAt  time.Time
-	protected  []string
-	subshard   map[string]struct{}
+	opts          Options
+	client        client.Client
+	reader        client.Reader
+	recorder      events.EventRecorder
+	resolver      *metering.WorkloadResolver
+	draCache      *metering.LookupCache[[]metering.DRAClaimAllocation]
+	pvCache       *metering.LookupCache[time.Time]
+	secrets       sinks.SecretResolverFunc
+	tlsSecrets    sinks.TLSResolverFunc
+	startedAtUnix atomic.Int64
+	protected     []string
+	subshard      map[string]struct{}
 
 	mu     sync.RWMutex
 	meters map[string]*meterState
@@ -176,15 +177,23 @@ type Metering struct {
 	backoffMu   sync.Mutex
 	sinkBackoff map[string]*sinkBackoffState
 
-	deleted       *metering.Tombstones[resKey, client.Object]
-	firstSeen     *metering.FirstSeen
-	exportQ       chan exportItem
-	spill         *sinks.SpilloverWAL
-	spillMu       sync.Mutex
-	spillBuf      []sinks.SpillEntry
-	vsEnabled     atomic.Bool
-	gwEnabled     atomic.Bool
-	legacyGCSwept atomic.Bool
+	deleted         *metering.Tombstones[resKey, client.Object]
+	firstSeen       *metering.FirstSeen
+	exportQ         chan exportItem
+	spill           *sinks.SpilloverWAL
+	spillMu         sync.Mutex
+	spillBuf        []sinks.SpillEntry
+	nodesEnabled    atomic.Bool
+	servicesEnabled atomic.Bool
+	quotasEnabled   atomic.Bool
+	vsEnabled       atomic.Bool
+	gwEnabled       atomic.Bool
+	legacyGCSwept   atomic.Bool
+}
+
+type pendingSeal struct {
+	sealed  metering.Sealed
+	retries int
 }
 
 // meterState is the in-memory runtime of one ResourceMeter.
@@ -195,27 +204,30 @@ type meterState struct {
 
 	// sealMu serializes pendingSeals draining so failed seal writes are never lost (ROB-01).
 	sealMu       sync.Mutex
-	pendingSeals []metering.Sealed
+	pendingSeals []pendingSeal
 
 	// rollupMu serializes foldRollup between tickMeter and removeMeter (RACE-02).
 	rollupMu sync.Mutex
 
-	mu          sync.Mutex
-	meter       *meteringv1alpha1.ResourceMeter
-	gen         int64
-	nsSel       labels.Selector
-	objSel      labels.Selector
-	nodeSel     labels.Selector
-	sinkSet     *sinkSet
-	sinkErr     error
-	settled     time.Time
-	lastCP      time.Time
-	ready       bool
-	attrsCurr   map[string]*metering.Attribution
-	attrsPrev   map[string]*metering.Attribution
-	pending     map[string]metering.RollupContribution
-	nsGroups    map[int64]map[string]map[string]struct{} // bucketUnix -> ns -> set of summary names
-	manifestAcc map[winKey]*exporter.ManifestAccumulator
+	mu                 sync.Mutex
+	meter              *meteringv1alpha1.ResourceMeter
+	gen                int64
+	nsSel              labels.Selector
+	objSel             labels.Selector
+	nodeSel            labels.Selector
+	sinkSet            *sinkSet
+	sinkErr            error
+	settled            time.Time
+	lastCP             time.Time
+	ready              bool
+	resyncNeeded       bool
+	widenedPending     bool
+	attrsCurr          map[string]*metering.Attribution
+	attrsPrev          map[string]*metering.Attribution
+	pending            map[string]metering.RollupContribution
+	nsGroups           map[int64]map[string]map[string]struct{} // bucketUnix -> ns -> set of summary names
+	manifestAcc        map[winKey]*exporter.ManifestAccumulator
+	failedManifestWins map[int64]bool // windowStartUnix -> had failed export in current delivery cycle
 }
 
 func (s *meterState) spec() *meteringv1alpha1.ResourceMeter {
@@ -239,6 +251,28 @@ func (s *meterState) hasPendingSeals() bool {
 	n := len(s.pendingSeals)
 	s.sealMu.Unlock()
 	return n > 0
+}
+
+func (s *meterState) markManifestWindowFailed(winStartSec int64) {
+	s.mu.Lock()
+	if s.failedManifestWins == nil {
+		s.failedManifestWins = make(map[int64]bool)
+	}
+	s.failedManifestWins[winStartSec] = true
+	s.mu.Unlock()
+}
+
+func (s *meterState) isManifestWindowFailed(winStartSec int64) bool {
+	s.mu.Lock()
+	failed := s.failedManifestWins[winStartSec]
+	s.mu.Unlock()
+	return failed
+}
+
+func (s *meterState) clearManifestWindowFailed(winStartSec int64) {
+	s.mu.Lock()
+	delete(s.failedManifestWins, winStartSec)
+	s.mu.Unlock()
 }
 
 // intern deduplicates attributions using a generational two-level cache (SEC-07) so label churn
@@ -351,6 +385,10 @@ func New(mgr manager.Manager, opts Options) *Metering {
 		protected: append(slices.Clone(meteringv1alpha1.ProtectedSystemNamespaces), opts.ControllerNamespace),
 		subshard:  metering.ParseSubshardNamespaces(opts.SubshardNamespaces),
 	}
+	// Core kinds default to enabled for unit tests calling controllers directly; SetupWithManager probes RBAC.
+	m.nodesEnabled.Store(true)
+	m.servicesEnabled.Store(true)
+	m.quotasEnabled.Store(true)
 	if spill != nil {
 		prommetrics.ExportSpillBytesGauge.Set(float64(spill.Bytes()))
 	}
@@ -387,7 +425,7 @@ func (m *Metering) liveEngineViews() []prommetrics.MeterEngineView {
 
 // SetupWithManager registers every controller and runnable with the manager.
 func (m *Metering) SetupWithManager(mgr manager.Manager) error {
-	m.startedAt = m.now()
+	m.startedAtUnix.Store(m.now().UnixNano())
 	if err := m.setupMeterController(mgr); err != nil {
 		return err
 	}
@@ -395,6 +433,23 @@ func (m *Metering) SetupWithManager(mgr manager.Manager) error {
 		return err
 	}
 	return mgr.Add(&leaderRunnable{m: m})
+}
+
+func (m *Metering) kindEnabled(kind meteringv1alpha1.MeteredResourceKind) bool {
+	switch kind {
+	case meteringv1alpha1.MeteredKindNode:
+		return m.nodesEnabled.Load()
+	case meteringv1alpha1.MeteredKindService:
+		return m.servicesEnabled.Load()
+	case meteringv1alpha1.MeteredKindResourceQuota:
+		return m.quotasEnabled.Load()
+	case meteringv1alpha1.MeteredKindVolumeSnapshot:
+		return m.vsEnabled.Load()
+	case meteringv1alpha1.MeteredKindGateway:
+		return m.gwEnabled.Load()
+	default:
+		return true
+	}
 }
 
 func (m *Metering) now() time.Time { return m.opts.Clock().UTC() }
@@ -447,6 +502,16 @@ func (m *Metering) state(name string) *meterState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.meters[name]
+}
+
+func (m *Metering) allStates() []*meterState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*meterState, 0, len(m.meters))
+	for _, s := range m.meters {
+		out = append(out, s)
+	}
+	return out
 }
 
 func (m *Metering) readyStates() []*meterState {
@@ -508,6 +573,15 @@ func (m *Metering) tickMeter(ctx context.Context, s *meterState, now time.Time) 
 		}
 	}
 	if due {
+		// Advance floor BEFORE foldRollup snapshots s.pending, then drain any newly sealed
+		// <= boundary windows so concurrent observe() calls cannot slip past SealedThrough.
+		s.engine.AdvanceFloor(boundary.Unix())
+		if s.hasPendingSeals() {
+			if err := m.enqueueAndFlushSeals(ctx, s, nil); err != nil {
+				ctrl.LoggerFrom(ctx).Error(err, "draining late seals failed; will retry on next tick", "meter", s.name)
+				return
+			}
+		}
 		if err := m.foldRollup(ctx, s, boundary, false); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "rollup failed", "meter", s.name)
 			return
@@ -531,6 +605,9 @@ func (r *leaderRunnable) NeedLeaderElection() bool { return true }
 
 func (r *leaderRunnable) Start(ctx context.Context) error {
 	m := r.m
+	// Refresh startedAt when leadership begins so HA standbys promoted after days of idling do not
+	// treat pre-existing cluster resources as newly created during initial sync.
+	m.startedAtUnix.Store(m.now().UnixNano())
 	var wg sync.WaitGroup
 	flushCtx, stopFlush := context.WithCancel(context.WithoutCancel(ctx))
 	wg.Go(func() { m.runExportFlusher(flushCtx) })
@@ -566,14 +643,19 @@ func (r *leaderRunnable) Start(ctx context.Context) error {
 // Shutdown persists pending seals and open checkpoints of every dirty slot, then flushes buffered spillover.
 func (m *Metering) Shutdown(ctx context.Context) {
 	now := m.now()
-	for _, s := range m.readyStates() {
+	for _, s := range m.allStates() {
 		if s.hasPendingSeals() {
 			_ = m.enqueueAndFlushSeals(ctx, s, nil)
 		}
 		s.mu.Lock()
-		s.lastCP = time.Time{}
+		ready := s.ready
+		if ready {
+			s.lastCP = time.Time{}
+		}
 		s.mu.Unlock()
-		m.checkpoint(ctx, s, now)
+		if ready {
+			m.checkpoint(ctx, s, now)
+		}
 	}
 	m.flushSpillBuffer()
 }

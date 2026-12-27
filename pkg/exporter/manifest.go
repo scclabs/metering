@@ -52,6 +52,7 @@ type WindowManifest struct {
 	RecordCount     int              `json:"recordCount"`
 	Totals          map[string]int64 `json:"totals"`
 	SaturatedCount  int              `json:"saturatedCount,omitempty"`
+	TotalsSaturated bool             `json:"totalsSaturated,omitempty"`
 	BatchHashes     []string         `json:"batchHashes,omitempty"`
 	GeneratedAt     time.Time        `json:"generatedAt"`
 }
@@ -66,14 +67,15 @@ type ManifestSink interface {
 // across both mid-window lifecycle terminations and boundary seals using an O(1)-space
 // order-independent streaming XOR hash over per-record SHA-256 digests (VULN-03).
 type ManifestAccumulator struct {
-	mu             sync.Mutex
-	windowStart    time.Time
-	windowEnd      time.Time
-	totals         map[string]int64
-	recordCount    int
-	saturatedCount int
-	hashXOR        [sha256.Size]byte
-	seen           map[[16]byte]struct{}
+	mu              sync.Mutex
+	windowStart     time.Time
+	windowEnd       time.Time
+	totals          map[string]int64
+	recordCount     int
+	saturatedCount  int
+	totalsSaturated bool
+	hashXOR         [sha256.Size]byte
+	seen            map[[16]byte]struct{}
 }
 
 // NewManifestAccumulator initializes an accumulator for [windowStart, windowEnd).
@@ -107,13 +109,16 @@ func (a *ManifestAccumulator) Add(r ExportRecord) {
 	if isRecordSaturated(r.Usage) {
 		a.saturatedCount++
 	}
-	addPositive(a.totals, "cpu", r.Usage.CPUMilliCoreSeconds)
-	addPositive(a.totals, "memory", r.Usage.MemoryByteSeconds)
-	addPositive(a.totals, "ephemeral-storage", r.Usage.EphemeralStorageByteSeconds)
-	addPositive(a.totals, "storage", r.Usage.StorageByteSeconds)
-	addPositive(a.totals, "snapshot-storage", r.Usage.SnapshotStorageByteSeconds)
+	totSat := addPositive(a.totals, "cpu", r.Usage.CPUMilliCoreSeconds)
+	totSat = addPositive(a.totals, "memory", r.Usage.MemoryByteSeconds) || totSat
+	totSat = addPositive(a.totals, "ephemeral-storage", r.Usage.EphemeralStorageByteSeconds) || totSat
+	totSat = addPositive(a.totals, "storage", r.Usage.StorageByteSeconds) || totSat
+	totSat = addPositive(a.totals, "snapshot-storage", r.Usage.SnapshotStorageByteSeconds) || totSat
 	for k, v := range r.Usage.ExtendedSeconds {
-		addPositive(a.totals, k, v)
+		totSat = addPositive(a.totals, k, v) || totSat
+	}
+	if totSat {
+		a.totalsSaturated = true
 	}
 }
 
@@ -122,6 +127,7 @@ func (a *ManifestAccumulator) Build(cluster, meter string, shardIndex, shardTota
 	a.mu.Lock()
 	count := a.recordCount
 	sat := a.saturatedCount
+	totSat := a.totalsSaturated
 	hashXOR := a.hashXOR
 	totals := make(map[string]int64, len(a.totals))
 	maps.Copy(totals, a.totals)
@@ -146,6 +152,7 @@ func (a *ManifestAccumulator) Build(cluster, meter string, shardIndex, shardTota
 		RecordCount:     count,
 		Totals:          totals,
 		SaturatedCount:  sat,
+		TotalsSaturated: totSat,
 		BatchHashes:     hashes,
 		GeneratedAt:     now.UTC(),
 	}
@@ -167,15 +174,16 @@ func isRecordSaturated(u UsageQuantities) bool {
 	return false
 }
 
-func addPositive(dst map[string]int64, k string, v int64) {
+func addPositive(dst map[string]int64, k string, v int64) bool {
 	if v <= 0 {
-		return
+		return false
 	}
 	if dst[k] > math.MaxInt64-v {
 		dst[k] = math.MaxInt64
-		return
+		return true
 	}
 	dst[k] += v
+	return false
 }
 
 // ManifestRelativeSegments returns collision-free relative storage segments for a WindowManifest,

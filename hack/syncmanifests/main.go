@@ -198,6 +198,7 @@ func syncRBAC(roleFile, dst string) error {
 	b.WriteString(generatedNotice)
 	b.WriteString("{{- $rbac := .Values.rbac | default dict }}\n")
 	b.WriteString("{{- $features := $rbac.features | default dict }}\n")
+	b.WriteString("{{- $peak := ((.Values.manager | default dict).peakUsageObservation | default dict) }}\n")
 	b.WriteString("apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  labels:\n")
 	b.WriteString("    {{- include \"metering.labels\" . | nindent 4 }}\n")
 	fmt.Fprintf(&b, "  name: {{ include \"metering.resourceName\" (dict \"suffix\" %q \"context\" $) }}\n",
@@ -214,7 +215,11 @@ func syncRBAC(roleFile, dst string) error {
 			}
 			rules = []rbacv1.PolicyRule{f.fallbackRP}
 		}
-		fmt.Fprintf(&b, "{{- if dig %q %t $features }}\n", f.name, f.defaultOn)
+		if f.name == "podMetrics" {
+			fmt.Fprintf(&b, "{{- if or (dig %q %t $features) $peak.enabled }}\n", f.name, f.defaultOn)
+		} else {
+			fmt.Fprintf(&b, "{{- if dig %q %t $features }}\n", f.name, f.defaultOn)
+		}
 		if err := writeRules(&b, rules); err != nil {
 			return err
 		}
