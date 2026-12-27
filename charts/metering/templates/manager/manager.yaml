@@ -35,7 +35,11 @@
 {{- $volumes = append $volumes (dict "name" "metrics-certs" "secret" (dict "secretName" $tls.existingSecret "items" (list (dict "key" "tls.crt" "path" "tls.crt") (dict "key" "tls.key" "path" "tls.key")))) }}
 {{- end }}
 {{- if $spill.enabled }}
-{{- $mounts = append $mounts (dict "name" "export-spill" "mountPath" $spillPath) }}
+{{- $spillMount := dict "name" "export-spill" "mountPath" $spillPath }}
+{{- if and $sharded $spillPersistence.enabled $spillPersistence.existingClaim }}
+{{- $_ := set $spillMount "subPathExpr" "$(POD_NAME)" }}
+{{- end }}
+{{- $mounts = append $mounts $spillMount }}
 {{- if and $spillPersistence.enabled $spillPersistence.existingClaim }}
 {{- $volumes = append $volumes (dict "name" "export-spill" "persistentVolumeClaim" (dict "claimName" $spillPersistence.existingClaim)) }}
 {{- else if and $spillPersistence.enabled (not $sharded) }}
@@ -45,7 +49,11 @@
 {{- end }}
 {{- end }}
 {{- if $fileRoot.enabled }}
-{{- $mounts = append $mounts (dict "name" "export-data" "mountPath" $exportPath) }}
+{{- $exportMount := dict "name" "export-data" "mountPath" $exportPath }}
+{{- if and $sharded $persistence.enabled $persistence.existingClaim }}
+{{- $_ := set $exportMount "subPathExpr" "$(POD_NAME)" }}
+{{- end }}
+{{- $mounts = append $mounts $exportMount }}
 {{- if and $persistence.enabled $persistence.existingClaim }}
 {{- $volumes = append $volumes (dict "name" "export-data" "persistentVolumeClaim" (dict "claimName" $persistence.existingClaim)) }}
 {{- else if and $persistence.enabled (not $sharded) }}
@@ -79,7 +87,7 @@ spec:
   serviceName: {{ include "metering.resourceName" (dict "suffix" "shards" "context" $) }}
   podManagementPolicy: Parallel
   {{- else }}
-  replicas: {{ $mgr.replicas | default 1 }}
+  replicas: {{ if kindIs "invalid" $mgr.replicas }}1{{ else }}{{ $mgr.replicas }}{{ end }}
   {{- with $mgr.strategy }}
   strategy:
     {{- toYaml . | nindent 4 }}

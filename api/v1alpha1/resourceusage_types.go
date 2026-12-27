@@ -250,6 +250,7 @@ type ObservedPeakUsage struct {
 
 // ResourceUsageStatus defines the observed usage ledger state.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.windowClosed) && self.windowClosed)",message="windowClosed cannot be reverted from true to false"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.usage) || has(self.usage)",message="usage cannot be cleared once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.windowClosed) || !oldSelf.windowClosed || (has(self.usage) == has(oldSelf.usage)) && (!has(self.usage) || self.usage == oldSelf.usage) && ((has(self.activeSeconds) ? self.activeSeconds : 0) == (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)) && (has(self.dimensions) == has(oldSelf.dimensions)) && (!has(self.dimensions) || self.dimensions == oldSelf.dimensions) && (has(self.requests) == has(oldSelf.requests)) && (!has(self.requests) || self.requests == oldSelf.requests) && (has(self.activeRange) == has(oldSelf.activeRange)) && (!has(self.activeRange) || self.activeRange == oldSelf.activeRange) && (has(self.observedPeak) == has(oldSelf.observedPeak)) && (!has(self.observedPeak) || self.observedPeak == oldSelf.observedPeak)",message="usage, activeSeconds, dimensions, requests, activeRange, and observedPeak are immutable once the window is closed"
 // +kubebuilder:validation:XValidation:rule="(has(self.activeSeconds) ? self.activeSeconds : 0) >= (has(oldSelf.activeSeconds) ? oldSelf.activeSeconds : 0)",message="activeSeconds cannot decrease"
 type ResourceUsageStatus struct {
@@ -298,6 +299,7 @@ type ResourceUsageStatus struct {
 // +kubebuilder:printcolumn:name="StorageByteSec",type="integer",JSONPath=".status.usage.storageByteSeconds",priority=1
 // +kubebuilder:printcolumn:name="Exported",type="boolean",JSONPath=".status.exported",priority=1
 
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || has(self.status)",message="status cannot be cleared once set"
 // ResourceUsage is the Schema for the namespaced resourceusages API.
 type ResourceUsage struct {
 	metav1.TypeMeta `json:",inline"`

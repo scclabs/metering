@@ -19,6 +19,7 @@ package sinks
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -38,13 +39,14 @@ const (
 // (ExportLogsServiceRequest) over the SSRF-hardened HTTP client using zero-reflection
 // streaming encoding with rich structured metering attributes (ADD-05).
 type OTLPSink struct {
-	name      string
-	endpoint  *url.URL
-	headers   http.Header
-	gzip      bool
-	secretReq *SecretRequest
-	resolve   SecretResolverFunc
-	client    *http.Client
+	name       string
+	endpoint   *url.URL
+	headers    http.Header
+	gzip       bool
+	secretReq  *SecretRequest
+	resolve    SecretResolverFunc
+	client     *http.Client
+	httpClient *dynamicHTTPClient
 }
 
 // Name returns the sink identifier.
@@ -59,7 +61,18 @@ func (o *OTLPSink) currentCreds(ctx context.Context) (Credentials, error) {
 	if o.secretReq == nil {
 		return Credentials{}, nil
 	}
-	return resolveSecretCredentials(ctx, o.Name(), *o.secretReq, o.resolve)
+	creds, err := resolveSecretCredentials(ctx, o.Name(), *o.secretReq, o.resolve)
+	if err != nil {
+		return Credentials{}, err
+	}
+	if creds.BearerToken == "" {
+		return Credentials{}, &ExportError{
+			Sink:   o.Name(),
+			Class:  ClassCredentials,
+			Detail: fmt.Sprintf("secret %q must provide bearerToken", o.secretReq.Name),
+		}
+	}
+	return creds, nil
 }
 
 // Export serializes records in bounded chunks (<= 5,000 records and <= 4 MiB uncompressed)
@@ -193,6 +206,13 @@ func (o *OTLPSink) postPayload(ctx context.Context, payload []byte, creds Creden
 		wire = sendBuf.Bytes()
 	}
 
+	cl := o.client
+	if o.httpClient != nil && o.httpClient.hasDynamicTLS() {
+		var err error
+		if cl, err = o.httpClient.get(ctx); err != nil {
+			return err
+		}
+	}
 	body := newRevocableBody(wire)
 	defer body.revoke()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.endpoint.String(), body)
@@ -211,7 +231,7 @@ func (o *OTLPSink) postPayload(ctx context.Context, payload []byte, creds Creden
 	if creds.BearerToken != "" {
 		req.Header.Set(headerAuthorization, "Bearer "+creds.BearerToken)
 	}
-	return DoRequest(o.client, req, o.Name())
+	return DoRequest(cl, req, o.Name())
 }
 
 func appendOTLPLogRecord(

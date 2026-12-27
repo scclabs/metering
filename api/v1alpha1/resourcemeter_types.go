@@ -297,11 +297,12 @@ type S3WebIdentitySpec struct {
 	// +kubebuilder:validation:MaxLength=2048
 	RoleARN string `json:"roleARN"`
 
-	// TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
-	// Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+	// TokenFile is the path under /var/run/secrets/ containing a dedicated projected ServiceAccount
+	// JWT (the controller's own Kubernetes API token path /var/run/secrets/kubernetes.io/serviceaccount/
+	// is forbidden). Defaults to /var/run/secrets/eks.amazonaws.com/serviceaccount/token when omitted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=512
-	// +kubebuilder:validation:XValidation:rule="self == '' || (self.startsWith('/var/run/secrets/') && !self.split('/').exists(p, p == '..'))",message="tokenFile must be inside /var/run/secrets/ without '..'"
+	// +kubebuilder:validation:XValidation:rule="self == '' || (self.startsWith('/var/run/secrets/') && !self.split('/').exists(p, p == '..') && self != '/var/run/secrets/kubernetes.io/serviceaccount' && !self.startsWith('/var/run/secrets/kubernetes.io/serviceaccount/'))",message="tokenFile must be inside /var/run/secrets/ without '..' and must not reference /var/run/secrets/kubernetes.io/serviceaccount/"
 	TokenFile string `json:"tokenFile,omitempty"`
 
 	// STSEndpoint optionally overrides the STS endpoint URL (defaults to https://sts.<region>.amazonaws.com).
@@ -310,7 +311,7 @@ type S3WebIdentitySpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == '' || self.startsWith('https://') || self.startsWith('http://')",message="stsEndpoint must use https:// (or explicitly allowed http://)"
 	STSEndpoint string `json:"stsEndpoint,omitempty"`
 
-	// RoleSessionName optionally sets the STS session name (defaults to "metering-exporter").
+	// RoleSessionName optionally sets the STS session name (defaults to "metering-controller").
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
 	RoleSessionName string `json:"roleSessionName,omitempty"`
@@ -710,7 +711,7 @@ type RollupSpec struct {
 	// the ResourceMeter windowDuration and between 1m and 720h.
 	// +optional
 	// +kubebuilder:default="24h"
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('720h') && duration(self).getMilliseconds() % 1000 == 0",message="rollup.windowDuration must be whole seconds between 1m and 720h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('720h') && duration(self).getMilliseconds() % 1000 == 0 && (duration(self) + duration('999999ns')).getMilliseconds() == duration(self).getMilliseconds()",message="rollup.windowDuration must be whole seconds between 1m and 720h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 
 	// GroupBy defines the keys used to group sealed windows inside each tenant Namespace
@@ -853,7 +854,7 @@ type ResourceSelector struct {
 
 // ResourceMeterSpec defines the desired cluster-wide metering policy.
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.windowDuration) && !has(self.windowDuration)) || (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration) == duration(oldSelf.windowDuration))",message="windowDuration is immutable once set"
-// +kubebuilder:validation:XValidation:rule="!has(self.rollup) || !has(self.rollup.windowDuration) || duration(self.rollup.windowDuration).getSeconds() % (has(self.windowDuration) ? duration(self.windowDuration).getSeconds() : 3600) == 0",message="rollup.windowDuration must be a whole multiple of windowDuration"
+// +kubebuilder:validation:XValidation:rule="!has(self.rollup) || !has(self.rollup.windowDuration) || (has(self.windowDuration) ? (duration(self.windowDuration).getSeconds() > 0 && duration(self.rollup.windowDuration).getSeconds() % duration(self.windowDuration).getSeconds() == 0) : duration(self.rollup.windowDuration).getSeconds() % 3600 == 0)",message="rollup.windowDuration must be a whole multiple of windowDuration"
 // +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'SummaryOnly' || (has(self.rollup) && has(self.rollup.enabled) && self.rollup.enabled)",message="ledgerMode SummaryOnly requires rollup.enabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.ledgerMode) || self.ledgerMode != 'StreamOnly' || (has(self.export) && (has(self.export.webhook) || has(self.export.s3) || has(self.export.file) || has(self.export.otlp) || has(self.export.kafka) || (has(self.export.sinks) && size(self.export.sinks) > 0)))",message="ledgerMode StreamOnly requires at least one export sink"
 type ResourceMeterSpec struct {
@@ -876,7 +877,7 @@ type ResourceMeterSpec struct {
 	// 24h evenly so bucket boundaries are globally aligned to UTC midnight.
 	// +optional
 	// +kubebuilder:default="1h"
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h') && duration(self).getMilliseconds() % 1000 == 0",message="windowDuration must be whole seconds between 1m and 24h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('24h') && duration(self).getMilliseconds() % 1000 == 0 && (duration(self) + duration('999999ns')).getMilliseconds() == duration(self).getMilliseconds()",message="windowDuration must be whole seconds between 1m and 24h"
 	// +kubebuilder:validation:XValidation:rule="duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds() == 0",message="windowDuration must evenly divide 24h"
 	WindowDuration *metav1.Duration `json:"windowDuration,omitempty"`
 

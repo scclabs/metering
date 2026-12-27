@@ -50,14 +50,15 @@ const (
 // Batching: records are streamed directly into bounded chunks of at most maxBatchRecords records
 // / ~maxBatchBytes without pre-materializing the whole batch in RAM.
 type WebhookSink struct {
-	name      string
-	url       *url.URL
-	format    string
-	headers   http.Header
-	secretReq *SecretRequest
-	resolve   SecretResolverFunc
-	client    *http.Client
-	now       func() time.Time
+	name       string
+	url        *url.URL
+	format     string
+	headers    http.Header
+	secretReq  *SecretRequest
+	resolve    SecretResolverFunc
+	client     *http.Client
+	httpClient *dynamicHTTPClient
+	now        func() time.Time
 }
 
 // Name returns the sink identifier.
@@ -137,10 +138,28 @@ func (w *WebhookSink) currentCreds(ctx context.Context) (Credentials, error) {
 	if w.secretReq == nil {
 		return Credentials{}, nil
 	}
-	return resolveSecretCredentials(ctx, w.Name(), *w.secretReq, w.resolve)
+	creds, err := resolveSecretCredentials(ctx, w.Name(), *w.secretReq, w.resolve)
+	if err != nil {
+		return Credentials{}, err
+	}
+	if creds.BearerToken == "" && creds.HMACSecret == "" {
+		return Credentials{}, &ExportError{
+			Sink:   w.Name(),
+			Class:  ClassCredentials,
+			Detail: fmt.Sprintf("secret %q must provide bearerToken and/or hmacSecret", w.secretReq.Name),
+		}
+	}
+	return creds, nil
 }
 
 func (w *WebhookSink) post(ctx context.Context, payload []byte, contentType string, creds Credentials) error {
+	cl := w.client
+	if w.httpClient != nil && w.httpClient.hasDynamicTLS() {
+		var err error
+		if cl, err = w.httpClient.get(ctx); err != nil {
+			return err
+		}
+	}
 	body := newRevocableBody(payload)
 	defer body.revoke()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url.String(), body)
@@ -161,7 +180,7 @@ func (w *WebhookSink) post(ctx context.Context, payload []byte, contentType stri
 		req.Header.Set(headerMeteringTS, ts)
 		req.Header.Set(headerMeteringSig, ComputeHMACSignature(ts, payload, creds.HMACSecret))
 	}
-	return DoRequest(w.client, req, w.Name())
+	return DoRequest(cl, req, w.Name())
 }
 
 // ExportManifest POSTs a WindowManifest wrapped as a CloudEvents v1.0 envelope to the webhook.
@@ -188,7 +207,7 @@ func (w *WebhookSink) ExportManifest(ctx context.Context, manifest exporter.Wind
 	dst = exporter.AppendJSONString(dst, fmt.Sprintf("%s/%s/shard-%d/%d",
 		cluster, manifest.MeterRef, manifest.ShardIndex, manifest.WindowStart.UTC().Unix()))
 	dst = append(dst, `,"source":`...)
-	dst = exporter.AppendJSONString(dst, "urn:k8s:cluster:"+cluster)
+	dst = exporter.AppendJSONString(dst, "urn:k8s:cluster:"+url.PathEscape(cluster))
 	dst = append(dst, `,"type":`...)
 	dst = exporter.AppendJSONString(dst, exporter.CloudEventTypeManifest)
 	dst = append(dst, `,"datacontenttype":`...)
@@ -226,6 +245,9 @@ func appendWindowManifestJSON(dst []byte, m exporter.WindowManifest, genAt time.
 	if m.SaturatedCount > 0 {
 		dst = append(dst, `,"saturatedCount":`...)
 		dst = strconv.AppendInt(dst, int64(m.SaturatedCount), 10)
+	}
+	if m.TotalsSaturated {
+		dst = append(dst, `,"totalsSaturated":true`...)
 	}
 	if len(m.BatchHashes) > 0 {
 		dst = append(dst, `,"batchHashes":[`...)

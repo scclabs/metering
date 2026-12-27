@@ -143,6 +143,10 @@ func Run(ctx context.Context, opts Options, args []string) error {
 	case "help", "-h", "--help":
 		return printHelp(opts.Out, subArgs)
 	case "version":
+		fs := newFlagSet("version")
+		if err := parseSubcommand(fs, subArgs); err != nil {
+			return helpOrErr(err, opts.Out, versionUsage)
+		}
 		_, err := fmt.Fprintf(opts.Out, "kubectl-metering %s\n", resolveVersion())
 		return err
 	}

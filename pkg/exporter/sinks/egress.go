@@ -18,6 +18,7 @@ package sinks
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -33,6 +34,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	meteringv1alpha1 "github.com/scclabs/metering/api/v1alpha1"
 )
 
 const (
@@ -95,17 +98,18 @@ func ParseCIDRList(raw string) ([]netip.Prefix, error) {
 // deniedPrefixes lists internal, reserved and special-purpose ranges that are not covered by the
 // netip.Addr Is* helpers (loopback, link-local, multicast, unspecified, RFC1918/fc00::/7).
 var deniedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network"
-	netip.MustParsePrefix("100.64.0.0/10"),  // carrier-grade NAT (also Alibaba IMDS 100.100.100.200)
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved, incl. 255.255.255.255 broadcast
-	netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
-	netip.MustParsePrefix("100::/64"),       // discard-only
-	netip.MustParsePrefix("2001::/32"),      // Teredo (embeds arbitrary IPv4)
-	netip.MustParsePrefix("2001:db8::/32"),  // documentation
-	netip.MustParsePrefix("fec0::/10"),      // deprecated site-local
-	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // carrier-grade NAT (also Alibaba IMDS 100.100.100.200)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved, incl. 255.255.255.255 broadcast
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 / RFC 6145 SIIT IPv4-translated IPv6
+	netip.MustParsePrefix("100::/64"),        // discard-only
+	netip.MustParsePrefix("2001::/32"),       // Teredo (embeds arbitrary IPv4)
+	netip.MustParsePrefix("2001:db8::/32"),   // documentation
+	netip.MustParsePrefix("fec0::/10"),       // deprecated site-local
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // local-use NAT64
 }
 
 var (
@@ -276,6 +280,77 @@ func newHTTPClient(p Policy, insecureSkipVerify bool, mat TLSMaterial, timeout t
 	}, nil
 }
 
+// dynamicHTTPClient resolves custom CA/mTLS Secrets dynamically on each request (hitting the
+// 30s TLS cache and sharedTransport fingerprint pool) so rotated CA/mTLS certs take effect
+// automatically without restarting or mutating ResourceMeters.
+type dynamicHTTPClient struct {
+	sinkName           string
+	meterName          string
+	hosts              []string
+	caRef              *meteringv1alpha1.SecretRef
+	tlsRef             *meteringv1alpha1.SecretRef
+	tlsResolve         TLSResolverFunc
+	policy             Policy
+	insecureSkipVerify bool
+	timeout            time.Duration
+	staticClient       *http.Client
+}
+
+func newDynamicHTTPClient(
+	ctx context.Context,
+	sinkName, meterName string,
+	hosts []string,
+	caRef, tlsRef *meteringv1alpha1.SecretRef,
+	tlsResolve TLSResolverFunc,
+	policy Policy,
+	insecureSkipVerify bool,
+	timeout time.Duration,
+) (*dynamicHTTPClient, error) {
+	d := &dynamicHTTPClient{
+		sinkName:           sinkName,
+		meterName:          meterName,
+		hosts:              slices.Clone(hosts),
+		caRef:              caRef,
+		tlsRef:             tlsRef,
+		tlsResolve:         tlsResolve,
+		policy:             policy,
+		insecureSkipVerify: insecureSkipVerify,
+		timeout:            timeout,
+	}
+	if caRef == nil && tlsRef == nil {
+		cl, err := newHTTPClient(policy, insecureSkipVerify, TLSMaterial{}, timeout)
+		if err != nil {
+			return nil, configError(sinkName, err.Error())
+		}
+		d.staticClient = cl
+		return d, nil
+	}
+	// Validate TLS secrets eagerly at sink build time.
+	if _, err := d.get(ctx); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func (d *dynamicHTTPClient) hasDynamicTLS() bool {
+	return d != nil && (d.caRef != nil || d.tlsRef != nil)
+}
+
+func (d *dynamicHTTPClient) get(ctx context.Context) (*http.Client, error) {
+	if d.staticClient != nil {
+		return d.staticClient, nil
+	}
+	mat, err := ResolveSinkTLS(ctx, d.sinkName, d.meterName, d.hosts, d.caRef, d.tlsRef, d.tlsResolve)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := newHTTPClient(d.policy, d.insecureSkipVerify, mat, d.timeout)
+	if err != nil {
+		return nil, configError(d.sinkName, err.Error())
+	}
+	return cl, nil
+}
+
 // ParseSinkURL validates a sink URL against the policy scheme rules.
 func ParseSinkURL(raw string, p Policy) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -341,7 +416,10 @@ func parseRetryAfter(raw string) time.Duration {
 		return 0
 	}
 	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return min(time.Duration(secs)*time.Second, maxRetryAfter)
+		if secs >= int(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
 	}
 	if t, err := http.ParseTime(raw); err == nil {
 		if d := time.Until(t); d > 0 {
@@ -353,6 +431,7 @@ func parseRetryAfter(raw string) time.Duration {
 
 // revocableBody exposes a reusable payload buffer to the transport and revokes access once the
 // request completed, so the buffer can be recycled even if the transport still holds the body.
+// Intentionally does NOT implement io.WriterTo so b.mu is never held across blocking network writes.
 type revocableBody struct {
 	mu sync.Mutex
 	r  *bytes.Reader
@@ -371,16 +450,6 @@ func (b *revocableBody) Read(p []byte) (int, error) {
 		return 0, errBodyRevoked
 	}
 	return b.r.Read(p)
-}
-
-// WriteTo keeps the zero-copy large-write path of bytes.Reader.
-func (b *revocableBody) WriteTo(w io.Writer) (int64, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.r == nil {
-		return 0, errBodyRevoked
-	}
-	return b.r.WriteTo(w)
 }
 
 func (b *revocableBody) Close() error { return nil }

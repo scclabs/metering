@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
@@ -110,27 +112,47 @@ func (m *Metering) doReconcileMeter(ctx context.Context, name string) (ctrl.Resu
 
 	s.mu.Lock()
 	ready := s.ready
+	if changed {
+		s.resyncNeeded = true
+	}
+	if widened {
+		s.resyncNeeded = true
+		s.widenedPending = true
+	}
 	s.mu.Unlock()
 	if !ready {
 		if err := m.initMeter(ctx, s, now, widened); err != nil {
 			return ctrl.Result{}, err
 		}
+		s.mu.Lock()
+		s.resyncNeeded = false
+		s.widenedPending = false
+		s.mu.Unlock()
 	} else {
 		nowSec := metering.FloorSec(now)
 		switch {
 		case meter.Spec.Paused && !s.engine.Paused():
+			prommetrics.DeletePausedMeterMetrics(name)
 			if err := m.enqueueAndFlushSeals(ctx, s, s.engine.Pause(nowSec, nil)); err != nil {
 				return ctrl.Result{}, err
 			}
-			prommetrics.DeleteMeterMetrics(name)
 		case !meter.Spec.Paused && s.engine.Paused():
 			s.engine.Resume()
-			changed = true
+			s.mu.Lock()
+			s.resyncNeeded = true
+			s.mu.Unlock()
 		}
-		if changed || widened {
-			if err := m.resync(ctx, s, true, widened); err != nil {
+		s.mu.Lock()
+		needResync, useWidened := s.resyncNeeded, s.widenedPending
+		s.mu.Unlock()
+		if needResync {
+			if err := m.resync(ctx, s, true, useWidened); err != nil {
 				return ctrl.Result{}, err
 			}
+			s.mu.Lock()
+			s.resyncNeeded = false
+			s.widenedPending = false
+			s.mu.Unlock()
 		}
 	}
 	// Deterministic per-shard stagger prevents 32 shards from colliding on ResourceMeter.status.
@@ -191,6 +213,9 @@ func (m *Metering) configure(ctx context.Context, s *meterState, meter *metering
 	}
 	s.mu.Unlock()
 
+	if needRebuild {
+		m.clearSinkBackoffForMeter(meter.Name)
+	}
 	oldSet.release()
 	return changed
 }
@@ -248,22 +273,19 @@ func (m *Metering) restore(ctx context.Context, s *meterState, settled time.Time
 		if u.Spec.MeterRef != meter.Name {
 			return false
 		}
-		if sh, ok := u.Labels[meteringv1alpha1.LabelShard]; ok && m.opts.ShardTotal > 1 {
-			return sh == shardStr
+		kind := meteringv1alpha1.MeteredResourceKind(u.Spec.ResourceRef.Kind)
+		if kind == meteringv1alpha1.MeteredKindNode {
+			return m.ownsNamespace(u.Namespace)
 		}
-		return m.ownsObject(
-			meteringv1alpha1.MeteredResourceKind(u.Spec.ResourceRef.Kind),
-			u.Namespace, u.Spec.ResourceRef.Name,
-		)
+		return m.ownsObject(kind, u.Namespace, u.Spec.ResourceRef.Name)
 	}
 
-	// Phase 1: Open dirty checkpoints only (window-closed=false, server-side shard filter when sharded).
+	// Phase 1: Open dirty checkpoints only (window-closed=false). Intentionally do NOT filter by
+	// LabelShard so resharding (--shard-total changes) lets the new owning shard resume open
+	// checkpoints seamlessly instead of the old shard closing them via ReapUnseen.
 	openSel := client.MatchingLabels{
 		meteringv1alpha1.LabelMeterName:    meterLbl,
 		meteringv1alpha1.LabelWindowClosed: "false",
-	}
-	if m.opts.ShardTotal > 1 {
-		openSel[meteringv1alpha1.LabelShard] = shardStr
 	}
 	err := pageList(ctx, m.reader,
 		func() *meteringv1alpha1.ResourceUsageList { return &meteringv1alpha1.ResourceUsageList{} },
@@ -287,6 +309,10 @@ func (m *Metering) restore(ctx context.Context, s *meterState, settled time.Time
 	if err != nil || !meter.Spec.PersistsSummaries() {
 		return err
 	}
+
+	// Seed s.nsGroups from already-existing open ResourceUsageSummary metadata so restarts do not
+	// reset the per-namespace rollup cardinality cap mid-bucket.
+	m.seedOpenSummaryGroups(ctx, s, meter, meterLbl, shardStr)
 
 	// Phase 2: Metadata-only scan for recently closed windows not yet folded into summaries.
 	settledStamp := metering.WindowStamp(settled)
@@ -320,13 +346,62 @@ func (m *Metering) restore(ctx context.Context, s *meterState, settled time.Time
 			}
 			if recordOwned(&u) && u.Status.WindowClosed && u.Spec.WindowEnd.After(settled) {
 				c := metering.NewRollupContributionWithShard(meter, &u, m.rollupShardSuffix(u.Namespace))
-				if s.addPendingWithCap(u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
+				if s.addPendingWithCap(u.Namespace+"/"+u.Name, c, meter.Name, m.opts.MaxSummaryGroupsPerNS) {
 					prommetrics.RecordRollupCardinalityOverflow(m.opts.ClusterName, meter.Name)
 				}
 			}
 			return nil
 		})
 	}, closedSel)
+}
+
+func (m *Metering) seedOpenSummaryGroups(
+	ctx context.Context,
+	s *meterState,
+	meter *meteringv1alpha1.ResourceMeter,
+	meterLbl, shardStr string,
+) {
+	if m.opts.MaxSummaryGroupsPerNS <= 0 || meter.Spec.Rollup == nil ||
+		(len(meter.Spec.Rollup.GroupByDimensions) == 0 && len(meter.Spec.Rollup.DimensionKeys) == 0) {
+		return
+	}
+	sumSel := client.MatchingLabels{
+		meteringv1alpha1.LabelMeterName:    meterLbl,
+		meteringv1alpha1.LabelWindowClosed: "false",
+	}
+	if m.opts.ShardTotal > 1 {
+		sumSel[meteringv1alpha1.LabelShard] = shardStr
+	}
+	_ = pageList(ctx, m.reader, newSummaryPartialList, func(l *metav1.PartialObjectMetadataList) error {
+		s.mu.Lock()
+		for i := range l.Items {
+			meta := &l.Items[i]
+			if !m.participatesInNamespace(meta.Namespace) {
+				continue
+			}
+			ws, ok := parseWindowStamp(meta.Labels[meteringv1alpha1.LabelWindowStart])
+			if !ok {
+				continue
+			}
+			bUnix := ws.Unix()
+			if s.nsGroups == nil {
+				s.nsGroups = map[int64]map[string]map[string]struct{}{}
+			}
+			byNS := s.nsGroups[bUnix]
+			if byNS == nil {
+				byNS = map[string]map[string]struct{}{}
+				s.nsGroups[bUnix] = byNS
+			}
+			set := byNS[meta.Namespace]
+			if set == nil {
+				set = map[string]struct{}{}
+				byNS[meta.Namespace] = set
+			}
+			set[meta.Name] = struct{}{}
+		}
+		s.mu.Unlock()
+		return nil
+	}, sumSel)
 }
 
 // resync observes every live object of every metered kind; with forget, tracked resources that are
@@ -336,9 +411,7 @@ func (m *Metering) resync(ctx context.Context, s *meterState, forget, widened bo
 	useDirect := widened && len(meter.Spec.Dimensions.ResourceAnnotations) > 0
 	seen := map[string]struct{}{}
 	for _, a := range m.adapters() {
-		if !meter.Spec.MetersKind(a.kind) ||
-			(a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) ||
-			(a.kind == meteringv1alpha1.MeteredKindGateway && !m.gwEnabled.Load()) {
+		if !meter.Spec.MetersKind(a.kind) || !m.kindEnabled(a.kind) {
 			continue
 		}
 		objs, err := a.listWith(ctx, m, useDirect)
@@ -368,36 +441,47 @@ func (m *Metering) resync(ctx context.Context, s *meterState, forget, widened bo
 	return m.enqueueAndFlushSeals(ctx, s, seals)
 }
 
-// removeMeter seals every slot of a deleted meter, force-folds its final partial rollup bucket,
-// emits final manifests, and only removes m.meters[name] & releases sinks via defer (ROB-06, RACE-01).
+// removeMeter stops concurrent observations, seals every slot of a deleted meter, force-folds
+// its final partial rollup bucket, emits final manifests, and deletes m.meters[name] & releases
+// sinks only once final sealing and rollup succeed (ROB-06, RACE-01).
 func (m *Metering) removeMeter(ctx context.Context, name string, now time.Time) error {
 	s := m.state(name)
 	if s == nil {
 		prommetrics.DeleteMeterMetrics(name)
+		m.clearSinkBackoffForMeter(name)
 		return nil
 	}
-	defer func() {
-		m.mu.Lock()
-		if m.meters[name] == s {
-			delete(m.meters, name)
-		}
-		m.mu.Unlock()
-		s.mu.Lock()
-		old := s.sinkSet
-		s.sinkSet = nil
-		s.ready = false
-		s.mu.Unlock()
-		old.release()
-		prommetrics.DeleteMeterMetrics(name)
-	}()
+	// Mark not-ready BEFORE SealAll so concurrent observe/tickMeter/reapMissing stop touching this meter.
+	s.mu.Lock()
+	s.ready = false
+	s.mu.Unlock()
 
 	sealErr := m.enqueueAndFlushSeals(ctx, s, s.engine.SealAll(metering.FloorSec(now), nil))
 	rollupErr := m.foldRollup(ctx, s, now, true)
-	m.emitWindowManifests(s, now, now, true)
 	if sealErr != nil {
 		return sealErr
 	}
-	return rollupErr
+	if rollupErr != nil {
+		return rollupErr
+	}
+	m.emitWindowManifests(s, now, now, true)
+	if m.opts.ShardTotal > 1 {
+		_ = m.deleteSettledFromLease(ctx, name)
+	}
+
+	m.mu.Lock()
+	if m.meters[name] == s {
+		delete(m.meters, name)
+	}
+	m.mu.Unlock()
+	s.mu.Lock()
+	old := s.sinkSet
+	s.sinkSet = nil
+	s.mu.Unlock()
+	old.release()
+	m.clearSinkBackoffForMeter(name)
+	prommetrics.DeleteMeterMetrics(name)
+	return nil
 }
 
 func (m *Metering) shardLeaseKey() types.NamespacedName {
@@ -407,13 +491,29 @@ func (m *Metering) shardLeaseKey() types.NamespacedName {
 	}
 }
 
+// leaseSettledKey returns a valid Kubernetes annotation key (name part <= 63 chars) for meterName.
+func leaseSettledKey(meterName string) string {
+	san := metering.SanitizeLabelValue(meterName)
+	const maxSuffix = 63 - len("settled-")
+	if len(san) <= maxSuffix {
+		return leaseSettledAnnPfx + san
+	}
+	sum := sha256.Sum256([]byte(meterName))
+	hashHex := hex.EncodeToString(sum[:6]) // 12 chars
+	prefix := strings.TrimRight(san[:maxSuffix-len(hashHex)-1], "-_.")
+	if prefix == "" {
+		return leaseSettledAnnPfx + hashHex
+	}
+	return leaseSettledAnnPfx + prefix + "-" + hashHex
+}
+
 func (m *Metering) loadSettled(ctx context.Context, meter *meteringv1alpha1.ResourceMeter) time.Time {
 	best := shardSettled(meter, m.opts.ShardIndex)
 	// Also inspect shard Lease annotation (primary conflict-free watermark store in multi-shard clusters).
 	if m.opts.ShardTotal > 1 && m.reader != nil {
 		var lease coordinationv1.Lease
 		if err := m.reader.Get(ctx, m.shardLeaseKey(), &lease); err == nil {
-			key := leaseSettledAnnPfx + metering.SanitizeLabelValue(meter.Name)
+			key := leaseSettledKey(meter.Name)
 			if raw := lease.Annotations[key]; raw != "" {
 				if parsed, err := time.Parse(time.RFC3339, raw); err == nil && parsed.After(best) {
 					best = parsed.UTC()
@@ -465,7 +565,21 @@ func (m *Metering) persistSettledToLease(ctx context.Context, meterName string, 
 	if lease.Annotations == nil {
 		lease.Annotations = map[string]string{}
 	}
-	lease.Annotations[leaseSettledAnnPfx+metering.SanitizeLabelValue(meterName)] = t.UTC().Format(time.RFC3339)
+	lease.Annotations[leaseSettledKey(meterName)] = t.UTC().Format(time.RFC3339)
+	return m.client.Patch(ctx, &lease, patch)
+}
+
+func (m *Metering) deleteSettledFromLease(ctx context.Context, meterName string) error {
+	var lease coordinationv1.Lease
+	if err := m.reader.Get(ctx, m.shardLeaseKey(), &lease); err != nil {
+		return err
+	}
+	key := leaseSettledKey(meterName)
+	if _, exists := lease.Annotations[key]; !exists {
+		return nil
+	}
+	patch := client.MergeFrom(lease.DeepCopy())
+	delete(lease.Annotations, key)
 	return m.client.Patch(ctx, &lease, patch)
 }
 

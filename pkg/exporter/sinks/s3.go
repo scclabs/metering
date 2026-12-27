@@ -76,6 +76,7 @@ type S3Sink struct {
 	resolve     SecretResolverFunc
 	sts         *stsWebIdentityProvider
 	client      *http.Client
+	httpClient  *dynamicHTTPClient
 	now         func() time.Time
 }
 
@@ -161,6 +162,12 @@ func (s *S3Sink) putChunk(ctx context.Context, chunk []exporter.ExportRecord, cr
 	}
 	key := s.objectKey(chunk)
 
+	cl := s.client
+	if s.httpClient != nil && s.httpClient.hasDynamicTLS() {
+		if cl, err = s.httpClient.get(ctx); err != nil {
+			return err
+		}
+	}
 	body := newRevocableBody(payload)
 	defer body.revoke()
 	target := s.targetURL(key)
@@ -176,7 +183,7 @@ func (s *S3Sink) putChunk(ctx context.Context, chunk []exporter.ExportRecord, cr
 		req.Header.Set(headerContentEncoding, "gzip")
 	}
 	signS3Request(req, payload, s.region, creds, s.now())
-	return DoRequest(s.client, req, s.Name())
+	return DoRequest(cl, req, s.Name())
 }
 
 // ExportManifest uploads a per-shard UTC window reconciliation manifest JSON to S3 under _manifests/.
@@ -184,6 +191,12 @@ func (s *S3Sink) ExportManifest(ctx context.Context, manifest exporter.WindowMan
 	creds, err := s.currentCreds(ctx)
 	if err != nil {
 		return err
+	}
+	cl := s.client
+	if s.httpClient != nil && s.httpClient.hasDynamicTLS() {
+		if cl, err = s.httpClient.get(ctx); err != nil {
+			return err
+		}
 	}
 	genAt := manifest.GeneratedAt.UTC()
 	if genAt.IsZero() {
@@ -208,7 +221,7 @@ func (s *S3Sink) ExportManifest(ctx context.Context, manifest exporter.WindowMan
 	req.ContentLength = int64(len(payload))
 	req.Header.Set(headerContentType, exporter.ContentTypeJSON)
 	signS3Request(req, payload, s.region, creds, s.now())
-	return DoRequest(s.client, req, s.Name())
+	return DoRequest(cl, req, s.Name())
 }
 
 // objectKey builds the deterministic partition object key for chunk using RecordIdentity so

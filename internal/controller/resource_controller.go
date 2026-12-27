@@ -85,33 +85,58 @@ func (m *Metering) setupResourceController(mgr ctrl.Manager) error {
 	b = b.WatchesRawSource(source.TypedKind[client.Object, resKey](c, client.Object(&corev1.Namespace{}),
 		m.namespaceHandler()))
 	for _, a := range m.adapters() {
-		if a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot {
+		switch a.kind {
+		case meteringv1alpha1.MeteredKindNode:
+			ok := m.kindServed(context.Background(), a)
+			m.nodesEnabled.Store(ok)
+			if !ok {
+				continue
+			}
+		case meteringv1alpha1.MeteredKindService:
+			ok := m.kindServed(context.Background(), a)
+			m.servicesEnabled.Store(ok)
+			if !ok {
+				continue
+			}
+		case meteringv1alpha1.MeteredKindResourceQuota:
+			ok := m.kindServed(context.Background(), a)
+			m.quotasEnabled.Store(ok)
+			if !ok {
+				continue
+			}
+		case meteringv1alpha1.MeteredKindVolumeSnapshot:
 			enabled := false
 			if m.opts.VSEnabled != nil {
 				enabled = *m.opts.VSEnabled && m.volumeSnapshotsServed(context.Background())
 			} else {
 				enabled = m.volumeSnapshotsServed(context.Background())
 			}
+			m.vsEnabled.Store(enabled)
 			if !enabled {
 				continue
 			}
-			m.vsEnabled.Store(true)
-		}
-		if a.kind == meteringv1alpha1.MeteredKindGateway {
+		case meteringv1alpha1.MeteredKindGateway:
 			enabled := false
 			if m.opts.GWEnabled != nil {
 				enabled = *m.opts.GWEnabled && m.gatewaysServed(context.Background())
 			} else {
 				enabled = m.gatewaysServed(context.Background())
 			}
+			m.gwEnabled.Store(enabled)
 			if !enabled {
 				continue
 			}
-			m.gwEnabled.Store(true)
 		}
 		b = b.WatchesRawSource(source.TypedKind[client.Object, resKey](c, a.newObj(), m.objectHandler(a.kind)))
 	}
 	return b.Complete(reconcileFunc(m.reconcileResource))
+}
+
+func (m *Metering) kindServed(ctx context.Context, a *adapter) bool {
+	l := a.newList()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return m.reader.List(ctx, l, client.Limit(1)) == nil
 }
 
 type reconcileFunc func(context.Context, resKey) (ctrl.Result, error)
@@ -151,6 +176,7 @@ func (m *Metering) namespaceHandler() handler.TypedEventHandler[client.Object, r
 			}
 			if !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
 				metering.HasWhitelistedAnnotationChange(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) ||
+				m.hasStaleNamespaceAnnotation(e.ObjectNew.GetName(), e.ObjectNew.GetAnnotations()) ||
 				terminating(e.ObjectOld) != terminating(e.ObjectNew) {
 				q.Add(key(e.ObjectNew))
 			}
@@ -251,8 +277,8 @@ func hasSemanticChange(kind meteringv1alpha1.MeteredResourceKind, oldObj, newObj
 		o, n := oldObj.(*corev1.Pod), newObj.(*corev1.Pod)
 		return podSemanticChanged(o, n)
 	case meteringv1alpha1.MeteredKindVolumeSnapshot:
-		return metering.ParseVolumeSnapshot(oldObj.(*unstructured.Unstructured)) !=
-			metering.ParseVolumeSnapshot(newObj.(*unstructured.Unstructured))
+		return !metering.ParseVolumeSnapshot(oldObj.(*unstructured.Unstructured)).Equal(
+			metering.ParseVolumeSnapshot(newObj.(*unstructured.Unstructured)))
 	case meteringv1alpha1.MeteredKindGateway:
 		return metering.ParseGateway(oldObj.(*unstructured.Unstructured)) !=
 			metering.ParseGateway(newObj.(*unstructured.Unstructured))
@@ -261,9 +287,20 @@ func hasSemanticChange(kind meteringv1alpha1.MeteredResourceKind, oldObj, newObj
 	}
 }
 
+func podSpecResourcesEqual(a, b *corev1.ResourceRequirements) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return resourceListsEqual(a.Requests, b.Requests) && resourceListsEqual(a.Limits, b.Limits)
+}
+
 func podSemanticChanged(o, n *corev1.Pod) bool {
 	if o.Spec.NodeName != n.Spec.NodeName || o.Status.Phase != n.Status.Phase ||
 		!resourceListsEqual(o.Spec.Overhead, n.Spec.Overhead) ||
+		!podSpecResourcesEqual(o.Spec.Resources, n.Spec.Resources) ||
 		len(o.Spec.Containers) != len(n.Spec.Containers) ||
 		len(o.Spec.InitContainers) != len(n.Spec.InitContainers) ||
 		len(o.Status.ContainerStatuses) != len(n.Status.ContainerStatuses) ||
@@ -273,7 +310,8 @@ func podSemanticChanged(o, n *corev1.Pod) bool {
 		return true
 	}
 	if podConditionChanged(o.Status.Conditions, n.Status.Conditions, corev1.PodScheduled) ||
-		podConditionChanged(o.Status.Conditions, n.Status.Conditions, corev1.PodReady) {
+		podConditionChanged(o.Status.Conditions, n.Status.Conditions, corev1.PodReady) ||
+		podConditionChanged(o.Status.Conditions, n.Status.Conditions, corev1.DisruptionTarget) {
 		return true
 	}
 	for i := range o.Spec.Containers {
@@ -283,26 +321,32 @@ func podSemanticChanged(o, n *corev1.Pod) bool {
 		}
 	}
 	for i := range o.Spec.InitContainers {
-		if !resourceListsEqual(o.Spec.InitContainers[i].Resources.Requests, n.Spec.InitContainers[i].Resources.Requests) ||
-			!resourceListsEqual(o.Spec.InitContainers[i].Resources.Limits, n.Spec.InitContainers[i].Resources.Limits) {
+		oic, nic := &o.Spec.InitContainers[i], &n.Spec.InitContainers[i]
+		if (oic.RestartPolicy == nil) != (nic.RestartPolicy == nil) ||
+			(oic.RestartPolicy != nil && *oic.RestartPolicy != *nic.RestartPolicy) ||
+			!resourceListsEqual(oic.Resources.Requests, nic.Resources.Requests) ||
+			!resourceListsEqual(oic.Resources.Limits, nic.Resources.Limits) {
 			return true
 		}
 	}
-	for i := range o.Status.ContainerStatuses {
-		ocs, ncs := &o.Status.ContainerStatuses[i], &n.Status.ContainerStatuses[i]
-		if !resourceListsEqual(ocs.AllocatedResources, ncs.AllocatedResources) ||
-			(ocs.State.Terminated == nil) != (ncs.State.Terminated == nil) ||
-			(ocs.State.Running == nil) != (ncs.State.Running == nil) {
-			return true
-		}
-	}
-	for i := range o.Status.InitContainerStatuses {
-		if !resourceListsEqual(o.Status.InitContainerStatuses[i].AllocatedResources, n.Status.InitContainerStatuses[i].AllocatedResources) {
-			return true
-		}
+	if containerStatusesChanged(o.Status.ContainerStatuses, n.Status.ContainerStatuses) ||
+		containerStatusesChanged(o.Status.InitContainerStatuses, n.Status.InitContainerStatuses) {
+		return true
 	}
 	for i := range o.Status.ResourceClaimStatuses {
 		if o.Status.ResourceClaimStatuses[i] != n.Status.ResourceClaimStatuses[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func containerStatusesChanged(oldCS, newCS []corev1.ContainerStatus) bool {
+	for i := range oldCS {
+		ocs, ncs := &oldCS[i], &newCS[i]
+		if !resourceListsEqual(ocs.AllocatedResources, ncs.AllocatedResources) ||
+			(ocs.State.Terminated == nil) != (ncs.State.Terminated == nil) ||
+			(ocs.State.Running == nil) != (ncs.State.Running == nil) {
 			return true
 		}
 	}
@@ -365,7 +409,9 @@ func (m *Metering) doReconcileResource(ctx context.Context, k resKey) error {
 	gone := m.deleted.Pop(k)
 	for idx, d := range gone {
 		if live && d.Obj.GetUID() == obj.GetUID() {
-			continue
+			// A Kubernetes UID can never become live again after a DeleteEvent; obj was read
+			// from the informer cache immediately before the delete evicted it.
+			live = false
 		}
 		at := d.At
 		for _, s := range states {
@@ -425,9 +471,7 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 	}
 	m.setNamespaceAnnotations(name, ns.Annotations)
 	for _, a := range m.adapters() {
-		if a.kind == meteringv1alpha1.MeteredKindNode ||
-			(a.kind == meteringv1alpha1.MeteredKindVolumeSnapshot && !m.vsEnabled.Load()) ||
-			(a.kind == meteringv1alpha1.MeteredKindGateway && !m.gwEnabled.Load()) {
+		if a.kind == meteringv1alpha1.MeteredKindNode || !m.kindEnabled(a.kind) {
 			continue
 		}
 		// Skip kinds not enabled by any ready ResourceMeter.
@@ -449,7 +493,7 @@ func (m *Metering) reconcileNamespace(ctx context.Context, name string, states [
 			}
 		}
 	}
-	if m.ownsNamespace(name) &&
+	if m.ownsNamespace(name) && m.kindEnabled(meteringv1alpha1.MeteredKindNode) &&
 		slices.ContainsFunc(states, func(s *meterState) bool {
 			return s.spec().Spec.MetersKind(meteringv1alpha1.MeteredKindNode)
 		}) {
@@ -485,10 +529,13 @@ func (m *Metering) observe(
 	nowSec := metering.FloorSec(now)
 	uid := string(obj.GetUID())
 	forget := func() error {
+		var seals []metering.Sealed
 		if deletedAt != nil {
-			return m.enqueueAndFlushSeals(ctx, s, s.engine.Forget(uid, metering.CeilSec(*deletedAt), nil))
+			seals = s.engine.Forget(uid, metering.CeilSec(*deletedAt), nil)
+		} else {
+			seals = s.engine.Forget(uid, nowSec, nil)
 		}
-		return m.enqueueAndFlushSeals(ctx, s, s.engine.Forget(uid, nowSec, nil))
+		return m.flushNewSeals(ctx, s, seals)
 	}
 	nsName := a.tenantNS(c, obj)
 	if a.kind == meteringv1alpha1.MeteredKindNode {
@@ -520,7 +567,7 @@ func (m *Metering) observe(
 	if o.Attr != nil {
 		o.Attr = s.intern(o.Attr)
 	}
-	return m.enqueueAndFlushSeals(ctx, s, s.engine.Observe(o, nowSec, nil))
+	return m.flushNewSeals(ctx, s, s.engine.Observe(o, nowSec, nil))
 }
 
 // attribution resolves the root workload and extracts dimensions for one object.
@@ -601,7 +648,11 @@ func newInactiveObservation(kind meteringv1alpha1.MeteredResourceKind, apiVersio
 }
 
 func (m *Metering) createdAfterStart(obj client.Object) bool {
-	return obj.GetCreationTimestamp().After(m.startedAt)
+	started := m.startedAtUnix.Load()
+	if started == 0 {
+		return false
+	}
+	return obj.GetCreationTimestamp().UnixNano() > started
 }
 
 func (m *Metering) adapters() []*adapter { return adapterTable }
@@ -764,6 +815,24 @@ func (m *Metering) deleteNamespaceAnnotations(name string) {
 	m.nsAnnMu.Unlock()
 }
 
+func (m *Metering) hasStaleNamespaceAnnotation(name string, curAnn map[string]string) bool {
+	m.nsAnnMu.RLock()
+	cached := m.nsLiveAnn[name]
+	if len(cached) == 0 {
+		m.nsAnnMu.RUnlock()
+		return false
+	}
+	stale := false
+	for k, v := range cached {
+		if curAnn[k] != v {
+			stale = true
+			break
+		}
+	}
+	m.nsAnnMu.RUnlock()
+	return stale
+}
+
 func (m *Metering) effectiveNamespaceAnnotations(ns *corev1.Namespace) map[string]string {
 	m.nsAnnMu.RLock()
 	extra := m.nsLiveAnn[ns.Name]
@@ -809,7 +878,7 @@ func buildPod(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, n
 		Start: start, End: end, Active: true, Rate: rate, Ext: ext,
 	}
 	var nodeLabels map[string]string
-	if metering.NeedsNodeLabels(c.meter.Spec.Dimensions) && pod.Spec.NodeName != "" {
+	if m.kindEnabled(meteringv1alpha1.MeteredKindNode) && metering.NeedsNodeLabels(c.meter.Spec.Dimensions) && pod.Spec.NodeName != "" {
 		var node corev1.Node
 		if err := m.client.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err == nil {
 			nodeLabels = node.Labels
@@ -832,7 +901,7 @@ func buildPVC(ctx context.Context, m *Metering, s *meterState, c *meterConfig, n
 	}
 	now := m.now()
 	var observed *time.Time
-	if m.createdAfterStart(pvc) {
+	if s.engine.Synced() && m.createdAfterStart(pvc) {
 		t := m.firstSeen.Observe(pvc.UID, now)
 		observed = &t
 	}
@@ -852,14 +921,14 @@ func buildPVC(ctx context.Context, m *Metering, s *meterState, c *meterConfig, n
 	return o, nil
 }
 
-func buildService(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, ns *corev1.Namespace, obj client.Object,
+func buildService(ctx context.Context, m *Metering, s *meterState, c *meterConfig, ns *corev1.Namespace, obj client.Object,
 	deletedAt *time.Time,
 ) (*metering.Observation, error) {
 	svc := obj.(*corev1.Service)
 	provisioned := svc.Spec.Type == corev1.ServiceTypeLoadBalancer && len(svc.Status.LoadBalancer.Ingress) > 0
 	var readyAt *time.Time
 	switch {
-	case provisioned && m.createdAfterStart(svc):
+	case provisioned && s.engine.Synced() && m.createdAfterStart(svc):
 		t := m.firstSeen.Observe(svc.UID, m.now())
 		readyAt = &t
 	case !provisioned && deletedAt == nil:
@@ -894,11 +963,18 @@ func buildResourceQuota(ctx context.Context, m *Metering, _ *meterState, c *mete
 	return o, nil
 }
 
-func buildNode(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, ns *corev1.Namespace, obj client.Object,
+func buildNode(ctx context.Context, m *Metering, s *meterState, c *meterConfig, ns *corev1.Namespace, obj client.Object,
 	deletedAt *time.Time,
 ) (*metering.Observation, error) {
 	node := obj.(*corev1.Node)
 	start, end, active := metering.NodeLifecycle(node, deletedAt)
+	// Prevent cross-tenant backfill when a dedicated Node is newly labeled or reassigned to ns after sync.
+	if active && s.engine.Synced() && !s.engine.Has(string(node.UID)) {
+		assignedAt := m.firstSeen.Observe(types.UID("node:"+string(node.UID)+"/"+ns.Name), m.now())
+		if assignedAt.After(start) {
+			start = assignedAt
+		}
+	}
 	reqs := metering.EffectiveNodeRequests(node)
 	if !active || len(reqs) == 0 {
 		return newInactiveObservation(meteringv1alpha1.MeteredKindNode, "v1", node, ns.Name, start, end), nil
@@ -909,7 +985,7 @@ func buildNode(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, 
 	return o, nil
 }
 
-func buildVolumeSnapshot(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, ns *corev1.Namespace,
+func buildVolumeSnapshot(ctx context.Context, m *Metering, s *meterState, c *meterConfig, ns *corev1.Namespace,
 	obj client.Object, deletedAt *time.Time,
 ) (*metering.Observation, error) {
 	vs := obj.(*unstructured.Unstructured)
@@ -917,7 +993,7 @@ func buildVolumeSnapshot(ctx context.Context, m *Metering, _ *meterState, c *met
 	// ADD-06: Track exact readiness timestamp via FirstSeen instead of backfilling upload time.
 	var readyAt *time.Time
 	switch {
-	case info.ReadyToUse && m.createdAfterStart(vs):
+	case info.ReadyToUse && s.engine.Synced() && m.createdAfterStart(vs):
 		t := m.firstSeen.Observe(vs.GetUID(), m.now())
 		readyAt = &t
 	case !info.ReadyToUse && deletedAt == nil:
@@ -939,7 +1015,7 @@ func buildVolumeSnapshot(ctx context.Context, m *Metering, _ *meterState, c *met
 	return o, nil
 }
 
-func buildGateway(ctx context.Context, m *Metering, _ *meterState, c *meterConfig, ns *corev1.Namespace,
+func buildGateway(ctx context.Context, m *Metering, s *meterState, c *meterConfig, ns *corev1.Namespace,
 	obj client.Object, deletedAt *time.Time,
 ) (*metering.Observation, error) {
 	gw := obj.(*unstructured.Unstructured)
@@ -947,7 +1023,7 @@ func buildGateway(ctx context.Context, m *Metering, _ *meterState, c *meterConfi
 	// ADD-06: Track exact Provisioned timestamp via FirstSeen and avoid double ParseGateway.
 	var readyAt *time.Time
 	switch {
-	case info.Provisioned && m.createdAfterStart(gw):
+	case info.Provisioned && s.engine.Synced() && m.createdAfterStart(gw):
 		t := m.firstSeen.Observe(gw.GetUID(), m.now())
 		readyAt = &t
 	case !info.Provisioned && deletedAt == nil:

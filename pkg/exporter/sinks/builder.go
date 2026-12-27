@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ const (
 	defaultSecretCacheTTL = 30 * time.Second
 	maxSecretErrorTTL     = 5 * time.Second
 	maxSecretCacheEntries = 512
+	secretFetchTimeout    = 10 * time.Second
 )
 
 // BuildSinksFromExportSpec validates spec against policy and builds all configured sinks
@@ -287,8 +289,42 @@ func (c *rawSecretCache) get(ctx context.Context, req SecretRequest) (map[string
 	c.flights[key] = fl
 	c.mu.Unlock()
 
-	entry := rawSecretCacheEntry{expires: now.Add(c.ttl)}
-	data, err := c.fetch(ctx, req)
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), secretFetchTimeout)
+	defer cancel()
+
+	var entry rawSecretCacheEntry
+	cacheResult := false
+	completed := false
+	defer func() {
+		c.mu.Lock()
+		if completed && cacheResult {
+			if len(c.entries) >= maxSecretCacheEntries {
+				for k, e := range c.entries {
+					if !now.Before(e.expires) {
+						delete(c.entries, k)
+					}
+				}
+				for k := range c.entries {
+					if len(c.entries) < maxSecretCacheEntries {
+						break
+					}
+					delete(c.entries, k)
+				}
+			}
+			c.entries[key] = entry
+		}
+		if !completed {
+			fl.err = fmt.Errorf("read secret %q aborted", req.Name)
+		} else {
+			fl.data, fl.err = entry.data, entry.err
+		}
+		delete(c.flights, key)
+		close(fl.done)
+		c.mu.Unlock()
+	}()
+
+	entry = rawSecretCacheEntry{expires: now.Add(c.ttl)}
+	data, err := c.fetch(fetchCtx, req)
 	switch {
 	case err != nil:
 		entry.err = fmt.Errorf("read secret %q: %w", req.Name, err)
@@ -297,35 +333,14 @@ func (c *rawSecretCache) get(ctx context.Context, req SecretRequest) (map[string
 	default:
 		entry.data = data
 	}
-	cacheResult := true
+	cacheResult = true
 	if entry.err != nil {
 		entry.expires = now.Add(min(c.ttl, maxSecretErrorTTL))
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			cacheResult = false
 		}
 	}
-
-	c.mu.Lock()
-	if cacheResult {
-		if len(c.entries) >= maxSecretCacheEntries {
-			for k, e := range c.entries {
-				if !now.Before(e.expires) {
-					delete(c.entries, k)
-				}
-			}
-			for k := range c.entries {
-				if len(c.entries) < maxSecretCacheEntries {
-					break
-				}
-				delete(c.entries, k)
-			}
-		}
-		c.entries[key] = entry
-	}
-	fl.data, fl.err = entry.data, entry.err
-	close(fl.done)
-	delete(c.flights, key)
-	c.mu.Unlock()
+	completed = true
 	return entry.data, entry.err
 }
 
@@ -444,31 +459,39 @@ func buildWebhookSink(
 		return nil, configError(name, err.Error())
 	}
 	hosts := []string{u.Hostname()}
-	tlsMat, err := ResolveSinkTLS(ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve)
+	httpClient, err := newDynamicHTTPClient(
+		ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve,
+		policy, cfg.InsecureSkipVerify, SinkTimeout(cfg.Timeout, defaultWebhookTimeout),
+	)
 	if err != nil {
 		return nil, err
-	}
-	client, err := newHTTPClient(policy, cfg.InsecureSkipVerify, tlsMat, SinkTimeout(cfg.Timeout, defaultWebhookTimeout))
-	if err != nil {
-		return nil, configError(name, err.Error())
 	}
 	var secretReq *SecretRequest
 	if cfg.SecretRef != nil {
 		req := SecretRequest{Name: cfg.SecretRef.Name, MeterName: meterName, TargetHosts: hosts, RequireOpaque: true}
-		if _, err = resolveSecretCredentials(ctx, name, req, resolve); err != nil {
+		creds, err := resolveSecretCredentials(ctx, name, req, resolve)
+		if err != nil {
 			return nil, err
+		}
+		if creds.BearerToken == "" && creds.HMACSecret == "" {
+			return nil, &ExportError{
+				Sink:   name,
+				Class:  ClassCredentials,
+				Detail: fmt.Sprintf("secret %q must provide bearerToken and/or hmacSecret", cfg.SecretRef.Name),
+			}
 		}
 		secretReq = &req
 	}
 	return &WebhookSink{
-		name:      name,
-		url:       u,
-		format:    format,
-		headers:   headers,
-		secretReq: secretReq,
-		resolve:   resolve,
-		client:    client,
-		now:       time.Now,
+		name:       name,
+		url:        u,
+		format:     format,
+		headers:    headers,
+		secretReq:  secretReq,
+		resolve:    resolve,
+		client:     httpClient.staticClient,
+		httpClient: httpClient,
+		now:        time.Now,
 	}, nil
 }
 
@@ -520,24 +543,37 @@ func buildS3Sink(
 	if err != nil {
 		return nil, configError(name, err.Error())
 	}
-	hosts := []string{endpoint.Hostname()}
-	if !pathStyle {
-		hosts = append(hosts, bucket+"."+endpoint.Hostname())
-	}
-	tlsMat, err := ResolveSinkTLS(ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve)
-	if err != nil {
-		return nil, err
-	}
-	timeout := SinkTimeout(cfg.Timeout, defaultS3Timeout)
-	client, err := newHTTPClient(policy, cfg.InsecureSkipVerify, tlsMat, timeout)
-	if err != nil {
-		return nil, configError(name, err.Error())
-	}
-
 	hasSecret := cfg.SecretRef != nil && strings.TrimSpace(cfg.SecretRef.Name) != ""
 	hasWebID := cfg.WebIdentity != nil
 	if hasSecret == hasWebID {
 		return nil, configError(name, "s3 sink must configure exactly one of secretRef or webIdentity")
+	}
+
+	hosts := []string{endpoint.Hostname()}
+	if !pathStyle {
+		hosts = append(hosts, bucket+"."+endpoint.Hostname())
+	}
+	var (
+		stsEP       *url.URL
+		customSTSEP bool
+	)
+	if hasWebID {
+		stsEP, customSTSEP, err = parseSTSEndpoint(cfg.WebIdentity.STSEndpoint, region, policy)
+		if err != nil {
+			return nil, configError(name, err.Error())
+		}
+		if customSTSEP {
+			// Enforce allowed-hosts on custom STS endpoints before reusing S3's CA/mTLS material.
+			hosts = append(hosts, stsEP.Hostname())
+		}
+	}
+	timeout := SinkTimeout(cfg.Timeout, defaultS3Timeout)
+	httpClient, err := newDynamicHTTPClient(
+		ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve,
+		policy, cfg.InsecureSkipVerify, timeout,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
@@ -560,9 +596,19 @@ func buildS3Sink(
 		secretReq = &req
 	} else {
 		wi := cfg.WebIdentity
+		stsClient := httpClient
+		if !customSTSEP {
+			// Default public AWS STS must use system root CAs and never send S3's private mTLS cert.
+			stsClient, err = newDynamicHTTPClient(
+				ctx, name, meterName, []string{stsEP.Hostname()}, nil, nil, nil,
+				policy, false, min(timeout, MaxSinkTimeout),
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
 		sts, err = newSTSWebIdentityProvider(
-			name, wi.RoleARN, wi.TokenFile, wi.STSEndpoint, region, wi.RoleSessionName,
-			policy, cfg.InsecureSkipVerify, tlsMat, timeout,
+			name, wi.RoleARN, wi.TokenFile, stsEP, wi.RoleSessionName, stsClient, timeout,
 		)
 		if err != nil {
 			return nil, err
@@ -582,7 +628,8 @@ func buildS3Sink(
 		secretReq:   secretReq,
 		resolve:     resolve,
 		sts:         sts,
-		client:      client,
+		client:      httpClient.staticClient,
+		httpClient:  httpClient,
 		now:         time.Now,
 	}, nil
 }
@@ -648,30 +695,38 @@ func buildOTLPSink(
 		return nil, configError(name, fmt.Sprintf("unsupported otlp compression %q", cfg.Compression))
 	}
 	hosts := []string{u.Hostname()}
-	tlsMat, err := ResolveSinkTLS(ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve)
+	httpClient, err := newDynamicHTTPClient(
+		ctx, name, meterName, hosts, cfg.CASecretRef, cfg.TLSSecretRef, tlsResolve,
+		policy, cfg.InsecureSkipVerify, SinkTimeout(cfg.Timeout, defaultOTLPTimeout),
+	)
 	if err != nil {
 		return nil, err
-	}
-	client, err := newHTTPClient(policy, cfg.InsecureSkipVerify, tlsMat, SinkTimeout(cfg.Timeout, defaultOTLPTimeout))
-	if err != nil {
-		return nil, configError(name, err.Error())
 	}
 	var secretReq *SecretRequest
 	if cfg.SecretRef != nil {
 		req := SecretRequest{Name: cfg.SecretRef.Name, MeterName: meterName, TargetHosts: hosts, RequireOpaque: true}
-		if _, err = resolveSecretCredentials(ctx, name, req, resolve); err != nil {
+		creds, err := resolveSecretCredentials(ctx, name, req, resolve)
+		if err != nil {
 			return nil, err
+		}
+		if creds.BearerToken == "" {
+			return nil, &ExportError{
+				Sink:   name,
+				Class:  ClassCredentials,
+				Detail: fmt.Sprintf("secret %q must provide bearerToken", cfg.SecretRef.Name),
+			}
 		}
 		secretReq = &req
 	}
 	return &OTLPSink{
-		name:      name,
-		endpoint:  u,
-		headers:   headers,
-		gzip:      useGzip,
-		secretReq: secretReq,
-		resolve:   resolve,
-		client:    client,
+		name:       name,
+		endpoint:   u,
+		headers:    headers,
+		gzip:       useGzip,
+		secretReq:  secretReq,
+		resolve:    resolve,
+		client:     httpClient.staticClient,
+		httpClient: httpClient,
 	}, nil
 }
 

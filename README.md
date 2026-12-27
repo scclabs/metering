@@ -8,7 +8,7 @@
 - **事件驱动的内存计量引擎**：基于无指针槽位的分段常量积分，窗口内零 etcd 写入；在 UTC 窗口边界、资源删除/终止、Namespace `Terminating` 与策略暂停时封账；重启从检查点与 `settledWindowEnd` 接续，绝不回补历史窗口；支持按 Namespace 一致性哈希水平分片。
 - **三种账本模式**：`PerResourceOnSeal`（逐资源明细）、`SummaryOnly`（仅租户汇总）、`StreamOnly`（全部流式导出、etcd 零账本），适配从中小集群到超大规模集群。
 - **通用 Workload 溯源与维度提取**：基于 `ownerReferences` 与 `PartialObjectMetadata` 识别顶层根负载（原生控制器、`PyTorchJob`、`RayCluster`、`InferenceService` 及任意自定义 CRD），并按白名单从 Namespace / Workload / Node / 资源标签与注解、内置字段中提取维度。
-- **无损多资源计量**：Pod（KEP-753 原地扩缩容、KEP-2837 Pod 级资源、`overhead`、DRA `ResourceClaim`，可配置 `podPolicy`）、已绑定 PVC（修正 `WaitForFirstConsumer` 起点）、`VolumeSnapshot`、LoadBalancer `Service`、租户 `Node` 与 `ResourceQuota`；CPU 毫核·秒、内存/存储字节·秒与任意扩展设备单位·秒，饱和算术杜绝溢出。
+- **无损多资源计量**：Pod（KEP-753 原地扩缩容、KEP-2837 Pod 级资源、`overhead`、DRA `ResourceClaim`，可配置 `podPolicy`）、已绑定 PVC（修正 `WaitForFirstConsumer` 起点）、`VolumeSnapshot`、LoadBalancer `Service`、Gateway API `Gateway`、租户 `Node` 与 `ResourceQuota`；CPU 毫核·秒、内存/存储字节·秒与任意扩展设备单位·秒，饱和算术杜绝溢出。
 - **安全导出管道**：异步有界微批队列推送至 Webhook（Bearer / HMAC）、S3 兼容对象存储（原生 SigV4）、沙箱化 File Sink、OTLP/HTTP Logs 与 Kafka（可选独立插件），支持命名多 Sink 分流（`spec.export.sinks[]`）、`json` / `cloudevents` / `focus` / `parquet` / `csv` 格式、窗口对账回执（Window Manifest）与 `os.Root` 沙箱化本地溢出 WAL；SSRF 出口防护，凭据只从控制器 Namespace 读取；`requireExportBeforeDelete` 保证导出前不被 TTL 回收。
 - **CLI 与可观测性**：轻量 `kubectl-metering` 插件（`query`/`summary`、`export` 含流式 Parquet、`status`、`explain`、`audit`），实时 Prometheus 用量与分片/溢出自监控指标、`PrometheusRule` 告警及 Grafana 看板。
 

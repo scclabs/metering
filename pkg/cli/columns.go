@@ -60,13 +60,15 @@ type UsageHours struct {
 
 // ToUsageHours converts integer resource-seconds into Core·h, GiB·h and Unit·h.
 func ToUsageHours(u exporter.UsageQuantities) UsageHours {
+	pvcH := float64(u.StorageByteSeconds) / byteSecondsPerGiBHour
+	snapH := float64(u.SnapshotStorageByteSeconds) / byteSecondsPerGiBHour
 	h := UsageHours{
 		CPUCoreHours:         float64(u.CPUMilliCoreSeconds) / milliCoreSecondsPerCoreHour,
 		MemoryGiBHours:       float64(u.MemoryByteSeconds) / byteSecondsPerGiBHour,
 		EphemeralGiBHours:    float64(u.EphemeralStorageByteSeconds) / byteSecondsPerGiBHour,
-		PVCStorageGiBHours:   float64(u.StorageByteSeconds) / byteSecondsPerGiBHour,
-		SnapshotGiBHours:     float64(u.SnapshotStorageByteSeconds) / byteSecondsPerGiBHour,
-		TotalStorageGiBHours: float64(SatAdd(u.StorageByteSeconds, u.SnapshotStorageByteSeconds)) / byteSecondsPerGiBHour,
+		PVCStorageGiBHours:   pvcH,
+		SnapshotGiBHours:     snapH,
+		TotalStorageGiBHours: pvcH + snapH,
 	}
 	for k, sec := range u.ExtendedSeconds {
 		if sec <= 0 {

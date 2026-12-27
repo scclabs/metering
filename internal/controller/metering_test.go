@@ -36,6 +36,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -760,5 +761,108 @@ var _ = Describe("Roadmap features integration (DryRun, Named Sinks, WindowManif
 			}
 			return false
 		}, 10*time.Second, 50*time.Millisecond).Should(BeTrue())
+	})
+})
+
+var _ = Describe("CRD CEL audit regressions", func() {
+	It("rejects sub-second windowDuration and Kubernetes SA tokenFile", func() {
+		badDuration := &meteringv1alpha1.ResourceMeter{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-subsec-%d", nsSeq.Add(1))},
+			Spec: meteringv1alpha1.ResourceMeterSpec{
+				WindowDuration: &metav1.Duration{Duration: time.Minute + 500*time.Microsecond},
+			},
+		}
+		Expect(k8sClient.Create(ctx, badDuration)).ToNot(Succeed())
+
+		badNS := &meteringv1alpha1.ResourceMeter{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-subns-%d", nsSeq.Add(1))},
+			Spec: meteringv1alpha1.ResourceMeterSpec{
+				WindowDuration: &metav1.Duration{Duration: time.Hour + time.Nanosecond},
+			},
+		}
+		Expect(k8sClient.Create(ctx, badNS)).ToNot(Succeed())
+
+		badToken := &meteringv1alpha1.ResourceMeter{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-satoken-%d", nsSeq.Add(1))},
+			Spec: meteringv1alpha1.ResourceMeterSpec{
+				WindowDuration: &metav1.Duration{Duration: time.Minute},
+				Export: &meteringv1alpha1.ExportSpec{
+					S3: &meteringv1alpha1.S3SinkSpec{
+						Bucket: "my-bucket",
+						Region: "us-east-1",
+						WebIdentity: &meteringv1alpha1.S3WebIdentitySpec{
+							RoleARN:   "arn:aws:iam::123456789012:role/metering",
+							TokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+						},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, badToken)).ToNot(Succeed())
+	})
+
+	It("blocks clearing status/usage on closed ResourceUsage and regressing ResourceUsageSummary", func() {
+		ns := newNamespace("cel-ledger")
+		ws := metav1.NewTime(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+		we := metav1.NewTime(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+
+		u := &meteringv1alpha1.ResourceUsage{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-u-%d", nsSeq.Add(1)), Namespace: ns},
+			Spec: meteringv1alpha1.ResourceUsageSpec{
+				MeterRef: "cel-meter",
+				ResourceRef: meteringv1alpha1.ObjectReference{
+					APIVersion: "v1", Kind: "Pod", Name: "p1", UID: "uid-1",
+				},
+				WindowStart: ws, WindowEnd: we,
+			},
+		}
+		Expect(k8sClient.Create(ctx, u)).To(Succeed())
+		u.Status = meteringv1alpha1.ResourceUsageStatus{
+			ActiveSeconds: 3600,
+			Usage:         meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 3600000},
+			LedgerWindowStatus: meteringv1alpha1.LedgerWindowStatus{
+				WindowClosed: true,
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, u)).To(Succeed())
+
+		// Attempting to wipe status via status subresource merge patch must be rejected.
+		Expect(k8sClient.Status().Patch(ctx, u, client.RawPatch(
+			types.MergePatchType, []byte(`{"status":null}`),
+		))).ToNot(Succeed())
+		Expect(k8sClient.Status().Patch(ctx, u, client.RawPatch(
+			types.MergePatchType, []byte(`{"status":{"usage":null}}`),
+		))).ToNot(Succeed())
+
+		// ResourceUsageSummary sealedThrough monotonicity and closed immutability.
+		s := &meteringv1alpha1.ResourceUsageSummary{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-s-%d", nsSeq.Add(1)), Namespace: ns},
+			Spec: meteringv1alpha1.ResourceUsageSummarySpec{
+				MeterRef: "cel-meter", WindowStart: ws, WindowEnd: we,
+			},
+		}
+		Expect(k8sClient.Create(ctx, s)).To(Succeed())
+		t1 := metav1.NewTime(ws.Add(30 * time.Minute))
+		t0 := metav1.NewTime(ws.Add(15 * time.Minute))
+		s.Status = meteringv1alpha1.ResourceUsageSummaryStatus{
+			RecordCount:   1,
+			ActiveSeconds: 1800,
+			SealedThrough: &t1,
+			Usage:         meteringv1alpha1.UsageQuantities{CPUMilliCoreSeconds: 1800000},
+		}
+		Expect(k8sClient.Status().Update(ctx, s)).To(Succeed())
+
+		// Decreasing sealedThrough must be rejected.
+		s.Status.SealedThrough = &t0
+		Expect(k8sClient.Status().Update(ctx, s)).ToNot(Succeed())
+
+		// Closing summary succeeds, then mutating usage must be rejected.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+		s.Status.SealedThrough = &we
+		s.Status.WindowClosed = true
+		Expect(k8sClient.Status().Update(ctx, s)).To(Succeed())
+
+		s.Status.Usage.CPUMilliCoreSeconds = 9999999
+		Expect(k8sClient.Status().Update(ctx, s)).ToNot(Succeed())
 	})
 })

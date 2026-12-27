@@ -84,6 +84,18 @@ func FromResourceUsageSummary(s *meteringv1alpha1.ResourceUsageSummary, clusterF
 		}
 	}
 
+	dims := maps.Clone(s.Spec.Dimensions)
+	if len(s.Spec.GroupByDimensions) > 0 {
+		if dims == nil {
+			dims = make(map[string]string, len(s.Spec.GroupByDimensions))
+		}
+		for k, v := range s.Spec.GroupByDimensions {
+			if _, exists := dims[k]; !exists {
+				dims[k] = v
+			}
+		}
+	}
+
 	rec := exporter.ExportRecord{
 		RecordType:    exporter.RecordTypeSummary,
 		UID:           string(s.UID),
@@ -96,7 +108,7 @@ func FromResourceUsageSummary(s *meteringv1alpha1.ResourceUsageSummary, clusterF
 		ActiveSeconds: s.Status.ActiveSeconds,
 		RecordCount:   s.Status.RecordCount,
 		Usage:         toExportUsage(s.Status.Usage),
-		Dimensions:    maps.Clone(s.Spec.Dimensions),
+		Dimensions:    dims,
 		ExportedAt:    resolveExportedAt(s.Status.ExportedAt),
 	}
 

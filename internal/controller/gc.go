@@ -118,12 +118,17 @@ func (m *Metering) GC(ctx context.Context) error {
 	}
 
 	var toDelete []deleteReq
-	optsList := m.gcShardListOptions()
-	for _, listOpt := range optsList {
+	optsList, hasLegacyPass := m.gcShardListOptions()
+	legacyRemaining := false
+	for idx, listOpt := range optsList {
+		isLegacyPass := hasLegacyPass && idx == 1
 		err := pageList(ctx, m.reader, newUsagePartialList, func(l *metav1.PartialObjectMetadataList) error {
 			for i := range l.Items {
-				if req := m.gcUsageMeta(ctx, byName, byLabel, ambiguousLabel, &l.Items[i], now); req != nil {
+				req := m.gcUsageMeta(ctx, byName, byLabel, ambiguousLabel, &l.Items[i], now)
+				if req != nil {
 					toDelete = append(toDelete, *req)
+				} else if isLegacyPass {
+					legacyRemaining = true
 				}
 			}
 			return nil
@@ -133,8 +138,11 @@ func (m *Metering) GC(ctx context.Context) error {
 		}
 		err = pageList(ctx, m.reader, newSummaryPartialList, func(l *metav1.PartialObjectMetadataList) error {
 			for i := range l.Items {
-				if req := m.gcSummaryMeta(ctx, byName, byLabel, ambiguousLabel, &l.Items[i], now); req != nil {
+				req := m.gcSummaryMeta(ctx, byName, byLabel, ambiguousLabel, &l.Items[i], now)
+				if req != nil {
 					toDelete = append(toDelete, *req)
+				} else if isLegacyPass {
+					legacyRemaining = true
 				}
 			}
 			return nil
@@ -143,7 +151,9 @@ func (m *Metering) GC(ctx context.Context) error {
 			return err
 		}
 	}
-	m.legacyGCSwept.Store(true)
+	if hasLegacyPass && !legacyRemaining {
+		m.legacyGCSwept.Store(true)
+	}
 
 	if len(toDelete) > 0 {
 		_ = metering.Parallel(m.opts.Workers*2, toDelete, func(req deleteReq) error {
@@ -155,17 +165,19 @@ func (m *Metering) GC(ctx context.Context) error {
 }
 
 // gcShardListOptions returns server-side label selectors scoping GC to this shard.
-// In multi-shard clusters, the legacy unsharded (!shard) sweep runs once at startup and shard-0
-// also reclaims orphaned records from scaled-down shards (shard >= ShardTotal) (ROB-06).
-func (m *Metering) gcShardListOptions() [][]client.ListOption {
+// In multi-shard clusters, the legacy unsharded (!shard) sweep runs until zero legacy records
+// remain, and shard-0 also reclaims orphaned records from scaled-down shards (shard >= ShardTotal).
+func (m *Metering) gcShardListOptions() ([][]client.ListOption, bool) {
 	if m.opts.ShardTotal <= 1 {
-		return [][]client.ListOption{nil}
+		return [][]client.ListOption{nil}, false
 	}
 	shardSel := client.MatchingLabels{meteringv1alpha1.LabelShard: strconv.Itoa(m.opts.ShardIndex)}
 	out := [][]client.ListOption{{shardSel}}
+	hasLegacy := false
 	if !m.legacyGCSwept.Load() {
 		legacySel, _ := labels.Parse("!" + meteringv1alpha1.LabelShard)
 		out = append(out, []client.ListOption{client.MatchingLabelsSelector{Selector: legacySel}})
+		hasLegacy = true
 	}
 	// Shard-0 sweeps orphaned records whose shard label is >= current ShardTotal after scale-down.
 	if m.opts.ShardIndex == 0 {
@@ -177,7 +189,7 @@ func (m *Metering) gcShardListOptions() [][]client.ListOption {
 			out = append(out, []client.ListOption{client.MatchingLabelsSelector{Selector: orphanSel}})
 		}
 	}
-	return out
+	return out, hasLegacy
 }
 
 func joinComma(ss []string) string {
@@ -240,9 +252,12 @@ func (m *Metering) gcUsageMeta(
 	}
 	meter := byLabel[meterLbl]
 	closed := meta.Labels[meteringv1alpha1.LabelWindowClosed] == labelTrue
+	winEnd, hasStamp := parseWindowStamp(meta.Labels[meteringv1alpha1.LabelWindowEnd])
 	if !closed {
-		if meter != nil {
-			return nil // owned by the live engine; zero full-object reads
+		// Mirror gcSummaryMeta: only skip open checkpoints still inside an active window owned by a
+		// live meter. Elapsed windows (winEnd <= now) are fetched to heal torn labels or close stale checkpoints.
+		if hasStamp && winEnd.After(now) && meter != nil {
+			return nil
 		}
 		var full meteringv1alpha1.ResourceUsage
 		if err := m.reader.Get(ctx, types.NamespacedName{Namespace: meta.Namespace, Name: meta.Name}, &full); err == nil {
@@ -256,9 +271,9 @@ func (m *Metering) gcUsageMeta(
 	if meter != nil {
 		retention, export = meter.Spec.EffectiveRetentionPeriod(), meter.Spec.Export
 	}
-	hasSinks := export.HasSinks()
+	needExport := export.HasSinks() || export.EffectiveRequireExportBeforeDelete()
 	exported := meta.Labels[meteringv1alpha1.LabelExported] == labelTrue
-	if hasSinks && !exported {
+	if needExport && !exported {
 		var full meteringv1alpha1.ResourceUsage
 		if err := m.reader.Get(ctx, types.NamespacedName{Namespace: meta.Namespace, Name: meta.Name}, &full); err == nil {
 			return m.gcUsage(ctx, byName[full.Spec.MeterRef], &full, now)
@@ -269,8 +284,7 @@ func (m *Metering) gcUsageMeta(
 	if retention <= 0 {
 		return nil
 	}
-	winEnd, ok := parseWindowStamp(meta.Labels[meteringv1alpha1.LabelWindowEnd])
-	if !ok {
+	if !hasStamp {
 		var full meteringv1alpha1.ResourceUsage
 		if err := m.reader.Get(ctx, types.NamespacedName{Namespace: meta.Namespace, Name: meta.Name}, &full); err == nil {
 			return m.gcUsage(ctx, byName[full.Spec.MeterRef], &full, now)
@@ -339,9 +353,9 @@ func (m *Metering) gcSummaryMeta(
 			export = meter.Spec.Export
 		}
 	}
-	hasSinks := export.HasSinks()
+	needExport := export.HasSinks() || export.EffectiveRequireExportBeforeDelete()
 	exported := meta.Labels[meteringv1alpha1.LabelExported] == labelTrue
-	if hasSinks && !exported {
+	if needExport && !exported {
 		var full meteringv1alpha1.ResourceUsageSummary
 		if err := m.reader.Get(ctx, types.NamespacedName{Namespace: meta.Namespace, Name: meta.Name}, &full); err == nil {
 			return m.gcSummary(ctx, byName[full.Spec.MeterRef], &full, now)
@@ -404,9 +418,20 @@ func (m *Metering) gcUsage(
 	log := ctrl.LoggerFrom(ctx).WithValues("resourceUsage", client.ObjectKeyFromObject(u).String())
 	if !u.Status.WindowClosed {
 		if meter != nil {
-			return nil // owned by the live engine (restored on start)
+			st := m.state(u.Spec.MeterRef)
+			var settled time.Time
+			if st != nil {
+				st.mu.Lock()
+				settled = st.settled
+				st.mu.Unlock()
+			}
+			// Still owned by the live engine unless the window already settled or ledger persistence was turned off.
+			if meter.Spec.PersistsResourceUsage() && !meter.Spec.DryRun &&
+				(u.Spec.WindowEnd.After(now) || settled.IsZero() || u.Spec.WindowEnd.After(settled)) {
+				return nil
+			}
 		}
-		// Orphaned by a deleted meter: close it at its last checkpoint.
+		// Orphaned by a deleted meter or stale open checkpoint past settledWindowEnd: close at last checkpoint.
 		closed := u.DeepCopy()
 		closed.Status.WindowClosed = true
 		if ar := closed.Status.ActiveRange; ar != nil {
@@ -435,7 +460,7 @@ func (m *Metering) gcUsage(
 	if meter != nil {
 		retention, export = meter.Spec.EffectiveRetentionPeriod(), meter.Spec.Export
 	}
-	if export.HasSinks() && !u.Status.Exported {
+	if meter != nil && !meter.Spec.DryRun && export.HasSinks() && !u.Status.Exported {
 		m.enqueueExport(exportItem{
 			meter: meter.Name, ref: ptrKey(u), done: slices.Clone(u.Status.ExportedSinks),
 			attempts: int(u.Status.ExportAttempts),
@@ -514,7 +539,7 @@ func (m *Metering) gcSummary(
 			export = meter.Spec.Export
 		}
 	}
-	if export.HasSinks() && !s.Status.Exported {
+	if meter != nil && !meter.Spec.DryRun && export.HasSinks() && !s.Status.Exported {
 		m.enqueueExport(exportItem{
 			meter: meter.Name, summary: true, ref: ptrKey(s), done: slices.Clone(s.Status.ExportedSinks),
 			attempts: int(s.Status.ExportAttempts),

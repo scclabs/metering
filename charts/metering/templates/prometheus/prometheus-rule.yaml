@@ -1,6 +1,7 @@
 {{- $prom := .Values.prometheus | default dict }}
 {{- $rules := $prom.rules | default dict }}
-{{- if and $prom.enabled $rules.enabled }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- if and $prom.enabled $rules.enabled $metrics.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -103,7 +104,7 @@ spec:
         summary: "Metering window manifest delivery failures"
         description: "Window reconciliation manifests for meter {{ "{{ $labels.meter }}" }} to sink {{ "{{ $labels.sink }}" }} failed delivery."
     - alert: MeteringCardinalityOverflow
-      expr: 'sum(increase(metering_metric_cardinality_overflow_total[15m])) + sum(increase(metering_rollup_cardinality_overflow_total[15m])) > 0'
+      expr: 'sum(increase(metering_metric_cardinality_overflow_total[15m])) > 0 or sum(increase(metering_rollup_cardinality_overflow_total[15m])) > 0'
       for: 5m
       labels:
         severity: warning

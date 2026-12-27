@@ -20,7 +20,50 @@ import (
 	"math"
 	"math/bits"
 	"sync/atomic"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
+
+var (
+	maxMilliQuantity = *resource.NewMilliQuantity(math.MaxInt64, resource.DecimalSI)
+	maxUnitQuantity  = *resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
+)
+
+// SafeMilliValue returns q in millicores clamped at math.MaxInt64 instead of silently returning 0
+// or wrapping to negative values when a DecimalSI/DecimalExponent quantity exceeds MaxMilliValue.
+func SafeMilliValue(q resource.Quantity) int64 {
+	if q.Sign() <= 0 {
+		return 0
+	}
+	if q.Cmp(maxMilliQuantity) >= 0 {
+		saturatedEvents.Add(1)
+		return math.MaxInt64
+	}
+	v := q.MilliValue()
+	if v <= 0 {
+		saturatedEvents.Add(1)
+		return math.MaxInt64
+	}
+	return v
+}
+
+// SafeValue returns q in base integer units clamped at math.MaxInt64 instead of silently returning 0
+// or wrapping to negative values when a DecimalSI/DecimalExponent quantity exceeds math.MaxInt64.
+func SafeValue(q resource.Quantity) int64 {
+	if q.Sign() <= 0 {
+		return 0
+	}
+	if q.Cmp(maxUnitQuantity) >= 0 {
+		saturatedEvents.Add(1)
+		return math.MaxInt64
+	}
+	v := q.Value()
+	if v <= 0 {
+		saturatedEvents.Add(1)
+		return math.MaxInt64
+	}
+	return v
+}
 
 // saturatedEvents counts arithmetic operations clamped at math.MaxInt64 (or math.MaxInt32).
 // Prometheus collectors read it via SaturatedEvents() without coupling pkg/metering to client_golang.

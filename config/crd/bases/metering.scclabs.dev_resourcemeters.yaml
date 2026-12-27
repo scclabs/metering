@@ -547,7 +547,7 @@ spec:
                             type: string
                           roleSessionName:
                             description: RoleSessionName optionally sets the STS session
-                              name (defaults to "metering-exporter").
+                              name (defaults to "metering-controller").
                             maxLength: 64
                             type: string
                           stsEndpoint:
@@ -561,15 +561,18 @@ spec:
                               rule: self == '' || self.startsWith('https://') || self.startsWith('http://')
                           tokenFile:
                             description: |-
-                              TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
-                              Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+                              TokenFile is the path under /var/run/secrets/ containing a dedicated projected ServiceAccount
+                              JWT (the controller's own Kubernetes API token path /var/run/secrets/kubernetes.io/serviceaccount/
+                              is forbidden). Defaults to /var/run/secrets/eks.amazonaws.com/serviceaccount/token when omitted.
                             maxLength: 512
                             type: string
                             x-kubernetes-validations:
                             - message: tokenFile must be inside /var/run/secrets/
-                                without '..'
+                                without '..' and must not reference /var/run/secrets/kubernetes.io/serviceaccount/
                               rule: self == '' || (self.startsWith('/var/run/secrets/')
-                                && !self.split('/').exists(p, p == '..'))
+                                && !self.split('/').exists(p, p == '..') && self !=
+                                '/var/run/secrets/kubernetes.io/serviceaccount' &&
+                                !self.startsWith('/var/run/secrets/kubernetes.io/serviceaccount/'))
                         required:
                         - roleARN
                         type: object
@@ -1001,7 +1004,7 @@ spec:
                                   type: string
                                 roleSessionName:
                                   description: RoleSessionName optionally sets the
-                                    STS session name (defaults to "metering-exporter").
+                                    STS session name (defaults to "metering-controller").
                                   maxLength: 64
                                   type: string
                                 stsEndpoint:
@@ -1016,15 +1019,18 @@ spec:
                                       || self.startsWith('http://')
                                 tokenFile:
                                   description: |-
-                                    TokenFile is the path under /var/run/secrets/ containing the projected ServiceAccount JWT.
-                                    Defaults to /var/run/secrets/kubernetes.io/serviceaccount/token when omitted.
+                                    TokenFile is the path under /var/run/secrets/ containing a dedicated projected ServiceAccount
+                                    JWT (the controller's own Kubernetes API token path /var/run/secrets/kubernetes.io/serviceaccount/
+                                    is forbidden). Defaults to /var/run/secrets/eks.amazonaws.com/serviceaccount/token when omitted.
                                   maxLength: 512
                                   type: string
                                   x-kubernetes-validations:
                                   - message: tokenFile must be inside /var/run/secrets/
-                                      without '..'
+                                      without '..' and must not reference /var/run/secrets/kubernetes.io/serviceaccount/
                                     rule: self == '' || (self.startsWith('/var/run/secrets/')
-                                      && !self.split('/').exists(p, p == '..'))
+                                      && !self.split('/').exists(p, p == '..') &&
+                                      self != '/var/run/secrets/kubernetes.io/serviceaccount'
+                                      && !self.startsWith('/var/run/secrets/kubernetes.io/serviceaccount/'))
                               required:
                               - roleARN
                               type: object
@@ -1483,7 +1489,8 @@ spec:
                         1m and 720h
                       rule: duration(self) >= duration('1m') && duration(self) <=
                         duration('720h') && duration(self).getMilliseconds() % 1000
-                        == 0
+                        == 0 && (duration(self) + duration('999999ns')).getMilliseconds()
+                        == duration(self).getMilliseconds()
                 type: object
               selector:
                 description: Selector defines which tenant namespaces and workload
@@ -1626,7 +1633,8 @@ spec:
                 x-kubernetes-validations:
                 - message: windowDuration must be whole seconds between 1m and 24h
                   rule: duration(self) >= duration('1m') && duration(self) <= duration('24h')
-                    && duration(self).getMilliseconds() % 1000 == 0
+                    && duration(self).getMilliseconds() % 1000 == 0 && (duration(self)
+                    + duration('999999ns')).getMilliseconds() == duration(self).getMilliseconds()
                 - message: windowDuration must evenly divide 24h
                   rule: duration(self).getSeconds() > 0 && 86400 % duration(self).getSeconds()
                     == 0
@@ -1637,9 +1645,10 @@ spec:
                 (has(oldSelf.windowDuration) && has(self.windowDuration) && duration(self.windowDuration)
                 == duration(oldSelf.windowDuration))
             - message: rollup.windowDuration must be a whole multiple of windowDuration
-              rule: '!has(self.rollup) || !has(self.rollup.windowDuration) || duration(self.rollup.windowDuration).getSeconds()
-                % (has(self.windowDuration) ? duration(self.windowDuration).getSeconds()
-                : 3600) == 0'
+              rule: '!has(self.rollup) || !has(self.rollup.windowDuration) || (has(self.windowDuration)
+                ? (duration(self.windowDuration).getSeconds() > 0 && duration(self.rollup.windowDuration).getSeconds()
+                % duration(self.windowDuration).getSeconds() == 0) : duration(self.rollup.windowDuration).getSeconds()
+                % 3600 == 0)'
             - message: ledgerMode SummaryOnly requires rollup.enabled
               rule: '!has(self.ledgerMode) || self.ledgerMode != ''SummaryOnly'' ||
                 (has(self.rollup) && has(self.rollup.enabled) && self.rollup.enabled)'

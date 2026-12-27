@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -348,7 +349,7 @@ func BuildCloudEvent(rec ExportRecord) CloudEvent {
 	return CloudEvent{
 		SpecVersion:     CloudEventSpecVersion,
 		Type:            eventType,
-		Source:          fmt.Sprintf("urn:k8s:cluster:%s/%s", cluster, tenantNS),
+		Source:          fmt.Sprintf("urn:k8s:cluster:%s/%s", url.PathEscape(cluster), url.PathEscape(tenantNS)),
 		Subject:         rec.Name,
 		ID:              eventID,
 		Time:            eventTime,

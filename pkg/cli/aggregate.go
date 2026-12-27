@@ -18,6 +18,7 @@ package cli
 
 import (
 	"fmt"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,6 +119,12 @@ type AggregateRow struct {
 
 	values        []string
 	activeSeconds int64
+	exactCPU      big.Int
+	exactMem      big.Int
+	exactEph      big.Int
+	exactStorage  big.Int
+	exactSnap     big.Int
+	exactExt      map[string]*big.Int
 }
 
 // Aggregator incrementally groups streamed records with saturating integer sums and zero-alloc
@@ -163,13 +170,74 @@ func (a *Aggregator) Add(rec exporter.ExportRecord) {
 	row.Records = SatAdd(row.Records, recordCount(rec))
 	row.activeSeconds = SatAdd(row.activeSeconds, rec.ActiveSeconds)
 	addUsage(&row.Usage, rec.Usage)
+	addExactUsage(row, rec.Usage)
+}
+
+func addBigPositive(dst *big.Int, v int64) {
+	if v > 0 {
+		var tmp big.Int
+		tmp.SetInt64(v)
+		dst.Add(dst, &tmp)
+	}
+}
+
+func addExactUsage(row *AggregateRow, u exporter.UsageQuantities) {
+	addBigPositive(&row.exactCPU, u.CPUMilliCoreSeconds)
+	addBigPositive(&row.exactMem, u.MemoryByteSeconds)
+	addBigPositive(&row.exactEph, u.EphemeralStorageByteSeconds)
+	addBigPositive(&row.exactStorage, u.StorageByteSeconds)
+	addBigPositive(&row.exactSnap, u.SnapshotStorageByteSeconds)
+	for k, sec := range u.ExtendedSeconds {
+		if sec <= 0 {
+			continue
+		}
+		if row.exactExt == nil {
+			row.exactExt = make(map[string]*big.Int, len(u.ExtendedSeconds))
+		}
+		acc := row.exactExt[k]
+		if acc == nil {
+			acc = new(big.Int)
+			row.exactExt[k] = acc
+		}
+		addBigPositive(acc, sec)
+	}
+}
+
+func bigIntDivFloat(v *big.Int, divisor float64) float64 {
+	if v == nil || v.Sign() <= 0 {
+		return 0
+	}
+	f, _ := new(big.Float).SetInt(v).Float64()
+	return f / divisor
+}
+
+func exactUsageHours(row *AggregateRow) UsageHours {
+	pvcH := bigIntDivFloat(&row.exactStorage, byteSecondsPerGiBHour)
+	snapH := bigIntDivFloat(&row.exactSnap, byteSecondsPerGiBHour)
+	h := UsageHours{
+		CPUCoreHours:         bigIntDivFloat(&row.exactCPU, milliCoreSecondsPerCoreHour),
+		MemoryGiBHours:       bigIntDivFloat(&row.exactMem, byteSecondsPerGiBHour),
+		EphemeralGiBHours:    bigIntDivFloat(&row.exactEph, byteSecondsPerGiBHour),
+		PVCStorageGiBHours:   pvcH,
+		SnapshotGiBHours:     snapH,
+		TotalStorageGiBHours: pvcH + snapH,
+	}
+	if len(row.exactExt) > 0 {
+		h.ExtendedUnitsHours = make(map[string]float64, len(row.exactExt))
+		for k, acc := range row.exactExt {
+			if acc.Sign() > 0 {
+				h.ExtendedUnitsHours[k] = bigIntDivFloat(acc, secondsPerHour)
+			}
+		}
+	}
+	return h
 }
 
 // Rows returns the aggregated rows sorted by group values.
 func (a *Aggregator) Rows() []AggregateRow {
 	rows := make([]AggregateRow, 0, len(a.buckets))
 	for _, row := range a.buckets {
-		row.UsageHours = ToUsageHours(row.Usage)
+		row.UsageHours = exactUsageHours(row)
 		if a.byKind && row.Group[GroupKind] != "" {
 			hours := float64(row.activeSeconds) / secondsPerHour
 			row.ActiveHours = &hours

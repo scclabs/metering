@@ -59,13 +59,16 @@ type Row struct {
 // BuildRows converts one ExportRecord into columnar Parquet rows.
 func BuildRows(rec exporter.ExportRecord) []Row {
 	var stack [8]exporter.UsageMetricEntry
-	return appendRows(nil, rec, stack[:0], nil)
+	rows, _, _ := appendRows(nil, rec, stack[:0], nil)
+	return rows
 }
 
-func appendRows(dst []Row, rec exporter.ExportRecord, entries []exporter.UsageMetricEntry, dimsScratch []byte) []Row {
+func appendRows(
+	dst []Row, rec exporter.ExportRecord, entries []exporter.UsageMetricEntry, dimsScratch []byte,
+) ([]Row, []exporter.UsageMetricEntry, []byte) {
 	entries = exporter.AppendUsageEntries(entries[:0], rec)
 	if len(entries) == 0 {
-		return dst
+		return dst, entries, dimsScratch
 	}
 	dimsJSON := "{}"
 	if len(rec.Dimensions) > 0 {
@@ -101,7 +104,7 @@ func appendRows(dst []Row, rec exporter.ExportRecord, entries []exporter.UsageMe
 			ExportedAtMS:    expMS,
 		})
 	}
-	return dst
+	return dst, entries, dimsScratch
 }
 
 // ValidateCompression verifies that compression is a supported Parquet codec name.
@@ -136,6 +139,7 @@ type StreamWriter struct {
 	buf         []Row
 	entries     []exporter.UsageMetricEntry
 	dimsScratch []byte
+	rowsWritten int
 }
 
 // NewStreamWriter creates a streaming Parquet writer using the given compression codec.
@@ -147,13 +151,18 @@ func NewStreamWriter(w io.Writer, compression string) *StreamWriter {
 	}
 }
 
+// RowsWritten returns the total number of flattened Parquet rows written so far.
+func (p *StreamWriter) RowsWritten() int { return p.rowsWritten }
+
 // WriteRecord flattens rec directly into the row group buffer and flushes when full.
 func (p *StreamWriter) WriteRecord(rec exporter.ExportRecord) error {
 	before := len(p.buf)
-	p.buf = appendRows(p.buf, rec, p.entries, p.dimsScratch)
-	if len(p.buf) == before {
+	p.buf, p.entries, p.dimsScratch = appendRows(p.buf, rec, p.entries, p.dimsScratch)
+	added := len(p.buf) - before
+	if added == 0 {
 		return nil
 	}
+	p.rowsWritten += added
 	if len(p.buf) >= defaultRowGroupSize {
 		return p.flushGroup()
 	}
@@ -190,17 +199,12 @@ func Encode(recs []exporter.ExportRecord, compression string) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	sw := NewStreamWriter(&buf, compression)
-	var rowsWritten bool
 	for i := range recs {
-		before := len(sw.buf)
 		if err := sw.WriteRecord(recs[i]); err != nil {
 			return nil, err
 		}
-		if len(sw.buf) != before {
-			rowsWritten = true
-		}
 	}
-	if !rowsWritten {
+	if sw.RowsWritten() == 0 {
 		return nil, nil
 	}
 	if err := sw.Close(); err != nil {

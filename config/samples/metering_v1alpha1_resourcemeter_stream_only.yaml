@@ -59,7 +59,7 @@ spec:
           topic: k8s.metering.usage
           format: json
           compression: zstd
-          tlsEnabled: true
+          tls: true
           caSecretRef:
             name: metering-internal-ca
           saslMechanism: SCRAM-SHA-256

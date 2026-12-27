@@ -47,6 +47,7 @@ const (
 // the engine's Pod name index (zero Pod Get calls).
 func (m *Metering) runPeakObserver(ctx context.Context) {
 	interval := m.opts.PeakSampleInterval
+	maxBackoff := max(maxPeakBackoff, interval)
 	cur := interval
 	timer := time.NewTimer(cur)
 	defer timer.Stop()
@@ -58,7 +59,7 @@ func (m *Metering) runPeakObserver(ctx context.Context) {
 			if m.samplePodPeaks(ctx) {
 				cur = interval
 			} else {
-				cur = min(cur*2, maxPeakBackoff)
+				cur = min(cur*2, maxBackoff)
 			}
 			timer.Reset(cur)
 		}
@@ -66,7 +67,15 @@ func (m *Metering) runPeakObserver(ctx context.Context) {
 }
 
 func (m *Metering) samplePodPeaks(ctx context.Context) bool {
-	states := m.readyStates()
+	allStates := m.readyStates()
+	states := make([]*meterState, 0, len(allStates))
+	for _, s := range allStates {
+		meter := s.spec()
+		if meter == nil || meter.Spec.Paused || !meter.Spec.MetersKind(meteringv1alpha1.MeteredKindPod) {
+			continue
+		}
+		states = append(states, s)
+	}
 	if len(states) == 0 {
 		return true
 	}
@@ -87,12 +96,13 @@ func (m *Metering) samplePodPeaks(ctx context.Context) bool {
 			return true
 		}
 		if len(nsSet) <= maxPerNSPeakQueries {
+			allOK := true
 			for ns := range nsSet {
 				if !m.samplePodMetricsScope(sctx, states, client.InNamespace(ns)) {
-					return false
+					allOK = false
 				}
 			}
-			return true
+			return allOK
 		}
 	}
 	return m.samplePodMetricsScope(sctx, states)
@@ -152,12 +162,12 @@ func extractPodMetricsTotals(obj map[string]any) (cpuMilli, memBytes int64) {
 		}
 		if cs, ok := usage["cpu"].(string); ok {
 			if q, err := resource.ParseQuantity(cs); err == nil && q.Sign() > 0 {
-				cpuMilli = metering.SatAddInt64(cpuMilli, q.MilliValue())
+				cpuMilli = metering.SatAddInt64(cpuMilli, metering.SafeMilliValue(q))
 			}
 		}
 		if ms, ok := usage["memory"].(string); ok {
 			if q, err := resource.ParseQuantity(ms); err == nil && q.Sign() > 0 {
-				memBytes = metering.SatAddInt64(memBytes, q.Value())
+				memBytes = metering.SatAddInt64(memBytes, metering.SafeValue(q))
 			}
 		}
 	}

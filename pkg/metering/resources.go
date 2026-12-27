@@ -17,6 +17,7 @@ limitations under the License.
 package metering
 
 import (
+	"maps"
 	"strings"
 	"time"
 
@@ -76,7 +77,7 @@ func EffectivePodRequestsWithPolicy(
 		reqs := c.Resources.Requests
 		if allocated != nil {
 			if r, ok := allocated[c.Name]; ok {
-				reqs = r
+				reqs = mergeAllocatedRequests(reqs, r)
 			}
 		}
 		return applyResourcePolicy(reqs, c.Resources.Limits, calcPolicy)
@@ -222,6 +223,22 @@ func applyResourcePolicy(
 	return out
 }
 
+// mergeAllocatedRequests overlays KEP-753/KEP-1287 AllocatedResources onto base Requests
+// per resource key so partial in-place resizes (e.g. cpu/memory only) never drop GPU or
+// ephemeral-storage requests from spec.containers[].resources.requests.
+func mergeAllocatedRequests(base, alloc corev1.ResourceList) corev1.ResourceList {
+	if len(alloc) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return alloc
+	}
+	out := make(corev1.ResourceList, len(base)+len(alloc))
+	maps.Copy(out, base)
+	maps.Copy(out, alloc)
+	return out
+}
+
 func effectiveSingleContainerRequests(
 	c *corev1.Container,
 	statuses []corev1.ContainerStatus,
@@ -229,7 +246,7 @@ func effectiveSingleContainerRequests(
 	reqs := c.Resources.Requests
 	for i := range statuses {
 		if statuses[i].Name == c.Name && len(statuses[i].AllocatedResources) > 0 {
-			reqs = statuses[i].AllocatedResources
+			reqs = mergeAllocatedRequests(reqs, statuses[i].AllocatedResources)
 			break
 		}
 	}
@@ -306,9 +323,9 @@ func accumulateInitRequests(
 
 func quantityToUnits(name corev1.ResourceName, q resource.Quantity) int64 {
 	if name == corev1.ResourceCPU {
-		return q.MilliValue()
+		return SafeMilliValue(q)
 	}
-	return q.Value()
+	return SafeValue(q)
 }
 
 func unitsToQuantity(name corev1.ResourceName, val int64, format resource.Format) resource.Quantity {
@@ -346,7 +363,7 @@ func EffectivePodRatesWithPolicy(
 		reqs := c.Resources.Requests
 		for i := range pod.Status.ContainerStatuses {
 			if pod.Status.ContainerStatuses[i].Name == c.Name && len(pod.Status.ContainerStatuses[i].AllocatedResources) > 0 {
-				reqs = pod.Status.ContainerStatuses[i].AllocatedResources
+				reqs = mergeAllocatedRequests(reqs, pod.Status.ContainerStatuses[i].AllocatedResources)
 				break
 			}
 		}
@@ -368,16 +385,18 @@ func PodLifecycleWithPolicy(
 
 	scheduledAt := podConditionTime(pod.Status.Conditions, corev1.PodScheduled)
 	isTerminal := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	wasScheduled := pod.Spec.NodeName != "" || !scheduledAt.IsZero() ||
+		len(pod.Status.ContainerStatuses) > 0 || len(pod.Status.InitContainerStatuses) > 0
 
 	var ok bool
 	if policy == meteringv1alpha1.PodStartPolicyRunning {
-		if pod.Status.Phase != corev1.PodRunning && !isTerminal {
+		if pod.Status.Phase != corev1.PodRunning && (!isTerminal || !wasScheduled) {
 			return time.Time{}, nil, false
 		}
 		start, ok = podRunningStartTime(pod, scheduledAt)
 	} else {
 		isRunningOrBound := pod.Spec.NodeName != "" || !scheduledAt.IsZero() ||
-			pod.Status.Phase == corev1.PodRunning || isTerminal
+			pod.Status.Phase == corev1.PodRunning || (isTerminal && wasScheduled)
 		if !isRunningOrBound {
 			return time.Time{}, nil, false
 		}
@@ -506,10 +525,20 @@ func podEndTime(pod *corev1.Pod, start time.Time, deletedAt *time.Time, isTermin
 
 func latestContainerFinish(pod *corev1.Pod) time.Time {
 	var latest time.Time
+	anyRegularStarted := false
 	for i := range pod.Status.ContainerStatuses {
-		if t := pod.Status.ContainerStatuses[i].State.Terminated; t != nil && t.FinishedAt.After(latest) {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.State.Running != nil || cs.State.Terminated != nil {
+			anyRegularStarted = true
+		}
+		if t := cs.State.Terminated; t != nil && t.FinishedAt.After(latest) {
 			latest = t.FinishedAt.UTC()
 		}
+	}
+	// If regular containers started running but none reported a Terminated.FinishedAt (e.g. abrupt
+	// node loss or eviction), do not collapse execution time back to an earlier InitContainer finish.
+	if anyRegularStarted && latest.IsZero() {
+		return time.Time{}
 	}
 	for i := range pod.Status.InitContainerStatuses {
 		if t := pod.Status.InitContainerStatuses[i].State.Terminated; t != nil && t.FinishedAt.After(latest) {
@@ -524,10 +553,10 @@ func EffectivePVCRequests(pvc *corev1.PersistentVolumeClaim) corev1.ResourceList
 	if pvc == nil {
 		return nil
 	}
-	if q, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && q.Value() > 0 {
+	if q, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && SafeValue(q) > 0 {
 		return corev1.ResourceList{corev1.ResourceStorage: q.DeepCopy()}
 	}
-	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && q.Value() > 0 {
+	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && SafeValue(q) > 0 {
 		return corev1.ResourceList{corev1.ResourceStorage: q.DeepCopy()}
 	}
 	return nil
@@ -603,7 +632,7 @@ func ResolvePVCBoundStart(
 
 // EffectiveVolumeSnapshotRequests returns the VolumeSnapshot restoreSize under corev1.ResourceStorage.
 func EffectiveVolumeSnapshotRequests(restoreSize *resource.Quantity) corev1.ResourceList {
-	if restoreSize == nil || restoreSize.Value() <= 0 {
+	if restoreSize == nil || SafeValue(*restoreSize) <= 0 {
 		return nil
 	}
 	return corev1.ResourceList{corev1.ResourceStorage: restoreSize.DeepCopy()}
@@ -811,17 +840,15 @@ func startFromCreationOrReady(created metav1.Time, readyAt *time.Time) (time.Tim
 	return start, true
 }
 
-func resolveDeletedEnd(start time.Time, deletedAt *time.Time, objDelTime *metav1.Time) *time.Time {
+// resolveDeletedEnd returns the actual DeleteEvent observation time clamped to >= start.
+// It intentionally does NOT roll back to metadata.deletionTimestamp because resources holding
+// finalizers (e.g. kubernetes.io/pvc-protection, load-balancer-cleanup) remain bound and consume
+// capacity until the object is actually removed at deletedAt.
+func resolveDeletedEnd(start time.Time, deletedAt *time.Time, _ *metav1.Time) *time.Time {
 	if deletedAt == nil || deletedAt.IsZero() {
 		return nil
 	}
 	t := deletedAt.UTC()
-	if objDelTime != nil && !objDelTime.IsZero() {
-		delTime := objDelTime.UTC()
-		if delTime.Before(t) && !delTime.Before(start) {
-			t = delTime
-		}
-	}
 	if t.Before(start) {
 		t = start
 	}

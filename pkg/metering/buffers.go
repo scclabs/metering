@@ -70,7 +70,9 @@ func (b *Tombstones[K, V]) Record(k K, obj V, at time.Time) {
 		delete(b.items, old.key)
 		b.n -= len(old.entries)
 		if b.onEvict != nil {
-			evicted = append(evicted, old.key)
+			for range len(old.entries) {
+				evicted = append(evicted, old.key)
+			}
 		}
 	}
 	if node, ok := b.items[k]; ok {
@@ -118,6 +120,8 @@ func (b *Tombstones[K, V]) Requeue(k K, es []Tombstone[V]) {
 	b.mu.Lock()
 	if node, ok := b.items[k]; ok {
 		node.entries = append(es, node.entries...)
+		b.unlinkLocked(node)
+		b.pushFrontLocked(node)
 		b.n += len(es)
 	} else {
 		node := &tombNode[K, V]{key: k, entries: es}
@@ -131,7 +135,9 @@ func (b *Tombstones[K, V]) Requeue(k K, es []Tombstone[V]) {
 		delete(b.items, old.key)
 		b.n -= len(old.entries)
 		if b.onEvict != nil {
-			evicted = append(evicted, old.key)
+			for range len(old.entries) {
+				evicted = append(evicted, old.key)
+			}
 		}
 	}
 	b.mu.Unlock()

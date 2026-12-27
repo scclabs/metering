@@ -296,6 +296,9 @@ func computeSummaryName(meterName string, c *RollupContribution) string {
 	if c.Kind != "" {
 		part("kind", string(c.Kind))
 	}
+	if c.Overflowed {
+		part("overflow", OverflowDimensionValue)
+	}
 	if len(c.GroupByDimensions) > 0 {
 		gkeys := make([]string, 0, len(c.GroupByDimensions))
 		for k := range c.GroupByDimensions {
